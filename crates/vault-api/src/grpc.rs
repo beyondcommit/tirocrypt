@@ -1,6 +1,6 @@
 //! Tonic gRPC transport adapter calling `vault_service::VaultService`.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -33,12 +33,25 @@ const MAX_REQUEST_ID_LEN: usize = 128;
 
 /// Tonic gRPC service delegating every RPC to [`VaultService`].
 pub struct GrpcVaultService {
+    trusted_proxies: crate::TrustedProxies,
     service: Arc<VaultService>,
     authenticator: Arc<dyn Authenticator>,
     rate_limiter: Arc<RateLimiter>,
 }
 
 impl GrpcVaultService {
+    pub fn with_trusted_proxies(mut self, proxies: crate::TrustedProxies) -> Self {
+        self.trusted_proxies = proxies;
+        self
+    }
+
+    fn client_ip<T>(&self, req: &tonic::Request<T>) -> Option<IpAddr> {
+        req.remote_addr().map(|addr| self.trusted_proxies.resolve(
+            addr.ip(),
+            req.metadata().get_all("x-forwarded-for").iter().map(|v| v.as_encoded_bytes()),
+        ))
+    }
+
     /// Constructs a new gRPC adapter backed by `service` and `authenticator` with default rate limiting.
     pub fn new(service: Arc<VaultService>, authenticator: Arc<dyn Authenticator>) -> Self {
         Self::with_rate_limiter(
@@ -58,17 +71,17 @@ impl GrpcVaultService {
             service,
             authenticator,
             rate_limiter,
+            trusted_proxies: Default::default(),
         }
     }
 
     #[allow(clippy::result_large_err)]
     fn check_rate_limit(
         &self,
-        remote_addr: Option<SocketAddr>,
+        remote_addr: Option<IpAddr>,
         tier: RateTier,
     ) -> Result<(), Status> {
         let ip = remote_addr
-            .map(|a| a.ip())
             .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         if let Err(retry_after_secs) = self.rate_limiter.check(ip, tier) {
             self.service.metrics().record_rate_limited(tier.as_label());
@@ -118,7 +131,7 @@ impl GrpcVaultService {
     #[allow(clippy::result_large_err)]
     async fn authenticate<T>(&self, req: &Request<T>) -> Result<RequestContext, Status> {
         let request_id = extract_request_id(req);
-        let client_addr = req.remote_addr().map(|a| a.to_string());
+        let client_addr = self.client_ip(req).map(|ip| ip.to_string());
         let has_auth_header = req.metadata().get("authorization").is_some();
         let has_mtls = req.peer_certs().is_some_and(|certs| !certs.is_empty());
 
@@ -609,7 +622,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::SealStatusRequest>,
     ) -> Result<Response<proto::SealStatusResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("seal_status", started, Err(status));
         }
         let s = self.service.seal_status().await;
@@ -632,7 +645,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::AuditPubkeyRequest>,
     ) -> Result<Response<proto::AuditPubkeyResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("audit_pubkey", started, Err(status));
         }
         let res = match self.service.audit_pubkey().await {
@@ -658,7 +671,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::InitRequest>,
     ) -> Result<Response<proto::InitResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::Unseal) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::Unseal) {
             return self.finish("init", started, Err(status));
         }
         let req = request.into_inner();
@@ -710,7 +723,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::UnsealRequest>,
     ) -> Result<Response<proto::UnsealResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::Unseal) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::Unseal) {
             return self.finish("unseal", started, Err(status));
         }
         let share = SecretBytes::new(request.into_inner().share);
@@ -734,7 +747,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::SealRequest>,
     ) -> Result<Response<proto::SealResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("seal", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -760,7 +773,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RekeyInitRequest>,
     ) -> Result<Response<proto::RekeyInitResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("rekey_init", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -801,7 +814,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RekeyStatusRequest>,
     ) -> Result<Response<proto::RekeyStatusResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("rekey_status", started, Err(status));
         }
         let status = self.service.rekey_status().await;
@@ -817,7 +830,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RekeyUpdateRequest>,
     ) -> Result<Response<proto::RekeyUpdateResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::Unseal) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::Unseal) {
             return self.finish("rekey_update", started, Err(status));
         }
         let req = request.into_inner();
@@ -850,7 +863,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RekeyCancelRequest>,
     ) -> Result<Response<proto::RekeyStatusResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("rekey_cancel", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -875,7 +888,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::CreateNamespaceRequest>,
     ) -> Result<Response<proto::Namespace>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("namespace_create", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -896,7 +909,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ListNamespacesRequest>,
     ) -> Result<Response<proto::ListNamespacesResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("namespace_list", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -925,7 +938,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::GetNamespaceRequest>,
     ) -> Result<Response<proto::Namespace>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("namespace_get", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -950,7 +963,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::CreateKeySpecRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_create", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -997,7 +1010,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ListKeySpecsRequest>,
     ) -> Result<Response<proto::ListKeySpecsResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_list", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1026,7 +1039,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::GetKeySpecRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_get", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1048,7 +1061,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ListKeyVersionsRequest>,
     ) -> Result<Response<proto::ListKeyVersionsResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_list_versions", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1077,7 +1090,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::UpdateKeySpecPolicyRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_update_policy", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1125,7 +1138,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RotateKeySpecRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_rotate", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1147,7 +1160,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ScheduleKeyDeletionRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_schedule_delete", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1169,7 +1182,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::CancelKeyDeletionRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_cancel_delete", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1191,7 +1204,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::PurgeOldVersionsRequest>,
     ) -> Result<Response<proto::PurgeOldVersionsResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("key_purge_versions", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1217,7 +1230,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::CreatePolicyRequest>,
     ) -> Result<Response<proto::Policy>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_create", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1250,7 +1263,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::UpdatePolicyRequest>,
     ) -> Result<Response<proto::Policy>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_update", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1276,7 +1289,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ListPoliciesRequest>,
     ) -> Result<Response<proto::ListPoliciesResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_list", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1305,7 +1318,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::GetPolicyRequest>,
     ) -> Result<Response<proto::Policy>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_get", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1327,7 +1340,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::DeletePolicyRequest>,
     ) -> Result<Response<proto::DeletePolicyResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_delete", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1349,7 +1362,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::BindPolicyRequest>,
     ) -> Result<Response<proto::PolicyBinding>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_bind", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1383,7 +1396,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ListPolicyBindingsRequest>,
     ) -> Result<Response<proto::ListPolicyBindingsResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_list_bindings", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1409,7 +1422,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::UnbindPolicyRequest>,
     ) -> Result<Response<proto::UnbindPolicyResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("policy_unbind", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1439,7 +1452,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::CreateTokenRequest>,
     ) -> Result<Response<proto::CreateTokenResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("token_create", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1497,7 +1510,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::ListTokensRequest>,
     ) -> Result<Response<proto::ListTokensResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("token_list", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1526,7 +1539,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RevokeTokenRequest>,
     ) -> Result<Response<proto::RevokeTokenResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("token_revoke", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1552,7 +1565,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::QueryAuditRequest>,
     ) -> Result<Response<proto::AuditPage>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("audit_query", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1598,7 +1611,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::EncryptRequest>,
     ) -> Result<Response<proto::EncryptResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("encrypt", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1633,7 +1646,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::DecryptRequest>,
     ) -> Result<Response<proto::DecryptResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("decrypt", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1669,7 +1682,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::RewrapRequest>,
     ) -> Result<Response<proto::RewrapResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("rewrap", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1705,7 +1718,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::BatchEncryptRequest>,
     ) -> Result<Response<proto::BatchEncryptResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("batch_encrypt", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1750,7 +1763,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::BatchDecryptRequest>,
     ) -> Result<Response<proto::BatchDecryptResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("batch_decrypt", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1796,7 +1809,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::BatchRewrapRequest>,
     ) -> Result<Response<proto::BatchRewrapResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("batch_rewrap", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1842,7 +1855,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::GenerateDataKeyRequest>,
     ) -> Result<Response<proto::GenerateDataKeyResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("generate_data_key", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {
@@ -1889,7 +1902,7 @@ impl TonicVaultService for GrpcVaultService {
         request: Request<proto::DecryptDataKeyRequest>,
     ) -> Result<Response<proto::DecryptDataKeyResponse>, Status> {
         let started = Instant::now();
-        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
             return self.finish("decrypt_data_key", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {

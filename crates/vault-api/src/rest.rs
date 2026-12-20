@@ -52,6 +52,7 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 /// REST transport hardening, metrics, rate-limiting, and CORS configuration.
 #[derive(Debug, Clone)]
 pub struct RestConfig {
+    pub trusted_proxies: crate::TrustedProxies,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
@@ -62,6 +63,7 @@ pub struct RestConfig {
 impl Default for RestConfig {
     fn default() -> Self {
         Self {
+            trusted_proxies: Default::default(),
             cors_allowed_origins: Vec::new(),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
@@ -73,6 +75,7 @@ impl Default for RestConfig {
 
 #[derive(Clone)]
 struct AppState {
+    trusted_proxies: crate::TrustedProxies,
     service: Arc<VaultService>,
     authenticator: Arc<dyn Authenticator>,
     rate_limiter: Arc<RateLimiter>,
@@ -278,7 +281,7 @@ async fn authenticate(
     connect_info: Option<&ConnectInfo<SocketAddr>>,
 ) -> Result<RequestContext, CoreError> {
     let request_id = extract_request_id(headers);
-    let client_addr = connect_info.map(|c| c.0.to_string());
+    let client_addr = connect_info.map(|c| client_ip(state, headers, c.0).to_string());
     let has_auth_header = headers.contains_key(AUTHORIZATION);
     let has_mtls = peer.is_some_and(|p| {
         !p.san_uris.is_empty() || !p.dns_names.is_empty() || p.common_name.is_some()
@@ -359,6 +362,13 @@ async fn rate_limit_unseal(
     enforce_rate_limit(&state, RateTier::Unseal, req, next).await
 }
 
+fn client_ip(state: &AppState, headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    state.trusted_proxies.resolve(
+        peer.ip(),
+        headers.get_all("x-forwarded-for").iter().map(|v| v.as_bytes()),
+    )
+}
+
 async fn enforce_rate_limit(
     state: &AppState,
     tier: RateTier,
@@ -368,7 +378,7 @@ async fn enforce_rate_limit(
     let ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|c| c.0.ip())
+        .map(|c| client_ip(state, req.headers(), c.0))
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
     if let Err(retry_after_secs) = state.rate_limiter.check(ip, tier) {
         state.service.metrics().record_rate_limited(tier.as_label());
@@ -424,6 +434,7 @@ pub fn build_router(
 ) -> Router {
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
     let state = AppState {
+        trusted_proxies: config.trusted_proxies,
         service,
         authenticator,
         rate_limiter,
@@ -454,6 +465,7 @@ pub fn build_router(
 
     let general_routes = Router::new()
         // System plane
+        .route("/v1/auth/self", get(auth_self))
         .route("/v1/sys/seal-status", get(sys_seal_status))
         .route("/v1/sys/audit-pubkey", get(sys_audit_pubkey))
         .route("/v1/sys/seal", post(sys_seal))
@@ -767,6 +779,28 @@ async fn sys_unseal(State(state): State<AppState>, ApiJson(body): ApiJson<Unseal
 struct SealBody {
     sealed: bool,
     audit_warning: Option<String>,
+}
+
+async fn auth_self(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let result = authenticate(
+        &state,
+        &headers,
+        peer.as_ref().map(|e| &e.0),
+        connect_info.as_ref().map(|e| &e.0),
+    ).await;
+    match result {
+        Ok(ctx) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(serde_json::json!({
+            "id": ctx.principal.id,
+            "auth_method": ctx.principal.auth_method,
+            "namespace_scope": ctx.principal.namespace_scope,
+        }))).into_response(),
+        Err(err) => to_http_response(err),
+    }
 }
 
 async fn sys_seal(

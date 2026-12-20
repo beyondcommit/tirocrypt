@@ -124,7 +124,7 @@ async fn spawn_rest(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+        axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
     });
     (addr, handle)
 }
@@ -381,6 +381,15 @@ async fn rest_full_lifecycle_malformed_ciphertext_and_cors() {
         .await
         .unwrap();
     let app_token = token_resp["token"].as_str().unwrap().to_string();
+
+    let identity = format!("{base}/v1/auth/self");
+    let response = client.get(&identity).bearer_auth(&app_token).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["auth_method"], "ScopedToken");
+    assert!(!body.to_string().contains(&app_token));
+    assert_eq!(client.get(identity).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
     // Scoped token cannot perform admin ops -> 403
     let forbidden = client
@@ -1010,6 +1019,7 @@ async fn rest_probes_metrics_rekey_day2_extractors_auth_audit_and_rate_limit() {
         service.clone(),
         auth.clone(),
         RestConfig {
+            trusted_proxies: vault_api::TrustedProxies::parse(&["127.0.0.1/32".into()]).unwrap(),
             metrics_enabled: true,
             ..RestConfig::default()
         },
@@ -1142,6 +1152,7 @@ async fn rest_probes_metrics_rekey_day2_extractors_auth_audit_and_rate_limit() {
     let secret_bad_tok = "tok_should_never_appear_in_audit_or_metrics";
     let unauth = client
         .get(format!("{base}/v1/namespaces"))
+        .header("x-forwarded-for", "192.0.2.9, 198.51.100.1")
         .bearer_auth(secret_bad_tok)
         .send()
         .await
@@ -1502,6 +1513,7 @@ async fn rest_probes_metrics_rekey_day2_extractors_auth_audit_and_rate_limit() {
         .unwrap()
         .into_inner();
     assert_eq!(audit_page.total, 1);
+    assert_eq!(audit_page.events[0].client_addr.as_deref(), Some("198.51.100.1"));
     assert_eq!(audit_page.events[0].action, "auth.failed");
     assert_eq!(audit_page.events[0].error_code.as_deref(), Some("UNAUTHENTICATED"));
     grpc_handle.abort();
@@ -1511,6 +1523,7 @@ async fn rest_probes_metrics_rekey_day2_extractors_auth_audit_and_rate_limit() {
         service.clone(),
         auth.clone(),
         RestConfig {
+            trusted_proxies: vault_api::TrustedProxies::parse(&["127.0.0.1/32".into()]).unwrap(),
             metrics_enabled: true,
             rate_limit: RateLimitConfig {
                 enabled: true,
@@ -1541,6 +1554,15 @@ async fn rest_probes_metrics_rekey_day2_extractors_auth_audit_and_rate_limit() {
     assert!(limited.headers().get("retry-after").is_some());
     let limited_body: Value = limited.json().await.unwrap();
     assert_eq!(limited_body["error"]["code"], "RATE_LIMITED");
+
+    let other_client = client
+        .post(format!("{rl_base}/v1/sys/unseal"))
+        .header("x-forwarded-for", "192.0.2.42")
+        .json(&json!({ "share": "AAAA" }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(other_client.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // Probes stay exempt from rate limiting.
     let rl_live = client

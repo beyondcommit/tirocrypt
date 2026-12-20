@@ -185,15 +185,11 @@ export function AuthProvider({
       }
 
       try {
-        await api.listKeySpecs(
-          ns,
-          { limit: 1 },
-          {
-            token,
-            skipAuthInterceptor: true,
-            skipSealInterceptor: true,
-          },
-        );
+        await api.authSelf({
+          token,
+          skipAuthInterceptor: true,
+          skipSealInterceptor: true,
+        });
       } catch (err) {
         if (err instanceof ApiError) {
           if (err.status === 401) {
@@ -214,11 +210,7 @@ export function AuthProvider({
               'Cluster is currently sealed. Unseal the cluster before signing in.',
             );
           }
-          // Only 403 Forbidden (e.g., PolicyAdmin/TokenAdmin/AuditRead) and 404 Not Found
-          // confirm the token authenticated cleanly. Reject pre-auth 429, 5xx, and other statuses.
-          if (err.status !== 403 && err.status !== 404) {
-            throw new LoginProbeError('error', err.message);
-          }
+          throw new LoginProbeError('error', err.message);
         } else {
           throw new LoginProbeError(
             'error',

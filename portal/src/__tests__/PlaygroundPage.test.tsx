@@ -307,6 +307,9 @@ describe('PlaygroundPage', () => {
     const setupAppMocks = () => {
       fetchMock.mockImplementation((input: RequestInfo | URL) => {
         const url = String(input);
+        if (url.endsWith('/v1/auth/self')) {
+          return Promise.resolve(jsonResponse({ id: 'token:1', auth_method: 'ScopedToken', namespace_scope: null }));
+        }
         if (url.endsWith('/v1/sys/seal-status')) {
           return Promise.resolve(
             jsonResponse({

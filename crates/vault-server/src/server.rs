@@ -569,7 +569,7 @@ async fn handle_sighup(
     }
 }
 
-pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool) -> Result<(), String> {
+pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -> Result<(), String> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -615,6 +615,16 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool) -> Result<()
         (Some(r), Some(g), Some(resolver))
     };
 
+    let proxies = vault_api::TrustedProxies::parse(&cfg.server.trusted_proxies)?;
+    let dev_token = if dev {
+        let init = service.init(vault_service::InitRequest { shares: 1, threshold: 1 })
+            .await.map_err(|e| e.to_string())?;
+        service.unseal(init.shares.into_iter().next().ok_or("missing development share")?)
+            .await.map_err(|e| e.to_string())?;
+        Some(init.bootstrap_token)
+    } else {
+        None
+    };
     let authenticator = wire_authenticator(&cfg, storage, seal, clock);
 
     let bg_handle = service.start_background_tasks();
@@ -631,6 +641,7 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool) -> Result<()
         service.clone(),
         authenticator.clone(),
         RestConfig {
+            trusted_proxies: proxies.clone(),
             cors_allowed_origins: cfg.server.cors_allowed_origins.clone(),
             max_body_bytes: cfg.server.max_body_bytes,
             max_concurrency: cfg.server.max_concurrency,
@@ -640,7 +651,8 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool) -> Result<()
     );
     let grpc_rate_limiter = Arc::new(RateLimiter::new(rate_limit_cfg));
     let grpc_service =
-        GrpcVaultService::with_rate_limiter(service.clone(), authenticator, grpc_rate_limiter);
+        GrpcVaultService::with_rate_limiter(service.clone(), authenticator, grpc_rate_limiter)
+            .with_trusted_proxies(proxies);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -666,6 +678,12 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool) -> Result<()
         None => (None, None),
     };
 
+    if let Some(secret) = dev_token {
+        let token = std::str::from_utf8(secret.as_bytes())
+            .map_err(|_| "invalid development token")?;
+        eprintln!("Development bootstrap token (keep private): {token}");
+        eprintln!("curl -H 'Authorization: Bearer <token>' http://127.0.0.1:8200/v1/auth/self");
+    }
     let scheme = if insecure_allow_plaintext {
         "http"
     } else {

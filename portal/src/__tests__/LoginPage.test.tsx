@@ -201,8 +201,10 @@ describe('LoginPage', () => {
           }),
         );
       }
-      if (url.includes('/v1/namespaces/payments/keys?limit=1')) {
-        return Promise.resolve(jsonResponse({ items: [], total: 0, next_offset: null }));
+      if (url.includes('/v1/auth/self')) {
+        return Promise.resolve(jsonResponse({
+          id: 'token:1', auth_method: 'ScopedToken', namespace_scope: null,
+        }));
       }
       return Promise.reject(new Error(`Unexpected fetch: ${url}`));
     });
@@ -242,7 +244,7 @@ describe('LoginPage', () => {
           }),
         );
       }
-      if (url.includes('/v1/namespaces/default/keys?limit=1')) {
+      if (url.includes('/v1/auth/self')) {
         return Promise.resolve(
           jsonResponse(
             { error: { code: 'UNAUTHENTICATED', message: 'invalid token' } },

@@ -38,7 +38,7 @@ describe('AuthContext and API client interceptors', () => {
     vi.unstubAllGlobals();
   });
 
-  it('keeps tokens strictly in memory and accepts non-admin 403 login probe', async () => {
+  it('keeps tokens strictly in memory and checks non-admin identity without listing keys', async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -58,16 +58,14 @@ describe('AuthContext and API client interceptors', () => {
         }),
       )
       .mockResolvedValueOnce(
-        jsonResponse(
-          { error: { code: 'PERMISSION_DENIED', message: 'permission denied' } },
-          403,
-        ),
+        jsonResponse({ id: 'token:1', auth_method: 'ScopedToken', namespace_scope: null }),
       );
 
     await act(async () => {
       await result.current.loginWithToken('tc_tok_non_admin_secret', 'payments');
     });
 
+    expect(String(fetchMock.mock.calls[1][0])).toContain('/v1/auth/self');
     expect(result.current.isAuthenticated).toBe(true);
     expect(result.current.session?.token).toBe('tc_tok_non_admin_secret');
     expect(result.current.session?.namespace).toBe('payments');
@@ -207,7 +205,7 @@ describe('AuthContext and API client interceptors', () => {
     });
   });
 
-  it('rejects pre-auth 429, 500, and non-seal 503 responses during login probe', async () => {
+  it('rejects non-success responses during the identity probe', async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -226,6 +224,8 @@ describe('AuthContext and API client interceptors', () => {
       });
 
     for (const [status, code, msg] of [
+      [403, 'PERMISSION_DENIED', 'permission denied'],
+      [404, 'NOT_FOUND', 'identity endpoint unavailable'],
       [429, 'RATE_LIMITED', 'rate limit exceeded'],
       [500, 'INTERNAL', 'internal server error'],
       [503, 'AUDIT_UNAVAILABLE', 'audit subsystem unavailable'],

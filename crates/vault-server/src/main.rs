@@ -14,6 +14,9 @@ use crate::config::{parse_bool_env, ServerConfig};
 #[derive(Debug, Parser)]
 #[command(name = brand::DAEMON_NAME, version)]
 struct CliArgs {
+    /// Ephemeral, automatically unsealed loopback server. Ignores configuration overrides.
+    #[arg(long, conflicts_with_all = ["config", "insecure_allow_plaintext"])]
+    dev: bool,
     /// Path to TOML configuration file.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -65,6 +68,21 @@ async fn main() -> ExitCode {
         Err(err) => err.exit(),
     };
 
+    if args.dev {
+        let mut cfg = ServerConfig::default();
+        cfg.storage.backend = config::StorageBackendKind::Memory;
+        cfg.audit.json_file.enabled = false;
+        cfg.audit.stdout.enabled = true;
+        eprintln!("WARNING: local development only. Plaintext, ephemeral storage, automatic unseal.");
+        return match server::run(cfg, true, true).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                tracing::error!(%err, "development server failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let config_path = args.config.or_else(|| env_non_empty("CONFIG").map(PathBuf::from));
     let insecure_allow_plaintext = if args.insecure_allow_plaintext {
         true
@@ -108,7 +126,7 @@ async fn main() -> ExitCode {
         );
     }
 
-    if let Err(err) = server::run(cfg, insecure_allow_plaintext).await {
+    if let Err(err) = server::run(cfg, insecure_allow_plaintext, false).await {
         tracing::error!(error = %err, daemon = brand::DAEMON_NAME, "daemon terminated with error");
         return ExitCode::FAILURE;
     }

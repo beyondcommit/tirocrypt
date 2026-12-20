@@ -291,6 +291,12 @@ function paginationQuery(
 }
 
 export const api = {
+  authSelf: (opts?: RequestOptions) =>
+    apiFetch<{ id: string; auth_method: string; namespace_scope: string | null }>(
+      '/v1/auth/self',
+      opts,
+    ),
+
   // System Plane
   getHealth: async (opts?: RequestOptions): Promise<HealthResponse> => {
     const url = buildUrl('/v1/sys/health');

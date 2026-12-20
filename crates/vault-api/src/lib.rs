@@ -2,6 +2,8 @@
 
 pub mod error;
 pub mod grpc;
+mod proxy;
+pub use proxy::TrustedProxies;
 pub mod rate_limit;
 pub mod rest;
 pub mod tls;

@@ -34,6 +34,7 @@ pub struct ServerSettings {
     pub node_id: String,
     pub rest_listen_addr: SocketAddr,
     pub grpc_listen_addr: SocketAddr,
+    pub trusted_proxies: Vec<String>,
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
@@ -47,6 +48,7 @@ impl Default for ServerSettings {
             node_id: "node-1".to_string(),
             rest_listen_addr: SocketAddr::from(([127, 0, 0, 1], 8200)),
             grpc_listen_addr: SocketAddr::from(([127, 0, 0, 1], 8201)),
+            trusted_proxies: Vec::new(),
             cors_allowed_origins: Vec::new(),
             max_body_bytes: 10 * 1024 * 1024,
             max_concurrency: 1024,
@@ -483,6 +485,7 @@ impl ServerConfig {
         if self.server.max_concurrency == 0 {
             return Err("server.max_concurrency must be > 0".into());
         }
+        vault_api::TrustedProxies::parse(&self.server.trusted_proxies)?;
         if self.server.rest_listen_addr == self.server.grpc_listen_addr
             && self.server.rest_listen_addr.port() != 0
         {
