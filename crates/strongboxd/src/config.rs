@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use strongbox_api::RateLimitConfig;
 use strongbox_audit::CompositeMode;
 use strongbox_auth::{MtlsRule, OidcIssuerConfig};
 use strongbox_core::types::{
@@ -23,6 +24,7 @@ pub struct StrongboxConfig {
     pub audit: AuditConfig,
     pub auth: AuthConfig,
     pub service: ServiceSettings,
+    pub rate_limit: RateLimitSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +36,8 @@ pub struct ServerConfig {
     pub cors_allowed_origins: Vec<String>,
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
+    pub metrics_enabled: bool,
+    pub metrics_listen_addr: Option<SocketAddr>,
 }
 
 impl Default for ServerConfig {
@@ -45,17 +49,71 @@ impl Default for ServerConfig {
             cors_allowed_origins: Vec::new(),
             max_body_bytes: 10 * 1024 * 1024,
             max_concurrency: 1024,
+            metrics_enabled: true,
+            metrics_listen_addr: None,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const DEFAULT_TLS_RELOAD_INTERVAL_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TlsSettings {
     pub cert_path: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub client_ca_path: Option<PathBuf>,
     pub require_client_cert: bool,
+    pub reload_interval_secs: u64,
+}
+
+impl Default for TlsSettings {
+    fn default() -> Self {
+        Self {
+            cert_path: None,
+            key_path: None,
+            client_ca_path: None,
+            require_client_cert: false,
+            reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RateLimitSettings {
+    pub enabled: bool,
+    pub requests_per_sec: u32,
+    pub burst: u32,
+    pub unseal_requests_per_sec: u32,
+    pub unseal_burst: u32,
+    pub max_tracked_ips: usize,
+}
+
+impl Default for RateLimitSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            requests_per_sec: 500,
+            burst: 1000,
+            unseal_requests_per_sec: 2,
+            unseal_burst: 10,
+            max_tracked_ips: 16384,
+        }
+    }
+}
+
+impl RateLimitSettings {
+    pub fn to_rate_limit_config(&self) -> RateLimitConfig {
+        RateLimitConfig {
+            enabled: self.enabled,
+            requests_per_sec: self.requests_per_sec,
+            burst: self.burst,
+            unseal_requests_per_sec: self.unseal_requests_per_sec,
+            unseal_burst: self.unseal_burst,
+            max_tracked_ips: self.max_tracked_ips,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -243,6 +301,19 @@ impl StrongboxConfig {
                 .parse()
                 .map_err(|e| format!("invalid STRONGBOX_GRPC_LISTEN_ADDR '{val}': {e}"))?;
         }
+        if let Some(val) = get_env("STRONGBOX_METRICS_ENABLED") {
+            self.server.metrics_enabled = parse_bool_env("STRONGBOX_METRICS_ENABLED", &val)?;
+        }
+        if let Some(val) = get_env("STRONGBOX_METRICS_LISTEN_ADDR") {
+            self.server.metrics_listen_addr = if val.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    val.parse()
+                        .map_err(|e| format!("invalid STRONGBOX_METRICS_LISTEN_ADDR '{val}': {e}"))?,
+                )
+            };
+        }
         if let Some(val) = get_env("STRONGBOX_TLS_CERT_PATH") {
             self.tls.cert_path = (!val.trim().is_empty()).then(|| PathBuf::from(val));
         }
@@ -255,6 +326,11 @@ impl StrongboxConfig {
         if let Some(val) = get_env("STRONGBOX_TLS_REQUIRE_CLIENT_CERT") {
             self.tls.require_client_cert =
                 parse_bool_env("STRONGBOX_TLS_REQUIRE_CLIENT_CERT", &val)?;
+        }
+        if let Some(val) = get_env("STRONGBOX_TLS_RELOAD_INTERVAL_SECS") {
+            self.tls.reload_interval_secs = val
+                .parse()
+                .map_err(|e| format!("invalid STRONGBOX_TLS_RELOAD_INTERVAL_SECS '{val}': {e}"))?;
         }
         if let Some(val) = get_env("STRONGBOX_STORAGE_BACKEND") {
             self.storage.backend = match val.trim().to_ascii_lowercase().as_str() {
@@ -313,6 +389,34 @@ impl StrongboxConfig {
         if let Some(val) = get_env("STRONGBOX_ENABLE_SCHEDULER") {
             self.service.enable_scheduler = parse_bool_env("STRONGBOX_ENABLE_SCHEDULER", &val)?;
         }
+        if let Some(val) = get_env("STRONGBOX_RATE_LIMIT_ENABLED") {
+            self.rate_limit.enabled = parse_bool_env("STRONGBOX_RATE_LIMIT_ENABLED", &val)?;
+        }
+        if let Some(val) = get_env("STRONGBOX_RATE_LIMIT_REQUESTS_PER_SEC") {
+            self.rate_limit.requests_per_sec = val.parse().map_err(|e| {
+                format!("invalid STRONGBOX_RATE_LIMIT_REQUESTS_PER_SEC '{val}': {e}")
+            })?;
+        }
+        if let Some(val) = get_env("STRONGBOX_RATE_LIMIT_BURST") {
+            self.rate_limit.burst = val
+                .parse()
+                .map_err(|e| format!("invalid STRONGBOX_RATE_LIMIT_BURST '{val}': {e}"))?;
+        }
+        if let Some(val) = get_env("STRONGBOX_RATE_LIMIT_UNSEAL_REQUESTS_PER_SEC") {
+            self.rate_limit.unseal_requests_per_sec = val.parse().map_err(|e| {
+                format!("invalid STRONGBOX_RATE_LIMIT_UNSEAL_REQUESTS_PER_SEC '{val}': {e}")
+            })?;
+        }
+        if let Some(val) = get_env("STRONGBOX_RATE_LIMIT_UNSEAL_BURST") {
+            self.rate_limit.unseal_burst = val
+                .parse()
+                .map_err(|e| format!("invalid STRONGBOX_RATE_LIMIT_UNSEAL_BURST '{val}': {e}"))?;
+        }
+        if let Some(val) = get_env("STRONGBOX_RATE_LIMIT_MAX_TRACKED_IPS") {
+            self.rate_limit.max_tracked_ips = val.parse().map_err(|e| {
+                format!("invalid STRONGBOX_RATE_LIMIT_MAX_TRACKED_IPS '{val}': {e}")
+            })?;
+        }
         Ok(())
     }
 
@@ -366,6 +470,37 @@ impl StrongboxConfig {
             && self.server.rest_listen_addr.port() != 0
         {
             return Err("server.rest_listen_addr and server.grpc_listen_addr must differ".into());
+        }
+        if let Some(metrics_addr) = self.server.metrics_listen_addr {
+            if metrics_addr.port() != 0 {
+                if metrics_addr == self.server.rest_listen_addr {
+                    return Err(
+                        "server.metrics_listen_addr and server.rest_listen_addr must differ".into(),
+                    );
+                }
+                if metrics_addr == self.server.grpc_listen_addr {
+                    return Err(
+                        "server.metrics_listen_addr and server.grpc_listen_addr must differ".into(),
+                    );
+                }
+            }
+        }
+        if self.rate_limit.enabled {
+            if self.rate_limit.requests_per_sec == 0 {
+                return Err("rate_limit.requests_per_sec must be > 0".into());
+            }
+            if self.rate_limit.burst == 0 {
+                return Err("rate_limit.burst must be > 0".into());
+            }
+            if self.rate_limit.unseal_requests_per_sec == 0 {
+                return Err("rate_limit.unseal_requests_per_sec must be > 0".into());
+            }
+            if self.rate_limit.unseal_burst == 0 {
+                return Err("rate_limit.unseal_burst must be > 0".into());
+            }
+            if self.rate_limit.max_tracked_ips == 0 {
+                return Err("rate_limit.max_tracked_ips must be > 0".into());
+            }
         }
 
         match self.storage.backend {
@@ -507,5 +642,81 @@ mod tests {
 
         cfg.audit.postgres.enabled = true;
         assert!(cfg.validate(true).is_err());
+    }
+
+    #[test]
+    fn rate_limit_metrics_and_tls_reload_defaults_match_spec() {
+        let cfg = StrongboxConfig::default();
+        assert!(cfg.server.metrics_enabled);
+        assert!(cfg.server.metrics_listen_addr.is_none());
+        assert_eq!(cfg.tls.reload_interval_secs, 60);
+
+        assert!(cfg.rate_limit.enabled);
+        assert_eq!(cfg.rate_limit.requests_per_sec, 500);
+        assert_eq!(cfg.rate_limit.burst, 1000);
+        assert_eq!(cfg.rate_limit.unseal_requests_per_sec, 2);
+        assert_eq!(cfg.rate_limit.unseal_burst, 10);
+        assert_eq!(cfg.rate_limit.max_tracked_ips, 16384);
+    }
+
+    #[test]
+    fn rate_limit_and_metrics_listen_addr_validation_and_env_overrides() {
+        let mut cfg = StrongboxConfig::default();
+        cfg.rate_limit.requests_per_sec = 0;
+        assert!(cfg.validate(true).is_err());
+
+        cfg = StrongboxConfig::default();
+        cfg.rate_limit.burst = 0;
+        assert!(cfg.validate(true).is_err());
+
+        cfg = StrongboxConfig::default();
+        cfg.rate_limit.unseal_requests_per_sec = 0;
+        assert!(cfg.validate(true).is_err());
+
+        cfg = StrongboxConfig::default();
+        cfg.rate_limit.unseal_burst = 0;
+        assert!(cfg.validate(true).is_err());
+
+        cfg = StrongboxConfig::default();
+        cfg.rate_limit.max_tracked_ips = 0;
+        assert!(cfg.validate(true).is_err());
+
+        // Disabled rate limiter allows zero values.
+        cfg.rate_limit.enabled = false;
+        assert!(cfg.validate(true).is_ok());
+
+        // Dedicated metrics listener must not collide with REST or gRPC ports.
+        let mut collision = StrongboxConfig::default();
+        collision.server.metrics_listen_addr = Some(collision.server.rest_listen_addr);
+        assert!(collision.validate(true).is_err());
+        collision.server.metrics_listen_addr = Some(collision.server.grpc_listen_addr);
+        assert!(collision.validate(true).is_err());
+
+        let env = HashMap::from([
+            ("STRONGBOX_METRICS_ENABLED", "false"),
+            ("STRONGBOX_METRICS_LISTEN_ADDR", "127.0.0.1:9090"),
+            ("STRONGBOX_TLS_RELOAD_INTERVAL_SECS", "0"),
+            ("STRONGBOX_RATE_LIMIT_ENABLED", "true"),
+            ("STRONGBOX_RATE_LIMIT_REQUESTS_PER_SEC", "250"),
+            ("STRONGBOX_RATE_LIMIT_BURST", "500"),
+            ("STRONGBOX_RATE_LIMIT_UNSEAL_REQUESTS_PER_SEC", "3"),
+            ("STRONGBOX_RATE_LIMIT_UNSEAL_BURST", "6"),
+            ("STRONGBOX_RATE_LIMIT_MAX_TRACKED_IPS", "4096"),
+        ]);
+        let mut overridden = StrongboxConfig::default();
+        overridden
+            .apply_env_overrides_with(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        assert!(!overridden.server.metrics_enabled);
+        assert_eq!(
+            overridden.server.metrics_listen_addr,
+            Some(SocketAddr::from(([127, 0, 0, 1], 9090)))
+        );
+        assert_eq!(overridden.tls.reload_interval_secs, 0);
+        assert_eq!(overridden.rate_limit.requests_per_sec, 250);
+        assert_eq!(overridden.rate_limit.burst, 500);
+        assert_eq!(overridden.rate_limit.unseal_requests_per_sec, 3);
+        assert_eq!(overridden.rate_limit.unseal_burst, 6);
+        assert_eq!(overridden.rate_limit.max_tracked_ips, 4096);
     }
 }

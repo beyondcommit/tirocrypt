@@ -86,6 +86,11 @@ pub enum Command {
     Init(InitArgs),
     /// Submit a Shamir unseal share (reads from stdin when '-' or --stdin is used).
     Unseal(UnsealArgs),
+    /// Manage Shamir key-share rekey operations.
+    Rekey {
+        #[command(subcommand)]
+        cmd: RekeyCommand,
+    },
     /// Immediately seal the Strongbox node.
     Seal,
     /// Show node health and seal status.
@@ -148,11 +153,41 @@ pub struct UnsealArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum RekeyCommand {
+    /// Start a quorum-authorized Shamir rekey operation.
+    Init {
+        #[arg(long)]
+        new_shares: u8,
+        #[arg(long)]
+        new_threshold: u8,
+    },
+    /// Submit an existing Shamir share toward an active rekey operation.
+    Update {
+        #[arg(long)]
+        nonce: String,
+        /// Base64-encoded Shamir share, or '-' to read from stdin.
+        share: Option<String>,
+        /// Read base64-encoded Shamir share from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Cancel an in-progress rekey operation.
+    Cancel,
+    /// Check current rekey status.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum NsCommand {
     /// Create a namespace.
     Create { name: String },
     /// List all namespaces.
-    List,
+    List {
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
     /// Get namespace details.
     Get { name: String },
 }
@@ -178,7 +213,14 @@ pub enum KeyCommand {
     /// Get a key specification.
     Get { name: String },
     /// List key specifications in the namespace.
-    List,
+    List {
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// List key version metadata for a key specification.
+    Versions { name: String },
     /// Rotate a key specification to a new version.
     Rotate { name: String },
     /// Update key specification policy fields.
@@ -227,10 +269,31 @@ pub enum PolicyCommand {
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
     },
+    /// Update an existing policy's rules (PUT).
+    Update {
+        name: String,
+        #[arg(long, conflicts_with = "rules_file")]
+        rules_json: Option<String>,
+        #[arg(long)]
+        rules_file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = EffectArg::Allow)]
+        effect: EffectArg,
+        #[arg(long)]
+        pattern: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        actions: Vec<String>,
+    },
     /// Get a policy by name.
     Get { name: String },
     /// List policies in the namespace.
-    List,
+    List {
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// List bindings attached to a policy.
+    Bindings { name: String },
     /// Delete a policy by name.
     Delete { name: String },
     /// Bind a policy to a principal or role.
@@ -256,7 +319,12 @@ pub enum TokenCommand {
         ttl_secs: u64,
     },
     /// List service tokens in the namespace.
-    List,
+    List {
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
     /// Revoke a service token by UUID.
     Revoke { id: Uuid },
 }
@@ -394,8 +462,89 @@ fn resolve_aad_b64(aad: Option<String>, aad_b64: Option<String>) -> Result<Optio
 }
 
 fn parse_action(raw: &str) -> Result<Action, String> {
-    serde_json::from_value(Value::String(raw.to_string()))
-        .map_err(|_| format!("unknown policy action '{raw}'"))
+    let normalized: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "encrypt" => Ok(Action::Encrypt),
+        "decrypt" => Ok(Action::Decrypt),
+        "rewrap" => Ok(Action::Rewrap),
+        "generatedatakey" => Ok(Action::GenerateDataKey),
+        "decryptdatakey" => Ok(Action::DecryptDataKey),
+        "rewrapdatakey" => Ok(Action::RewrapDataKey),
+        "keyread" => Ok(Action::KeyRead),
+        "keycreate" => Ok(Action::KeyCreate),
+        "keyupdate" => Ok(Action::KeyUpdate),
+        "keyrotate" => Ok(Action::KeyRotate),
+        "keydelete" => Ok(Action::KeyDelete),
+        "policyadmin" => Ok(Action::PolicyAdmin),
+        "tokenadmin" => Ok(Action::TokenAdmin),
+        "auditread" => Ok(Action::AuditRead),
+        "namespaceadmin" => Ok(Action::NamespaceAdmin),
+        "systemadmin" => Ok(Action::SystemAdmin),
+        _ => Err(format!("unknown policy action '{raw}'")),
+    }
+}
+
+fn resolve_share_input(share: Option<&str>, stdin: bool) -> Result<Zeroizing<String>, String> {
+    match (share, stdin) {
+        (Some("-"), _) | (None, true) => read_stdin_trimmed_secret("share"),
+        (Some(s), false) => {
+            let trimmed = Zeroizing::new(s.trim().to_string());
+            if trimmed.is_empty() {
+                return Err("share must not be empty".into());
+            }
+            Ok(trimmed)
+        }
+        (Some(_), true) => Err("cannot specify both positional share and --stdin".into()),
+        (None, false) => Err("share is required (pass <SHARE>, '-', or --stdin)".into()),
+    }
+}
+
+fn resolve_policy_rules(
+    rules_json: Option<String>,
+    rules_file: Option<PathBuf>,
+    effect: EffectArg,
+    pattern: Option<String>,
+    actions: Vec<String>,
+) -> Result<Vec<PolicyRule>, String> {
+    if let Some(raw) = rules_json {
+        serde_json::from_str(&raw).map_err(|e| format!("invalid --rules-json: {e}"))
+    } else if let Some(path) = rules_file {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read rules file '{}': {e}", path.display()))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))
+    } else if let Some(pat) = pattern {
+        if actions.is_empty() {
+            return Err("--actions is required when using --pattern".into());
+        }
+        let parsed_actions = actions
+            .iter()
+            .map(|a| parse_action(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(vec![PolicyRule {
+            effect: effect.into(),
+            key_spec_pattern: pat,
+            actions: parsed_actions,
+        }])
+    } else {
+        Err("provide --rules-json, --rules-file, or (--pattern and --actions)".into())
+    }
+}
+
+fn pagination_query(offset: Option<u64>, limit: Option<u64>) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    if let Some(o) = offset {
+        params.push(("offset".into(), o.to_string()));
+    }
+    if let Some(l) = limit {
+        params.push(("limit".into(), l.to_string()));
+    }
+    params
 }
 
 fn print_json(val: &Value) -> Result<(), String> {
@@ -438,22 +587,52 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
             print_json(&res)
         }
         Command::Unseal(args) => {
-            let share: Zeroizing<String> = match (args.share.as_deref(), args.stdin) {
-                (Some("-"), _) | (None, true) => read_stdin_trimmed_secret("share")?,
-                (Some(s), false) => Zeroizing::new(s.trim().to_string()),
-                (Some(_), true) => {
-                    return Err("cannot specify both positional share and --stdin".into())
-                }
-                (None, false) => {
-                    return Err("share is required (pass <SHARE>, '-', or --stdin)".into())
-                }
-            };
+            let share = resolve_share_input(args.share.as_deref(), args.stdin)?;
             let payload = Zeroizing::new(json!({ "share": share.as_str() }).to_string());
             let body: Value = serde_json::from_str(&payload)
                 .map_err(|e| format!("internal JSON error: {e}"))?;
             let res = client.post_json("/v1/sys/unseal", &body, false).await?;
             print_json(&res)
         }
+        Command::Rekey { cmd } => match cmd {
+            RekeyCommand::Init {
+                new_shares,
+                new_threshold,
+            } => {
+                let res = client
+                    .post_json(
+                        "/v1/sys/rekey/init",
+                        &json!({ "new_shares": new_shares, "new_threshold": new_threshold }),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            RekeyCommand::Update {
+                nonce,
+                share,
+                stdin,
+            } => {
+                let share = resolve_share_input(share.as_deref(), stdin)?;
+                let payload =
+                    Zeroizing::new(json!({ "nonce": nonce, "share": share.as_str() }).to_string());
+                let body: Value = serde_json::from_str(&payload)
+                    .map_err(|e| format!("internal JSON error: {e}"))?;
+                let res = client.post_json("/v1/sys/rekey/update", &body, false).await?;
+                print_json(&res)
+            }
+            RekeyCommand::Cancel => {
+                let res = client
+                    .delete("/v1/sys/rekey")
+                    .await?
+                    .unwrap_or_else(|| json!({ "canceled": true }));
+                print_json(&res)
+            }
+            RekeyCommand::Status => {
+                let res = client.get("/v1/sys/rekey/status").await?;
+                print_json(&res)
+            }
+        },
         Command::Seal => {
             let res = client.post_empty("/v1/sys/seal", true).await?;
             print_json(&res)
@@ -477,8 +656,9 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
-            NsCommand::List => {
-                let res = client.get_with_query("/v1/namespaces", &[], true).await?;
+            NsCommand::List { offset, limit } => {
+                let params = pagination_query(offset, limit);
+                let res = client.get_with_query("/v1/namespaces", &params, true).await?;
                 print_json(&res)
             }
             NsCommand::Get { name } => {
@@ -525,9 +705,20 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
-            KeyCommand::List => {
+            KeyCommand::List { offset, limit } => {
+                let params = pagination_query(offset, limit);
                 let res = client
-                    .get_with_query(&format!("/v1/namespaces/{namespace}/keys"), &[], true)
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/keys"), &params, true)
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::Versions { name } => {
+                let res = client
+                    .get_with_query(
+                        &format!("/v1/namespaces/{namespace}/keys/{name}/versions"),
+                        &[],
+                        true,
+                    )
                     .await?;
                 print_json(&res)
             }
@@ -651,39 +842,31 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 pattern,
                 actions,
             } => {
-                let rules: Vec<PolicyRule> = if let Some(raw) = rules_json {
-                    serde_json::from_str(&raw)
-                        .map_err(|e| format!("invalid --rules-json: {e}"))?
-                } else if let Some(path) = rules_file {
-                    let raw = std::fs::read_to_string(&path).map_err(|e| {
-                        format!("failed to read rules file '{}': {e}", path.display())
-                    })?;
-                    serde_json::from_str(&raw)
-                        .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))?
-                } else if let Some(pat) = pattern {
-                    if actions.is_empty() {
-                        return Err("--actions is required when using --pattern".into());
-                    }
-                    let parsed_actions = actions
-                        .iter()
-                        .map(|a| parse_action(a))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    vec![PolicyRule {
-                        effect: effect.into(),
-                        key_spec_pattern: pat,
-                        actions: parsed_actions,
-                    }]
-                } else {
-                    return Err(
-                        "provide --rules-json, --rules-file, or (--pattern and --actions)".into(),
-                    );
-                };
-
+                let rules =
+                    resolve_policy_rules(rules_json, rules_file, effect, pattern, actions)?;
                 let res = client
                     .post_json(
                         &format!("/v1/namespaces/{namespace}/policies"),
                         &json!({ "name": name, "rules": rules }),
                         true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::Update {
+                name,
+                rules_json,
+                rules_file,
+                effect,
+                pattern,
+                actions,
+            } => {
+                let rules =
+                    resolve_policy_rules(rules_json, rules_file, effect, pattern, actions)?;
+                let res = client
+                    .put_json(
+                        &format!("/v1/namespaces/{namespace}/policies/{name}"),
+                        &json!({ "rules": rules }),
                     )
                     .await?;
                 print_json(&res)
@@ -698,9 +881,24 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
-            PolicyCommand::List => {
+            PolicyCommand::List { offset, limit } => {
+                let params = pagination_query(offset, limit);
                 let res = client
-                    .get_with_query(&format!("/v1/namespaces/{namespace}/policies"), &[], true)
+                    .get_with_query(
+                        &format!("/v1/namespaces/{namespace}/policies"),
+                        &params,
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::Bindings { name } => {
+                let res = client
+                    .get_with_query(
+                        &format!("/v1/namespaces/{namespace}/policies/{name}/bindings"),
+                        &[],
+                        true,
+                    )
                     .await?;
                 print_json(&res)
             }
@@ -756,9 +954,10 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
-            TokenCommand::List => {
+            TokenCommand::List { offset, limit } => {
+                let params = pagination_query(offset, limit);
                 let res = client
-                    .get_with_query(&format!("/v1/namespaces/{namespace}/tokens"), &[], true)
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/tokens"), &params, true)
                     .await?;
                 print_json(&res)
             }
@@ -1001,5 +1200,123 @@ mod tests {
     fn offline_audit_verify_rejects_bad_pubkey_length() {
         let err = run_offline_audit_verify("AAAA", &PathBuf::from("nonexistent.jsonl")).unwrap_err();
         assert!(err.contains("32 bytes"));
+    }
+
+    #[test]
+    fn parse_action_accepts_case_kebab_snake_and_pascal() {
+        assert_eq!(parse_action("encrypt").unwrap(), Action::Encrypt);
+        assert_eq!(parse_action("Encrypt").unwrap(), Action::Encrypt);
+        assert_eq!(parse_action("ENCRYPT").unwrap(), Action::Encrypt);
+        assert_eq!(parse_action("generate-data-key").unwrap(), Action::GenerateDataKey);
+        assert_eq!(parse_action("generate_data_key").unwrap(), Action::GenerateDataKey);
+        assert_eq!(parse_action("GenerateDataKey").unwrap(), Action::GenerateDataKey);
+        assert_eq!(parse_action("decrypt-data-key").unwrap(), Action::DecryptDataKey);
+        assert_eq!(parse_action("rewrap_data_key").unwrap(), Action::RewrapDataKey);
+        assert_eq!(parse_action("key-read").unwrap(), Action::KeyRead);
+        assert_eq!(parse_action("key_create").unwrap(), Action::KeyCreate);
+        assert_eq!(parse_action("KeyUpdate").unwrap(), Action::KeyUpdate);
+        assert_eq!(parse_action("key-rotate").unwrap(), Action::KeyRotate);
+        assert_eq!(parse_action("key_delete").unwrap(), Action::KeyDelete);
+        assert_eq!(parse_action("policy-admin").unwrap(), Action::PolicyAdmin);
+        assert_eq!(parse_action("token_admin").unwrap(), Action::TokenAdmin);
+        assert_eq!(parse_action("audit-read").unwrap(), Action::AuditRead);
+        assert_eq!(parse_action("namespace_admin").unwrap(), Action::NamespaceAdmin);
+        assert_eq!(parse_action("system-admin").unwrap(), Action::SystemAdmin);
+        assert!(parse_action("not-a-real-action").is_err());
+    }
+
+    #[test]
+    fn pagination_query_and_day2_subcommands_parse() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Harness {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+
+        assert_eq!(pagination_query(None, None), Vec::<(String, String)>::new());
+        assert_eq!(
+            pagination_query(Some(10), Some(25)),
+            vec![
+                ("offset".into(), "10".into()),
+                ("limit".into(), "25".into())
+            ]
+        );
+
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "rekey",
+            "init",
+            "--new-shares",
+            "5",
+            "--new-threshold",
+            "3"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "rekey",
+            "update",
+            "--nonce",
+            "n1",
+            "--stdin"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from(["strongbox-cli", "rekey", "status"]).is_ok());
+        assert!(Harness::try_parse_from(["strongbox-cli", "rekey", "cancel"]).is_ok());
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "policy",
+            "update",
+            "app-policy",
+            "--pattern",
+            "card-*",
+            "--actions",
+            "encrypt,decrypt"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from(["strongbox-cli", "policy", "bindings", "app-policy"]).is_ok());
+        assert!(Harness::try_parse_from(["strongbox-cli", "key", "versions", "card-vault"]).is_ok());
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "ns",
+            "list",
+            "--offset",
+            "5",
+            "--limit",
+            "10"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "key",
+            "list",
+            "--offset",
+            "0",
+            "--limit",
+            "50"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "policy",
+            "list",
+            "--offset",
+            "1",
+            "--limit",
+            "20"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            "strongbox-cli",
+            "token",
+            "list",
+            "--offset",
+            "2",
+            "--limit",
+            "15"
+        ])
+        .is_ok());
     }
 }

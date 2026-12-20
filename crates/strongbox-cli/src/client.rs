@@ -114,6 +114,10 @@ impl VaultClient {
         self.request_json(Method::PATCH, path, Some(body), true).await
     }
 
+    pub async fn put_json<B: Serialize>(&self, path: &str, body: &B) -> Result<Value, String> {
+        self.request_json(Method::PUT, path, Some(body), true).await
+    }
+
     pub async fn delete(&self, path: &str) -> Result<Option<Value>, String> {
         let resp = self
             .send(Method::DELETE, path, Option::<&Value>::None, true)

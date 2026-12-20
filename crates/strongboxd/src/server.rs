@@ -7,14 +7,19 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use axum::Router;
 use axum_server::accept::Accept;
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::Handle;
 use strongbox_api::proto::vault_service_server::VaultServiceServer;
 use strongbox_api::{
-    build_router, build_server_config, extract_peer_identities, PeerIdentities, RestConfig,
-    StrongboxGrpcService, TlsConfig,
+    build_reloadable_server_config, build_router, extract_peer_identities, PeerIdentities,
+    RateLimiter, ReloadableCertResolver, RestConfig, StrongboxGrpcService, TlsConfig,
 };
 use strongbox_audit::{
     CompositeAuditSink, JsonFileAuditSink, PostgresAuditSink, StdoutAuditSink,
@@ -24,7 +29,7 @@ use strongbox_auth::{
 };
 use strongbox_core::{AuditSink, Authenticator, Seal, StorageBackend, SystemClock};
 use strongbox_crypto::{CipherRegistry, ShamirSeal};
-use strongbox_service::VaultService;
+use strongbox_service::{VaultMetrics, VaultService};
 use strongbox_storage::{InMemoryStorage, PostgresStorage, SqliteStorage};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -36,6 +41,7 @@ use zeroize::Zeroizing;
 use crate::config::{StorageBackendKind, StrongboxConfig};
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 #[derive(Clone, Debug)]
 struct MtlsRestAcceptor {
@@ -220,7 +226,8 @@ fn wire_authenticator(
 
 fn build_tls_configs(
     cfg: &StrongboxConfig,
-) -> Result<(RustlsConfig, ServerTlsConfig), String> {
+    metrics: Arc<VaultMetrics>,
+) -> Result<(RustlsConfig, ServerTlsConfig, Arc<ReloadableCertResolver>), String> {
     let cert_path = cfg
         .tls
         .cert_path
@@ -239,7 +246,11 @@ fn build_tls_configs(
         require_client_cert: cfg.tls.require_client_cert,
     };
 
-    let mut rest_server_cfg = build_server_config(&tls_cfg)
+    let cert_resolver = Arc::new(
+        ReloadableCertResolver::load(&cert_path, &key_path, Some(metrics))
+            .map_err(|e| format!("failed to load reloadable TLS certificate/key: {e}"))?,
+    );
+    let mut rest_server_cfg = build_reloadable_server_config(&tls_cfg, cert_resolver.clone())
         .map_err(|e| format!("failed to build REST TLS config: {e}"))?;
     rest_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let rest_rustls = RustlsConfig::from_config(Arc::new(rest_server_cfg));
@@ -264,7 +275,7 @@ fn build_tls_configs(
             .client_auth_optional(!cfg.tls.require_client_cert);
     }
 
-    Ok((rest_rustls, grpc_tls))
+    Ok((rest_rustls, grpc_tls, cert_resolver))
 }
 
 async fn wait_for_shutdown_signal() {
@@ -408,16 +419,101 @@ fn spawn_grpc_server(
     Ok((bound_addr, task))
 }
 
+async fn metrics_handler(State(service): State<Arc<VaultService>>) -> Response {
+    let health = service.health().await;
+    let body = service.metrics().render_prometheus(health.seal_state);
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE))],
+        body,
+    )
+        .into_response()
+}
+
+fn spawn_metrics_server(
+    service: Arc<VaultService>,
+    listen_addr: SocketAddr,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<(), String>>), String> {
+    let std_listener = std::net::TcpListener::bind(listen_addr)
+        .map_err(|e| format!("failed to bind metrics listener on {listen_addr}: {e}"))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set metrics listener nonblocking: {e}"))?;
+    let listener = TcpListener::from_std(std_listener)
+        .map_err(|e| format!("failed to adopt metrics listener: {e}"))?;
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to read metrics listener local_addr: {e}"))?;
+
+    let router = Router::new()
+        .route("/metrics", get(metrics_handler))
+        .with_state(service);
+
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(wait_for_watch_shutdown(shutdown_rx))
+            .await
+            .map_err(|e| format!("metrics server failed: {e}"))
+    });
+    Ok((bound_addr, task))
+}
+
+async fn wait_optional_task(
+    task: &mut Option<tokio::task::JoinHandle<Result<(), String>>>,
+) -> Result<Result<(), String>, tokio::task::JoinError> {
+    match task {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_optional_interval(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(timer) => {
+            timer.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(unix)]
+async fn wait_sighup(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(stream) => {
+            if stream.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_sighup(_signal: &mut Option<()>) {
+    std::future::pending::<()>().await;
+}
+
+async fn handle_sighup(
+    cert_resolver: Option<&Arc<ReloadableCertResolver>>,
+    service: &Arc<VaultService>,
+) {
+    tracing::info!("SIGHUP received; reloading TLS certificates and audit sinks");
+    if let Some(resolver) = cert_resolver {
+        if let Err(err) = resolver.reload() {
+            tracing::warn!(error = %err, "SIGHUP TLS certificate reload failed");
+        }
+    }
+    if let Err(err) = service.reopen_audit_sinks().await {
+        tracing::error!(error = %err, "SIGHUP audit sink reopen failed");
+    } else {
+        tracing::info!("reopened audit sinks on SIGHUP");
+    }
+}
+
 pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result<(), String> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let (rest_tls, grpc_tls) = if insecure_allow_plaintext {
-        (None, None)
-    } else {
-        let (r, g) = build_tls_configs(&cfg)?;
-        (Some(r), Some(g))
-    };
 
     let wired_storage = wire_storage(&cfg).await?;
     let storage = wired_storage.as_backend();
@@ -454,9 +550,24 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
         audit_sink,
         clock.clone(),
     ));
+    let (rest_tls, grpc_tls, cert_resolver) = if insecure_allow_plaintext {
+        (None, None, None)
+    } else {
+        let (r, g, resolver) = build_tls_configs(&cfg, service.metrics())?;
+        (Some(r), Some(g), Some(resolver))
+    };
+
     let authenticator = wire_authenticator(&cfg, storage, seal, clock);
 
     let bg_handle = service.start_background_tasks();
+
+    let dedicated_metrics_addr = if cfg.server.metrics_enabled {
+        cfg.server.metrics_listen_addr
+    } else {
+        None
+    };
+    let rest_metrics_enabled = cfg.server.metrics_enabled && dedicated_metrics_addr.is_none();
+    let rate_limit_cfg = cfg.rate_limit.to_rate_limit_config();
 
     let router = build_router(
         service.clone(),
@@ -465,9 +576,13 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
             cors_allowed_origins: cfg.server.cors_allowed_origins.clone(),
             max_body_bytes: cfg.server.max_body_bytes,
             max_concurrency: cfg.server.max_concurrency,
+            metrics_enabled: rest_metrics_enabled,
+            rate_limit: rate_limit_cfg.clone(),
         },
     );
-    let grpc_service = StrongboxGrpcService::new(service.clone(), authenticator);
+    let grpc_rate_limiter = Arc::new(RateLimiter::new(rate_limit_cfg));
+    let grpc_service =
+        StrongboxGrpcService::with_rate_limiter(service.clone(), authenticator, grpc_rate_limiter);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -483,8 +598,15 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
         grpc_tls,
         cfg.server.max_body_bytes,
         cfg.server.max_concurrency,
-        shutdown_rx,
+        shutdown_rx.clone(),
     )?;
+    let (metrics_addr, mut metrics_task) = match dedicated_metrics_addr {
+        Some(addr) => {
+            let (bound, task) = spawn_metrics_server(service.clone(), addr, shutdown_rx)?;
+            (Some(bound), Some(task))
+        }
+        None => (None, None),
+    };
 
     let scheme = if insecure_allow_plaintext {
         "http"
@@ -495,28 +617,73 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
         node_id = %cfg.server.node_id,
         rest_addr = %format!("{scheme}://{rest_addr}"),
         grpc_addr = %format!("{scheme}://{grpc_addr}"),
+        metrics_addr = ?metrics_addr.map(|a| format!("http://{a}/metrics")),
+        metrics_enabled = cfg.server.metrics_enabled,
         tls_enabled = !insecure_allow_plaintext,
+        tls_reload_interval_secs = cfg.tls.reload_interval_secs,
         "strongboxd listening"
     );
 
+    #[cfg(unix)]
+    let mut sighup_stream = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to register SIGHUP handler");
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let mut sighup_stream: Option<()> = None;
+
+    let mut tls_poll_interval = if cert_resolver.is_some() && cfg.tls.reload_interval_secs > 0 {
+        let mut interval = tokio::time::interval(Duration::from_secs(cfg.tls.reload_interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        Some(interval)
+    } else {
+        None
+    };
+
     let mut fatal_err: Option<String> = None;
 
-    tokio::select! {
-        _ = wait_for_shutdown_signal() => {
-            tracing::info!("shutdown signal received; sealing node and draining listeners");
-        }
-        res = &mut rest_task => {
-            match res {
-                Ok(Ok(())) => fatal_err = Some("REST listener exited unexpectedly".into()),
-                Ok(Err(e)) => fatal_err = Some(e),
-                Err(e) => fatal_err = Some(format!("REST task panicked: {e}")),
+    loop {
+        tokio::select! {
+            _ = wait_for_shutdown_signal() => {
+                tracing::info!("shutdown signal received; sealing node and draining listeners");
+                break;
             }
-        }
-        res = &mut grpc_task => {
-            match res {
-                Ok(Ok(())) => fatal_err = Some("gRPC listener exited unexpectedly".into()),
-                Ok(Err(e)) => fatal_err = Some(e),
-                Err(e) => fatal_err = Some(format!("gRPC task panicked: {e}")),
+            _ = wait_sighup(&mut sighup_stream) => {
+                handle_sighup(cert_resolver.as_ref(), &service).await;
+            }
+            _ = wait_optional_interval(&mut tls_poll_interval) => {
+                if let Some(resolver) = &cert_resolver {
+                    let _ = resolver.reload_if_modified();
+                }
+            }
+            res = &mut rest_task => {
+                match res {
+                    Ok(Ok(())) => fatal_err = Some("REST listener exited unexpectedly".into()),
+                    Ok(Err(e)) => fatal_err = Some(e),
+                    Err(e) => fatal_err = Some(format!("REST task panicked: {e}")),
+                }
+                break;
+            }
+            res = &mut grpc_task => {
+                match res {
+                    Ok(Ok(())) => fatal_err = Some("gRPC listener exited unexpectedly".into()),
+                    Ok(Err(e)) => fatal_err = Some(e),
+                    Err(e) => fatal_err = Some(format!("gRPC task panicked: {e}")),
+                }
+                break;
+            }
+            res = wait_optional_task(&mut metrics_task) => {
+                metrics_task = None;
+                match res {
+                    Ok(Ok(())) => fatal_err = Some("metrics listener exited unexpectedly".into()),
+                    Ok(Err(e)) => fatal_err = Some(e),
+                    Err(e) => fatal_err = Some(format!("metrics task panicked: {e}")),
+                }
+                break;
             }
         }
     }
@@ -531,6 +698,9 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
         let _ = bg_handle.await;
         let _ = rest_task.await;
         let _ = grpc_task.await;
+        if let Some(task) = metrics_task {
+            let _ = task.await;
+        }
     })
     .await;
 

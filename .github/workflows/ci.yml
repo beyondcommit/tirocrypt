@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-deps-and-lint:
+    name: Zero-New-Deps & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify zero new external Cargo crates
+        run: |
+          python3 - <<'PY'
+          import glob, pathlib, tomllib
+
+          approved = {
+              "aes-gcm", "aes-gcm-siv", "async-trait", "axum", "axum-server",
+              "base64", "chacha20poly1305", "chrono", "clap", "ed25519-dalek",
+              "futures-core", "futures-util", "hkdf", "hmac", "http",
+              "jsonwebtoken", "proptest", "prost", "prost-types",
+              "protoc-bin-vendored", "rand_core", "reqwest", "rustls",
+              "rustls-pemfile", "rustls-pki-types", "serde", "serde_json",
+              "sha2", "sqlx", "strongbox-core", "subtle", "thiserror", "toml",
+              "tokio", "tokio-rustls", "tokio-stream", "tonic", "tonic-build",
+              "tower", "tower-http", "tracing", "tracing-subscriber", "uuid",
+              "x509-parser", "zeroize",
+          }
+
+          approved_dev = approved | {"ring", "rsa"}
+
+          root = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+          ws_deps = set(root.get("workspace", {}).get("dependencies", {}).keys())
+          extra = ws_deps - approved
+          assert not extra, f"Unapproved workspace dependencies in Cargo.toml: {sorted(extra)}"
+
+          for mf in sorted(glob.glob("crates/*/Cargo.toml")):
+              doc = tomllib.loads(pathlib.Path(mf).read_text())
+              for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  allow = approved_dev if sec == "dev-dependencies" else approved
+                  for name, spec in doc.get(sec, {}).items():
+                      if isinstance(spec, dict) and "path" in spec:
+                          continue
+                      assert name in allow, f"Unapproved crate '{name}' in {mf} [{sec}]"
+          print(f"Verified {len(ws_deps)} approved workspace dependencies.")
+          PY
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  test:
+    name: Workspace Tests (with Postgres 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: strongbox
+          POSTGRES_PASSWORD: strongbox
+          POSTGRES_DB: strongbox_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U strongbox -d strongbox_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      STRONGBOX_TEST_POSTGRES_URL: postgres://strongbox:strongbox@127.0.0.1:5432/strongbox_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --locked --workspace
+
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t strongbox:ci .

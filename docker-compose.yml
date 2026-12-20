@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: strongbox
+      POSTGRES_USER: strongbox
+      POSTGRES_PASSWORD: strongbox-dev-password
+    ports:
+      - "5432:5432"
+    volumes:
+      - strongbox_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U strongbox -d strongbox"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  strongboxd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # WARNING: --insecure-allow-plaintext is for local development compose ONLY.
+    # For production deployments, mount TLS certs and remove --insecure-allow-plaintext.
+    command: ["--insecure-allow-plaintext"]
+    environment:
+      STRONGBOX_NODE_ID: "node-1"
+      STRONGBOX_REST_LISTEN_ADDR: "0.0.0.0:8200"
+      STRONGBOX_GRPC_LISTEN_ADDR: "0.0.0.0:8201"
+      STRONGBOX_STORAGE_BACKEND: "postgres"
+      STRONGBOX_DATABASE_URL: "postgres://strongbox:strongbox-dev-password@postgres:5432/strongbox"
+      STRONGBOX_STORAGE_MAX_CONNECTIONS: "16"
+      STRONGBOX_AUDIT_MODE: "all_must_succeed"
+      STRONGBOX_AUDIT_JSON_FILE_ENABLED: "true"
+      STRONGBOX_AUDIT_JSON_FILE_PATH: "/var/log/strongbox/audit.jsonl"
+      STRONGBOX_AUDIT_POSTGRES_ENABLED: "true"
+      STRONGBOX_METRICS_ENABLED: "true"
+    ports:
+      - "8200:8200"
+      - "8201:8201"
+    volumes:
+      - strongbox_data:/var/lib/strongbox
+      - strongbox_logs:/var/log/strongbox
+
+volumes:
+  strongbox_pgdata:
+  strongbox_data:
+  strongbox_logs:

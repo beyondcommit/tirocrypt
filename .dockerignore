@@ -1,0 +1,7 @@
+target/
+.git/
+.superpowers/
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
