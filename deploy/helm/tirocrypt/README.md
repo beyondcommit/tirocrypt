@@ -48,3 +48,57 @@ synthetic data. It restarts the test pod, repeats unseal, verifies AEAD and
 FF1 recovery from persistent storage, then requests namespace deletion.
 This exercises the vault workload. It does not configure the Kubernetes
 API server to encrypt etcd through a KMS provider.
+
+### Experimental Kubernetes KMS v2 plugin
+
+For the local integration test, install grpcurl, build the plugin on macOS
+and run the following while the profile and test image above are available.
+
+```sh
+cargo build --locked --bin tirocrypt-kms
+python3 scripts/check-minikube.py --kms
+```
+
+The test uses a short-lived scoped token, a local Unix socket, and a TLS
+port forward to the vault in Minikube. It calls the three
+[KMS v2 RPCs](https://github.com/kubernetes/kms/blob/master/apis/v2/api.proto)
+with grpcurl. It checks old and new key versions across rotation, rejects
+a mismatched ID and verifies that restoring a missing credential restores
+access. The cluster's API server and etcd configuration stay unchanged.
+
+For a control-plane evaluation, run the plugin alongside each API server
+and keep the backing vault independently reachable during cluster startup.
+Use a dedicated HkdfAes256Gcm key per cluster. Allow Encrypt and Decrypt
+on the key and require AAD. Grant the plugin token only KeyRead, Encrypt
+and Decrypt for that exact key. Store the raw token in a private file and
+replace it atomically before expiry. Use a trusted, private socket directory
+(mode 0700) accessible to the plugin and API server. Anyone with socket
+access can use the plugin. The socket has mode 0600.
+
+```sh
+tirocrypt-kms --socket /run/tirocrypt/kms.sock \
+  --endpoint "$VAULT_GRPC_HTTPS_URL" --ca "$CA_PEM_FILE" \
+  --token-file "$TOKEN_FILE" --namespace default \
+  --key kubernetes --key-id "$KEY_SPEC_UUID"
+```
+
+The key ID combines the immutable key spec UUID with the version. Retain
+old versions for reads, including recovery from backups. The plugin only
+accepts 32-byte seeds and emits no annotations. If it crashes, confirm
+the old process is gone before removing a stale socket.
+
+For an isolated fresh cluster the provider entry under
+`resources[].providers` would be
+
+```yaml
+- kms:
+    apiVersion: v2
+    name: tirocrypt
+    endpoint: unix:///run/tirocrypt/kms.sock
+    timeout: 5s
+```
+
+This fragment alone cannot migrate existing data. Follow the
+[Kubernetes encryption configuration guide](https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/)
+for reader ordering, migration and verification. API server integration
+and encrypted etcd backup recovery still need validation before rollout.

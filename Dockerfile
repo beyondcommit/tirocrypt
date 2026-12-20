@@ -24,6 +24,7 @@ RUN apt-get update \
 
 COPY --from=builder /usr/src/tirocrypt/target/release/tirocryptd /usr/local/bin/tirocryptd
 COPY --from=builder /usr/src/tirocrypt/target/release/tirocrypt-cli /usr/local/bin/tirocrypt-cli
+COPY --from=builder /usr/src/tirocrypt/target/release/tirocrypt-kms /usr/local/bin/tirocrypt-kms
 COPY config/tirocrypt.example.toml /etc/tirocrypt/tirocrypt.example.toml
 
 USER 10001:10001

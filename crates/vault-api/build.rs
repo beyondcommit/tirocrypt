@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build_server(true)
         .build_client(true)
         .compile_protos(
-            &["../../proto/vault/v1/vault.proto"],
+            &["../../proto/vault/v1/vault.proto", "../../proto/kms/v2.proto"],
             &["../../proto"],
         )?;
     Ok(())

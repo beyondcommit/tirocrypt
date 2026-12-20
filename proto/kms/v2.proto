@@ -1,0 +1,33 @@
+// Wire interface for https://github.com/kubernetes/kms/blob/master/apis/v2/api.proto
+syntax = "proto3";
+package v2;
+
+service KeyManagementService {
+  rpc Status(StatusRequest) returns (StatusResponse);
+  rpc Encrypt(EncryptRequest) returns (EncryptResponse);
+  rpc Decrypt(DecryptRequest) returns (DecryptResponse);
+}
+message StatusRequest {}
+message StatusResponse {
+  string version = 1;
+  string healthz = 2;
+  string key_id = 3;
+}
+message EncryptRequest {
+  bytes plaintext = 1;
+  string uid = 2;
+}
+message EncryptResponse {
+  bytes ciphertext = 1;
+  string key_id = 2;
+  map<string, bytes> annotations = 3;
+}
+message DecryptRequest {
+  bytes ciphertext = 1;
+  string uid = 2;
+  string key_id = 3;
+  map<string, bytes> annotations = 4;
+}
+message DecryptResponse {
+  bytes plaintext = 1;
+}

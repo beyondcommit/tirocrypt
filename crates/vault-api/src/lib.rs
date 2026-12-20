@@ -22,3 +22,9 @@ pub use tls::{
     build_axum_tls_config, build_reloadable_server_config, build_server_config,
     extract_peer_identities, PeerIdentities, ReloadableCertResolver, TlsConfig,
 };
+
+/// Kubernetes KMS v2 wire types. Only the separate Unix socket plugin serves these RPCs.
+#[allow(clippy::result_large_err)]
+pub mod kms {
+    tonic::include_proto!("v2");
+}

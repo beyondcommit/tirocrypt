@@ -34,7 +34,7 @@ jobs:
       - run: |
           cargo build --locked --release -p vault-server -p vault-cli
           mkdir dist
-          tar -czf dist/tirocrypt-linux-${{ matrix.arch }}.tar.gz LICENSE README.md -C target/release tirocryptd tirocrypt-cli
+          tar -czf dist/tirocrypt-linux-${{ matrix.arch }}.tar.gz LICENSE README.md -C target/release tirocryptd tirocrypt-cli tirocrypt-kms
       - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
         with:
           path: dist/tirocrypt-linux-${{ matrix.arch }}.tar.gz
