@@ -100,5 +100,36 @@ For an isolated fresh cluster the provider entry under
 
 This fragment alone cannot migrate existing data. Follow the
 [Kubernetes encryption configuration guide](https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/)
-for reader ordering, migration and verification. API server integration
-and encrypted etcd backup recovery still need validation before rollout.
+for reader ordering, migration and verification. Encrypted backup recovery
+and high availability still need validation before rollout.
+
+### End-to-end Secret encryption on Minikube
+
+Run from the repository root with Python 3, local Docker, Minikube and kubectl
+on PATH. The test creates its own single-node Kubernetes v1.37.0 profile
+with two CPUs and 2304 MiB of memory. It uses a temporary kubeconfig and
+deletes the generated profile on exit.
+
+```sh
+docker build -t tirocrypt:kms-lab .
+python3 scripts/check-kms-etcd.py
+```
+
+The test starts the vault and plugin directly on the disposable node so
+they remain available while kubelet replaces the API server. It adds KMS
+v2 as the first provider for Secrets, retaining an identity reader for
+objects written before the test. It then performs four checks.
+
+1. Create a synthetic Secret through the Kubernetes API.
+2. Read its raw etcd record and verify the `k8s:enc:kms:v2:tirocrypt:`
+   prefix and absence of both plaintext and base64 payloads.
+3. Rotate the vault key and replace the API server container to clear
+   the in-process seed cache.
+4. Read the Secret through Kubernetes, compare every byte and check
+   for a fresh vault decrypt audit event.
+
+The in-memory vault, one-share initialization and node-local credentials
+are disposable test fixtures. This test covers API server restarts while
+the vault remains available. It does not test loss of the vault or node.
+If interrupted during cleanup, use the printed random profile name with
+`minikube delete -p PROFILE` after verifying the name.
