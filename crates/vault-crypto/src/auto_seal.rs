@@ -27,11 +27,21 @@ async fn wrap_and_verify(
     generation: u32,
 ) -> Result<WrappedKeyBlob, CoreError> {
     let seal_type = wrapper.seal_type();
+    if seal_type.is_empty() || seal_type == SEAL_TYPE {
+        return Err(CoreError::InvalidInput(
+            "auto-seal wrapper seal_type must be non-empty and not 'shamir'".into(),
+        ));
+    }
     let aad = wrap::auto_seal_aad(seal_type, generation);
     let blob = wrapper.wrap(root_key, &aad).await?;
     if blob.seal_type != seal_type {
         return Err(CoreError::CryptoError(
             "seal wrapper returned unexpected seal_type".into(),
+        ));
+    }
+    if blob.ciphertext.is_empty() || blob.key_id.is_empty() || blob.mechanism.is_empty() {
+        return Err(CoreError::CryptoError(
+            "seal wrapper returned empty ciphertext, key_id, or mechanism".into(),
         ));
     }
     let unwrapped = wrapper.unwrap(&blob, &aad).await?;
@@ -107,10 +117,10 @@ impl Seal for AutoSeal {
     }
 
     async fn initialize(&self, config: SealInitConfig) -> Result<SealInitOutput, CoreError> {
-        validate_init_config(config)?;
         if !self.inner.is_uninitialized() {
             return Err(CoreError::AlreadyInitialized);
         }
+        validate_init_config(config)?;
 
         let mut raw_rk = Zeroizing::new([0u8; ROOT_KEY_LEN]);
         OsRng.fill_bytes(raw_rk.as_mut());
@@ -171,10 +181,8 @@ impl Seal for AutoSeal {
     }
 
     async fn auto_unseal(&self) -> Result<(), CoreError> {
-        let metadata = match self.inner.state().await {
-            SealState::Uninitialized => return Err(CoreError::Uninitialized),
-            SealState::Unsealed => return Ok(()),
-            SealState::Sealed => self.inner.metadata().ok_or(CoreError::Uninitialized)?,
+        let Some((metadata, expected_epoch)) = self.inner.sealed_snapshot()? else {
+            return Ok(());
         };
 
         if metadata.seal_type == SEAL_TYPE {
@@ -222,7 +230,8 @@ impl Seal for AutoSeal {
         }
 
         ShamirSeal::verify_canary(&root_key, &metadata)?;
-        self.inner.unseal_with_metadata_match(&metadata, root_key)
+        self.inner
+            .unseal_with_metadata_match(&metadata, expected_epoch, root_key)
     }
 
     async fn submit_unseal_share(&self, share: SecretBytes) -> Result<UnsealProgress, CoreError> {
@@ -313,7 +322,7 @@ impl Seal for AutoSeal {
     }
 
     async fn commit_rekey_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
-        self.inner.commit_metadata_update(metadata)
+        self.inner.commit_metadata_update(metadata, true)
     }
 
     async fn prepare_seal_migration(
@@ -374,6 +383,6 @@ impl Seal for AutoSeal {
     }
 
     async fn commit_seal_migration(&self, metadata: SealMetadata) -> Result<(), CoreError> {
-        self.inner.commit_metadata_update(metadata)
+        self.inner.commit_metadata_update(metadata, false)
     }
 }

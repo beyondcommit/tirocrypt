@@ -46,6 +46,68 @@ pub(crate) fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn validate_metadata_invariants(
+    metadata: &SealMetadata,
+    allow_legacy_unwrapped: bool,
+) -> Result<(), CoreError> {
+    if metadata.seal_type.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "seal metadata seal_type must not be empty".into(),
+        ));
+    }
+    if metadata.generation == 0 {
+        return Err(CoreError::InvalidInput(
+            "seal metadata generation must be at least 1".into(),
+        ));
+    }
+    if metadata.threshold == 0 || metadata.threshold > metadata.shares {
+        return Err(CoreError::InvalidInput(
+            "seal metadata threshold must satisfy 1 <= threshold <= shares".into(),
+        ));
+    }
+    match (&metadata.wrapped_rk, &metadata.wrapped_rk_nonce) {
+        (Some(_), Some(_)) => {}
+        (None, None) if allow_legacy_unwrapped => {}
+        (None, None) => {
+            return Err(CoreError::InvalidInput(
+                "rekey metadata must include wrapped_rk and wrapped_rk_nonce".into(),
+            ));
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(CoreError::InvalidInput(
+                "seal metadata wrapped_rk and wrapped_rk_nonce must both be set or both be absent"
+                    .into(),
+            ));
+        }
+    }
+    if metadata.seal_type == SEAL_TYPE {
+        if metadata.auto_seal_ciphertext.is_some()
+            || metadata.auto_seal_key_id.is_some()
+            || metadata.auto_seal_mechanism.is_some()
+        {
+            return Err(CoreError::InvalidInput(
+                "shamir seal metadata must not include auto_seal fields".into(),
+            ));
+        }
+    } else {
+        match (
+            metadata.auto_seal_ciphertext.as_deref(),
+            metadata.auto_seal_key_id.as_deref(),
+            metadata.auto_seal_mechanism.as_deref(),
+        ) {
+            (Some(ct), Some(kid), Some(mech))
+                if !ct.is_empty() && !kid.is_empty() && !mech.is_empty() => {}
+            _ => {
+                return Err(CoreError::InvalidInput(
+                    "auto-seal metadata must include non-empty ciphertext, key_id, and mechanism"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_rekey_metadata(
     current: &SealMetadata,
     metadata: &SealMetadata,
@@ -55,34 +117,7 @@ pub(crate) fn validate_rekey_metadata(
             "rekey metadata generation must be greater than current generation".into(),
         ));
     }
-    if metadata.threshold == 0 || metadata.threshold > metadata.shares {
-        return Err(CoreError::InvalidInput(
-            "rekey metadata threshold must satisfy 1 <= threshold <= shares".into(),
-        ));
-    }
-    if metadata.wrapped_rk.is_none() || metadata.wrapped_rk_nonce.is_none() {
-        return Err(CoreError::InvalidInput(
-            "rekey metadata must include wrapped_rk and wrapped_rk_nonce".into(),
-        ));
-    }
-    let has_auto = metadata.auto_seal_ciphertext.is_some()
-        && metadata.auto_seal_key_id.is_some()
-        && metadata.auto_seal_mechanism.is_some();
-    let no_auto = metadata.auto_seal_ciphertext.is_none()
-        && metadata.auto_seal_key_id.is_none()
-        && metadata.auto_seal_mechanism.is_none();
-    if metadata.seal_type == SEAL_TYPE {
-        if !no_auto {
-            return Err(CoreError::InvalidInput(
-                "shamir seal metadata must not include auto_seal fields".into(),
-            ));
-        }
-    } else if !has_auto {
-        return Err(CoreError::InvalidInput(
-            "auto-seal metadata must include ciphertext, key_id, and mechanism".into(),
-        ));
-    }
-    Ok(())
+    validate_metadata_invariants(metadata, false)
 }
 
 pub(crate) fn encrypt_canary(root_key: &SecretBytes) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
@@ -144,25 +179,36 @@ enum SealPhase {
     },
 }
 
+struct SealStateInner {
+    phase: SealPhase,
+    epoch: u64,
+}
+
 /// In-memory Shamir threshold [`Seal`] implementation backed by `std::sync::RwLock`.
 pub struct ShamirSeal {
-    inner: RwLock<SealPhase>,
+    inner: RwLock<SealStateInner>,
 }
 
 impl ShamirSeal {
     /// Creates an uninitialized seal awaiting one-time [`Seal::initialize`] or [`Self::load_metadata`].
     pub fn new_uninitialized() -> Self {
         Self {
-            inner: RwLock::new(SealPhase::Uninitialized),
+            inner: RwLock::new(SealStateInner {
+                phase: SealPhase::Uninitialized,
+                epoch: 0,
+            }),
         }
     }
 
     /// Creates a `Sealed` instance loaded with previously persisted [`SealMetadata`].
     pub fn new_sealed(metadata: SealMetadata) -> Self {
         Self {
-            inner: RwLock::new(SealPhase::Sealed {
-                metadata,
-                pending_shares: BTreeMap::new(),
+            inner: RwLock::new(SealStateInner {
+                phase: SealPhase::Sealed {
+                    metadata,
+                    pending_shares: BTreeMap::new(),
+                },
+                epoch: 0,
             }),
         }
     }
@@ -170,20 +216,21 @@ impl ShamirSeal {
     /// Loads persisted [`SealMetadata`] into an `Uninitialized` seal, transitioning it to `Sealed`.
     pub fn load_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*guard, SealPhase::Uninitialized) {
+        if !matches!(guard.phase, SealPhase::Uninitialized) {
             return Err(CoreError::AlreadyInitialized);
         }
-        *guard = SealPhase::Sealed {
+        guard.phase = SealPhase::Sealed {
             metadata,
             pending_shares: BTreeMap::new(),
         };
+        guard.epoch = guard.epoch.wrapping_add(1);
         Ok(())
     }
 
     /// Returns a clone of the current [`SealMetadata`], if initialized.
     pub fn metadata(&self) -> Option<SealMetadata> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
+        match &guard.phase {
             SealPhase::Uninitialized => None,
             SealPhase::Sealed { metadata, .. } | SealPhase::Unsealed { metadata, .. } => {
                 Some(metadata.clone())
@@ -194,7 +241,7 @@ impl ShamirSeal {
     /// Returns the number of valid distinct pending unseal shares currently held.
     pub fn progress(&self) -> u8 {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
+        match &guard.phase {
             SealPhase::Uninitialized => 0,
             SealPhase::Sealed { pending_shares, .. } => pending_shares.len() as u8,
             SealPhase::Unsealed { metadata, .. } => metadata.threshold,
@@ -230,30 +277,43 @@ impl ShamirSeal {
 
     pub(crate) fn is_uninitialized(&self) -> bool {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        matches!(*guard, SealPhase::Uninitialized)
+        matches!(guard.phase, SealPhase::Uninitialized)
+    }
+
+    /// Returns `Ok(Some((metadata, epoch)))` if `Sealed`, `Ok(None)` if `Unsealed`,
+    /// or `Err(Uninitialized)` if not initialized.
+    pub(crate) fn sealed_snapshot(&self) -> Result<Option<(SealMetadata, u64)>, CoreError> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        match &guard.phase {
+            SealPhase::Uninitialized => Err(CoreError::Uninitialized),
+            SealPhase::Unsealed { .. } => Ok(None),
+            SealPhase::Sealed { metadata, .. } => Ok(Some((metadata.clone(), guard.epoch))),
+        }
     }
 
     pub(crate) fn unseal_with_metadata_match(
         &self,
         expected: &SealMetadata,
+        expected_epoch: u64,
         root_key: SecretBytes,
     ) -> Result<(), CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
+        match &guard.phase {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Unsealed { .. } => Ok(()),
             SealPhase::Sealed { metadata, .. } => {
-                if metadata != expected {
+                if guard.epoch != expected_epoch || metadata != expected {
                     return Err(CoreError::Conflict(
-                        "seal metadata changed during auto-unseal; retry".into(),
+                        "seal state or metadata changed during auto-unseal; retry".into(),
                     ));
                 }
                 Self::verify_canary(&root_key, metadata)?;
                 let meta = metadata.clone();
-                *guard = SealPhase::Unsealed {
+                guard.phase = SealPhase::Unsealed {
                     metadata: meta,
                     root_key,
                 };
+                guard.epoch = guard.epoch.wrapping_add(1);
                 Ok(())
             }
         }
@@ -264,7 +324,7 @@ impl ShamirSeal {
         metadata: SealMetadata,
     ) -> Result<(), CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
+        match &mut guard.phase {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Unsealed { .. } => Err(CoreError::Conflict(
                 "cannot reload seal metadata while unsealed".into(),
@@ -273,26 +333,44 @@ impl ShamirSeal {
                 metadata: current,
                 pending_shares,
             } => {
+                validate_metadata_invariants(&metadata, true)?;
+                if metadata.generation < current.generation {
+                    return Err(CoreError::Conflict(
+                        "cannot reload stale seal metadata generation".into(),
+                    ));
+                }
                 if *current != metadata {
                     pending_shares.clear();
                     *current = metadata;
+                    guard.epoch = guard.epoch.wrapping_add(1);
                 }
                 Ok(())
             }
         }
     }
 
-    pub(crate) fn commit_metadata_update(&self, metadata: SealMetadata) -> Result<(), CoreError> {
+    pub(crate) fn commit_metadata_update(
+        &self,
+        metadata: SealMetadata,
+        require_same_seal_type: bool,
+    ) -> Result<(), CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
+        match &mut guard.phase {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Sealed {
                 metadata: current,
                 pending_shares,
             } => {
                 validate_rekey_metadata(current, &metadata)?;
+                if require_same_seal_type && metadata.seal_type != current.seal_type {
+                    return Err(CoreError::Conflict(
+                        "rekey metadata seal_type must match current seal_type; run seal migrate first"
+                            .into(),
+                    ));
+                }
                 *current = metadata;
                 pending_shares.clear();
+                guard.epoch = guard.epoch.wrapping_add(1);
                 Ok(())
             }
             SealPhase::Unsealed {
@@ -300,8 +378,15 @@ impl ShamirSeal {
                 root_key,
             } => {
                 validate_rekey_metadata(current, &metadata)?;
+                if require_same_seal_type && metadata.seal_type != current.seal_type {
+                    return Err(CoreError::Conflict(
+                        "rekey metadata seal_type must match current seal_type; run seal migrate first"
+                            .into(),
+                    ));
+                }
                 Self::verify_canary(root_key, &metadata)?;
                 *current = metadata;
+                guard.epoch = guard.epoch.wrapping_add(1);
                 Ok(())
             }
         }
@@ -322,7 +407,7 @@ impl Seal for ShamirSeal {
 
     async fn state(&self) -> SealState {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
+        match &guard.phase {
             SealPhase::Uninitialized => SealState::Uninitialized,
             SealPhase::Sealed { .. } => SealState::Sealed,
             SealPhase::Unsealed { .. } => SealState::Unsealed,
@@ -331,7 +416,7 @@ impl Seal for ShamirSeal {
 
     async fn initialize(&self, config: SealInitConfig) -> Result<SealInitOutput, CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        if !matches!(*guard, SealPhase::Uninitialized) {
+        if !matches!(guard.phase, SealPhase::Uninitialized) {
             return Err(CoreError::AlreadyInitialized);
         }
 
@@ -366,10 +451,11 @@ impl Seal for ShamirSeal {
         };
 
         // Transition immediately to Sealed without retaining root_key in memory.
-        *guard = SealPhase::Sealed {
+        guard.phase = SealPhase::Sealed {
             metadata: metadata.clone(),
             pending_shares: BTreeMap::new(),
         };
+        guard.epoch = guard.epoch.wrapping_add(1);
 
         Ok(SealInitOutput {
             shares,
@@ -380,7 +466,7 @@ impl Seal for ShamirSeal {
 
     async fn submit_unseal_share(&self, share: SecretBytes) -> Result<UnsealProgress, CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
+        match &mut guard.phase {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Unsealed { metadata, .. } => Ok(UnsealProgress {
                 sealed: false,
@@ -415,10 +501,11 @@ impl Seal for ShamirSeal {
                 };
 
                 let meta = metadata.clone();
-                *guard = SealPhase::Unsealed {
+                guard.phase = SealPhase::Unsealed {
                     metadata: meta,
                     root_key: candidate_rk,
                 };
+                guard.epoch = guard.epoch.wrapping_add(1);
                 Ok(UnsealProgress {
                     sealed: false,
                     threshold,
@@ -430,25 +517,27 @@ impl Seal for ShamirSeal {
 
     async fn seal(&self) -> Result<(), CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut *guard, SealPhase::Uninitialized) {
+        match std::mem::replace(&mut guard.phase, SealPhase::Uninitialized) {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Sealed {
                 metadata,
                 mut pending_shares,
             } => {
                 pending_shares.clear();
-                *guard = SealPhase::Sealed {
+                guard.phase = SealPhase::Sealed {
                     metadata,
                     pending_shares,
                 };
+                guard.epoch = guard.epoch.wrapping_add(1);
                 Ok(())
             }
             SealPhase::Unsealed { metadata, root_key } => {
                 drop(root_key);
-                *guard = SealPhase::Sealed {
+                guard.phase = SealPhase::Sealed {
                     metadata,
                     pending_shares: BTreeMap::new(),
                 };
+                guard.epoch = guard.epoch.wrapping_add(1);
                 Ok(())
             }
         }
@@ -456,7 +545,7 @@ impl Seal for ShamirSeal {
 
     async fn root_key(&self) -> Result<SecretBytes, CoreError> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        match &*guard {
+        match &guard.phase {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Sealed { .. } => Err(CoreError::Sealed),
             SealPhase::Unsealed { root_key, .. } => Ok(root_key.clone()),
@@ -465,7 +554,7 @@ impl Seal for ShamirSeal {
 
     async fn reset_progress(&self) -> Result<(), CoreError> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
+        match &mut guard.phase {
             SealPhase::Uninitialized => Err(CoreError::Uninitialized),
             SealPhase::Sealed { pending_shares, .. } => {
                 pending_shares.clear();
@@ -492,7 +581,7 @@ impl Seal for ShamirSeal {
 
         let metadata = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            match &*guard {
+            match &guard.phase {
                 SealPhase::Uninitialized => return Err(CoreError::Uninitialized),
                 SealPhase::Sealed { metadata, .. } | SealPhase::Unsealed { metadata, .. } => {
                     metadata.clone()
@@ -549,7 +638,7 @@ impl Seal for ShamirSeal {
     }
 
     async fn commit_rekey_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
-        self.commit_metadata_update(metadata)
+        self.commit_metadata_update(metadata, true)
     }
 
     async fn reload_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {

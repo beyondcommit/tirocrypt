@@ -453,6 +453,231 @@ fn reload_metadata_updates_sealed_and_clears_stale_shares_but_rejects_unsealed()
 }
 
 #[test]
+fn reload_metadata_rejects_stale_generation_and_invalid_shape_preserving_progress() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x41));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Advance to generation 2 and submit 1 pending share.
+    let rekey = block_on(seal.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    block_on(seal.commit_rekey_metadata(rekey.metadata.clone())).unwrap();
+    block_on(seal.submit_unseal_share(rekey.shares[0].clone())).unwrap();
+    assert_eq!(seal.progress(), 1);
+
+    // Stale generation reload must fail with Conflict and keep pending share intact.
+    assert!(matches!(
+        block_on(seal.reload_metadata(init.metadata)).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(seal.metadata(), Some(rekey.metadata.clone()));
+    assert_eq!(seal.progress(), 1);
+
+    // Empty auto_seal_key_id or seal_type must be rejected without clearing pending share.
+    let mut empty_kid = rekey.metadata.clone();
+    empty_kid.auto_seal_key_id = Some(String::new());
+    assert!(matches!(
+        block_on(seal.reload_metadata(empty_kid)).unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+    assert_eq!(seal.progress(), 1);
+
+    let mut empty_seal_type = rekey.metadata.clone();
+    empty_seal_type.seal_type = String::new();
+    assert!(matches!(
+        block_on(seal.reload_metadata(empty_seal_type)).unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+    assert_eq!(seal.progress(), 1);
+}
+
+#[test]
+fn concurrent_seal_during_auto_unseal_returns_conflict_and_stays_sealed() {
+    struct GatedWrapper {
+        inner: MockWrapper,
+        release_unwrap: Arc<AtomicBool>,
+    }
+
+    struct GateFuture<F> {
+        release: Arc<AtomicBool>,
+        fut: Option<F>,
+    }
+
+    impl<F: Future + Unpin> Future for GateFuture<F> {
+        type Output = F::Output;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Self::Output> {
+            if !self.release.load(Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            let fut = self.fut.as_mut().expect("future present");
+            std::pin::Pin::new(fut).poll(cx)
+        }
+    }
+
+    #[async_trait]
+    impl RootKeyWrapper for GatedWrapper {
+        fn seal_type(&self) -> &'static str {
+            self.inner.seal_type()
+        }
+
+        fn key_id(&self) -> &str {
+            self.inner.key_id()
+        }
+
+        async fn wrap(
+            &self,
+            plaintext: &SecretBytes,
+            aad: &[u8],
+        ) -> Result<WrappedKeyBlob, CoreError> {
+            self.inner.wrap(plaintext, aad).await
+        }
+
+        async fn unwrap(
+            &self,
+            blob: &WrappedKeyBlob,
+            aad: &[u8],
+        ) -> Result<SecretBytes, CoreError> {
+            let result = self.inner.unwrap(blob, aad).await;
+            GateFuture {
+                release: Arc::clone(&self.release_unwrap),
+                fut: Some(Box::pin(async move { result })),
+            }
+            .await
+        }
+    }
+
+    let release_unwrap = Arc::new(AtomicBool::new(true));
+    let wrapper = Arc::new(GatedWrapper {
+        inner: MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x67),
+        release_unwrap: Arc::clone(&release_unwrap),
+    });
+    let seal = AutoSeal::new_uninitialized(Some(wrapper));
+    block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Suspend auto_unseal() while awaiting wrapper.unwrap(), call seal(), then resume unwrap.
+    release_unwrap.store(false, Ordering::SeqCst);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(seal.auto_unseal());
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    block_on(seal.seal()).unwrap();
+    release_unwrap.store(true, Ordering::SeqCst);
+    let res = match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => panic!("gated auto_unseal did not resolve after release"),
+    };
+    assert!(matches!(res, Err(CoreError::Conflict(_))), "got {res:?}");
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap_err(), CoreError::Sealed);
+}
+
+#[test]
+fn initialize_checks_already_initialized_before_validating_config() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x19));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper));
+    block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    let err = block_on(seal.initialize(SealInitConfig {
+        threshold: 0,
+        shares: 0,
+    }))
+    .unwrap_err();
+    assert_eq!(err, CoreError::AlreadyInitialized);
+}
+
+#[test]
+fn commit_rekey_metadata_rejects_seal_type_change() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x2B));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    let migrated = block_on(seal.prepare_seal_migration(&init.shares[..2], SealMigrationTarget::Shamir))
+        .unwrap();
+    let err = block_on(seal.commit_rekey_metadata(migrated)).unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+    assert_eq!(seal.metadata(), Some(init.metadata));
+}
+
+#[test]
+fn migrate_legacy_v01_wrapped_rk_none_to_auto_preserves_shares_and_auto_unseal() {
+    use vault_crypto::{kdf, shamir};
+
+    let legacy_rk = SecretBytes::from_slice(&[0x5A; 32]);
+    let legacy_shares = shamir::split_secret(&legacy_rk, 2, 3).unwrap();
+    let canary_key = kdf::derive_seal_canary_key(&legacy_rk).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes()).unwrap();
+    let nonce = [0x12u8; 12];
+    let canary_ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), b"vault:v1:canary-ok".as_ref())
+        .unwrap();
+
+    let legacy_meta = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext,
+        canary_nonce: nonce.to_vec(),
+        generation: 1,
+        wrapped_rk: None,
+        wrapped_rk_nonce: None,
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x91));
+    let seal = AutoSeal::new_sealed(legacy_meta, Some(wrapper));
+    let auto_meta =
+        block_on(seal.prepare_seal_migration(&legacy_shares[..2], SealMigrationTarget::Auto))
+            .unwrap();
+    assert_eq!(auto_meta.generation, 2);
+    assert_eq!(auto_meta.seal_type, "pkcs11_uds");
+    assert!(auto_meta.wrapped_rk.is_some());
+    assert!(auto_meta.wrapped_rk_nonce.is_some());
+    assert!(auto_meta.auto_seal_ciphertext.is_some());
+
+    block_on(seal.commit_seal_migration(auto_meta)).unwrap();
+
+    // Auto-unseal recovers the original legacy RK.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.root_key()).unwrap(), legacy_rk);
+
+    // Original Shamir shares continue to unseal cleanly after sealing.
+    block_on(seal.seal()).unwrap();
+    block_on(seal.submit_unseal_share(legacy_shares[1].clone())).unwrap();
+    let done = block_on(seal.submit_unseal_share(legacy_shares[2].clone())).unwrap();
+    assert!(!done.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), legacy_rk);
+}
+
+#[test]
 fn redacted_debug_omits_secret_and_ciphertext_bytes() {
     let blob = WrappedKeyBlob {
         seal_type: "pkcs11_uds".to_string(),
