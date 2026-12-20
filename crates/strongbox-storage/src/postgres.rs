@@ -36,6 +36,12 @@ pub struct PostgresStorage {
 }
 
 impl PostgresStorage {
+    /// Connects to PostgreSQL, runs embedded migrations, and returns a storage handle.
+    ///
+    /// Note: each active [`StorageBackend::subscribe_invalidations`] stream permanently
+    /// holds one connection from the shared [`PgPool`]. Ensure `max_connections` exceeds
+    /// the number of active subscribers (for example, `>= 2` for a single node with one
+    /// invalidation listener) so regular queries and audit writes never starve.
     pub async fn connect(database_url: &str, max_connections: u32) -> Result<Self, CoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
@@ -206,47 +212,58 @@ fn decode_token_metadata(row: PgRow) -> Result<ServiceTokenMetadata, CoreError> 
     })
 }
 
-async fn run_invalidation_listener(pool: PgPool, tx: mpsc::Sender<InvalidationEvent>) {
+async fn run_invalidation_listener(
+    pool: PgPool,
+    initial_listener: PgListener,
+    tx: mpsc::Sender<InvalidationEvent>,
+) {
     let mut backoff = INITIAL_BACKOFF;
-    let mut needs_flush = false;
+    let mut current_listener = Some(initial_listener);
 
     while !tx.is_closed() {
-        let connect_res = async {
-            let mut listener = PgListener::connect_with(&pool).await?;
-            listener.listen(INVALIDATION_CHANNEL).await?;
-            Ok::<PgListener, sqlx::Error>(listener)
-        }
-        .await;
+        let mut listener = match current_listener.take() {
+            Some(listener) => listener,
+            None => {
+                let connect_res = async {
+                    let mut listener = PgListener::connect_with(&pool).await?;
+                    listener.listen(INVALIDATION_CHANNEL).await?;
+                    Ok::<PgListener, sqlx::Error>(listener)
+                }
+                .await;
 
-        let mut listener = match connect_res {
-            Ok(listener) => {
-                backoff = INITIAL_BACKOFF;
-                if needs_flush && tx.send(InvalidationEvent::FullFlush).await.is_err() {
-                    return;
+                match connect_res {
+                    Ok(listener) => {
+                        backoff = INITIAL_BACKOFF;
+                        if tx.send(InvalidationEvent::FullFlush).await.is_err() {
+                            return;
+                        }
+                        listener
+                    }
+                    Err(sqlx::Error::PoolClosed) => {
+                        tracing::debug!("postgres pool closed; stopping invalidation listener");
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "postgres invalidation listener connect failed; retrying");
+                        tokio::select! {
+                            _ = tx.closed() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(MAX_BACKOFF);
+                        continue;
+                    }
                 }
-                needs_flush = true;
-                listener
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "postgres invalidation listener connect failed; retrying");
-                needs_flush = true;
-                tokio::select! {
-                    _ = tx.closed() => return,
-                    _ = tokio::time::sleep(backoff) => {}
-                }
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
             }
         };
 
         loop {
             let next = tokio::select! {
                 _ = tx.closed() => return,
-                res = listener.recv() => res,
+                res = listener.try_recv() => res,
             };
 
             match next {
-                Ok(notification) => {
+                Ok(Some(notification)) => {
                     let event = match serde_json::from_str::<InvalidationEvent>(
                         notification.payload(),
                     ) {
@@ -263,8 +280,26 @@ async fn run_invalidation_listener(pool: PgPool, tx: mpsc::Sender<InvalidationEv
                         return;
                     }
                 }
+                Ok(None) => {
+                    // With eager_reconnect enabled (sqlx default), PgListener already
+                    // reconnected and re-LISTENed after losing the connection. Emit
+                    // FullFlush immediately because notifications during the gap were lost.
+                    tracing::warn!(
+                        "postgres invalidation listener reconnected; triggering FullFlush"
+                    );
+                    if tx.send(InvalidationEvent::FullFlush).await.is_err() {
+                        return;
+                    }
+                }
+                Err(sqlx::Error::PoolClosed) => {
+                    tracing::debug!("postgres pool closed; stopping invalidation listener");
+                    return;
+                }
                 Err(err) => {
-                    tracing::warn!(error = %err, "postgres invalidation listener disconnected; reconnecting");
+                    tracing::warn!(
+                        error = %err,
+                        "postgres invalidation listener disconnected; reconnecting"
+                    );
                     break;
                 }
             }
@@ -1104,12 +1139,34 @@ impl StorageBackend for PostgresStorage {
         rows.into_iter().map(decode_token_metadata).collect()
     }
 
+    /// Subscribes to `strongbox_invalidation` notifications after eagerly establishing
+    /// the initial `LISTEN` connection so mutations committed after this call returns
+    /// are not missed and initial connection errors surface immediately.
+    ///
+    /// Note: each active subscriber permanently holds one connection from the shared
+    /// [`PgPool`], so `max_connections` should exceed the number of active subscribers
+    /// (for example, `>= 2` for a single node with one invalidation listener).
     async fn subscribe_invalidations(
         &self,
     ) -> Result<BoxStream<'static, InvalidationEvent>, CoreError> {
+        let max_connections = self.pool.options().get_max_connections();
+        if max_connections < 2 {
+            tracing::warn!(
+                max_connections,
+                "postgres pool max_connections < 2; invalidation listener will consume the only connection"
+            );
+        }
+        let mut listener = PgListener::connect_with(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        listener
+            .listen(INVALIDATION_CHANNEL)
+            .await
+            .map_err(map_pg_err)?;
+
         let (tx, rx) = mpsc::channel(INVALIDATION_BUFFER);
         let pool = self.pool.clone();
-        tokio::spawn(run_invalidation_listener(pool, tx));
+        tokio::spawn(run_invalidation_listener(pool, listener, tx));
         Ok(Box::pin(ReceiverStream::new(rx)))
     }
 }
