@@ -5,7 +5,7 @@ Discuss large changes in an issue first. For suspected security defects use
 
 ## Local checks
 
-Use stable Rust, Node 22+, Python 3.11+ and Helm 3. Run from the repository root.
+Use stable Rust (tested with 1.100.1), Node.js 26.15.1, Python 3.15.3 and Helm 3. Run from the repository root.
 
 ```sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
