@@ -1,0 +1,981 @@
+use std::io::{Read, Write};
+use std::path::PathBuf;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+use strongbox_audit::verify::verify_jsonl_file;
+use strongbox_core::{Action, CipherAlgorithm, Effect, KeyState, PolicyRule, SubjectType};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::client::VaultClient;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum AlgorithmArg {
+    #[value(name = "hkdf-aes256-gcm")]
+    HkdfAes256Gcm,
+    #[value(name = "aes256-gcm-siv")]
+    Aes256GcmSiv,
+    #[value(name = "xchacha20-poly1305")]
+    XChaCha20Poly1305,
+}
+
+impl From<AlgorithmArg> for CipherAlgorithm {
+    fn from(value: AlgorithmArg) -> Self {
+        match value {
+            AlgorithmArg::HkdfAes256Gcm => CipherAlgorithm::HkdfAes256Gcm,
+            AlgorithmArg::Aes256GcmSiv => CipherAlgorithm::Aes256GcmSiv,
+            AlgorithmArg::XChaCha20Poly1305 => CipherAlgorithm::XChaCha20Poly1305,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum KeyStateArg {
+    Active,
+    #[value(name = "decrypt-only")]
+    DecryptOnly,
+    Disabled,
+}
+
+impl From<KeyStateArg> for KeyState {
+    fn from(value: KeyStateArg) -> Self {
+        match value {
+            KeyStateArg::Active => KeyState::Active,
+            KeyStateArg::DecryptOnly => KeyState::DecryptOnly,
+            KeyStateArg::Disabled => KeyState::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SubjectTypeArg {
+    Principal,
+    Role,
+}
+
+impl From<SubjectTypeArg> for SubjectType {
+    fn from(value: SubjectTypeArg) -> Self {
+        match value {
+            SubjectTypeArg::Principal => SubjectType::Principal,
+            SubjectTypeArg::Role => SubjectType::Role,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum EffectArg {
+    Allow,
+    Deny,
+}
+
+impl From<EffectArg> for Effect {
+    fn from(value: EffectArg) -> Self {
+        match value {
+            EffectArg::Allow => Effect::Allow,
+            EffectArg::Deny => Effect::Deny,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Initialize an uninitialized Strongbox cluster.
+    Init(InitArgs),
+    /// Submit a Shamir unseal share (reads from stdin when '-' or --stdin is used).
+    Unseal(UnsealArgs),
+    /// Immediately seal the Strongbox node.
+    Seal,
+    /// Show node health and seal status.
+    Status,
+    /// Fetch the node's current Ed25519 audit public key.
+    AuditPubkey,
+    /// Manage tenant namespaces.
+    Ns {
+        #[command(subcommand)]
+        cmd: NsCommand,
+    },
+    /// Manage cryptographic key specifications.
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCommand,
+    },
+    /// Manage RBAC policies and bindings.
+    Policy {
+        #[command(subcommand)]
+        cmd: PolicyCommand,
+    },
+    /// Manage scoped service tokens.
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCommand,
+    },
+    /// Encrypt plaintext using a key spec.
+    Encrypt(EncryptArgs),
+    /// Decrypt ciphertext using a key spec.
+    Decrypt(DecryptArgs),
+    /// Rewrap ciphertext to the current key version.
+    Rewrap(RewrapArgs),
+    /// Generate or decrypt envelope data keys.
+    Datakey {
+        #[command(subcommand)]
+        cmd: DatakeyCommand,
+    },
+    /// Query online audit logs or verify an offline JSONL audit file.
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    #[arg(long, default_value_t = 3)]
+    pub threshold: u8,
+    #[arg(long, default_value_t = 5)]
+    pub shares: u8,
+}
+
+#[derive(Debug, Args)]
+pub struct UnsealArgs {
+    /// Base64-encoded Shamir share, or '-' to read from stdin.
+    pub share: Option<String>,
+    /// Read base64-encoded Shamir share from stdin.
+    #[arg(long)]
+    pub stdin: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NsCommand {
+    /// Create a namespace.
+    Create { name: String },
+    /// List all namespaces.
+    List,
+    /// Get namespace details.
+    Get { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Create a key specification.
+    Create {
+        name: String,
+        #[arg(long, value_enum, default_value_t = AlgorithmArg::HkdfAes256Gcm)]
+        algorithm: AlgorithmArg,
+        #[arg(long)]
+        allowed_ops: Option<u8>,
+        #[arg(long, default_value_t = false)]
+        require_aad: bool,
+        #[arg(long)]
+        max_payload_bytes: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        auto_rotate: bool,
+        #[arg(long)]
+        rotation_interval_secs: Option<u64>,
+    },
+    /// Get a key specification.
+    Get { name: String },
+    /// List key specifications in the namespace.
+    List,
+    /// Rotate a key specification to a new version.
+    Rotate { name: String },
+    /// Update key specification policy fields.
+    Update {
+        name: String,
+        #[arg(long)]
+        allowed_ops: Option<u8>,
+        #[arg(long)]
+        min_decryption_version: Option<u32>,
+        #[arg(long)]
+        require_aad: Option<bool>,
+        #[arg(long)]
+        max_payload_bytes: Option<u32>,
+        #[arg(long, value_enum)]
+        state: Option<KeyStateArg>,
+        #[arg(long)]
+        auto_rotate: Option<bool>,
+        #[arg(long)]
+        rotation_interval_secs: Option<u64>,
+    },
+    /// Schedule a key specification for deletion after a grace period.
+    Delete {
+        name: String,
+        #[arg(long)]
+        grace_period_secs: Option<u64>,
+    },
+    /// Cancel scheduled key deletion.
+    CancelDelete { name: String },
+    /// Purge old destroyed key versions.
+    PurgeVersions { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Create a policy from JSON rules or inline flags.
+    Create {
+        name: String,
+        #[arg(long, conflicts_with = "rules_file")]
+        rules_json: Option<String>,
+        #[arg(long)]
+        rules_file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = EffectArg::Allow)]
+        effect: EffectArg,
+        #[arg(long)]
+        pattern: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        actions: Vec<String>,
+    },
+    /// Get a policy by name.
+    Get { name: String },
+    /// List policies in the namespace.
+    List,
+    /// Delete a policy by name.
+    Delete { name: String },
+    /// Bind a policy to a principal or role.
+    Bind {
+        policy_name: String,
+        #[arg(long, value_enum)]
+        subject_type: SubjectTypeArg,
+        #[arg(long)]
+        subject_id: String,
+    },
+    /// Unbind a policy binding by UUID.
+    Unbind { policy_name: String, binding_id: Uuid },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenCommand {
+    /// Mint a scoped service token.
+    Create {
+        name: String,
+        #[arg(long = "policy-id", required = true)]
+        policy_ids: Vec<Uuid>,
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+    },
+    /// List service tokens in the namespace.
+    List,
+    /// Revoke a service token by UUID.
+    Revoke { id: Uuid },
+}
+
+#[derive(Debug, Args)]
+pub struct EncryptArgs {
+    pub key_spec: String,
+    /// Plaintext UTF-8 string, or '-' to read raw bytes from stdin.
+    pub plaintext: Option<String>,
+    /// Read raw plaintext bytes from stdin.
+    #[arg(long)]
+    pub stdin: bool,
+    /// Base64-encoded plaintext (mutually exclusive with positional plaintext / --stdin).
+    #[arg(long)]
+    pub plaintext_b64: Option<String>,
+    /// UTF-8 Additional Authenticated Data.
+    #[arg(long)]
+    pub aad: Option<String>,
+    /// Base64-encoded Additional Authenticated Data.
+    #[arg(long)]
+    pub aad_b64: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DecryptArgs {
+    pub key_spec: String,
+    /// Ciphertext ('sbx:v1:...'), or '-' to read from stdin.
+    pub ciphertext: Option<String>,
+    #[arg(long)]
+    pub stdin: bool,
+    #[arg(long)]
+    pub aad: Option<String>,
+    #[arg(long)]
+    pub aad_b64: Option<String>,
+    #[arg(long)]
+    pub key_version: Option<u32>,
+    /// Write raw decrypted bytes directly to stdout instead of JSON.
+    #[arg(long, default_value_t = false)]
+    pub raw: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RewrapArgs {
+    pub key_spec: String,
+    /// Ciphertext ('sbx:v1:...'), or '-' to read from stdin.
+    pub ciphertext: Option<String>,
+    #[arg(long)]
+    pub stdin: bool,
+    #[arg(long)]
+    pub aad: Option<String>,
+    #[arg(long)]
+    pub aad_b64: Option<String>,
+    #[arg(long)]
+    pub key_version: Option<u32>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DatakeyCommand {
+    /// Generate a new data encryption key (wrapped + optional plaintext).
+    Generate {
+        key_spec: String,
+        #[arg(long)]
+        aad: Option<String>,
+        #[arg(long)]
+        aad_b64: Option<String>,
+        #[arg(long, default_value_t = false)]
+        no_plaintext: bool,
+    },
+    /// Unwrap a previously generated data encryption key.
+    Decrypt {
+        key_spec: String,
+        wrapped_key: String,
+        #[arg(long)]
+        aad: Option<String>,
+        #[arg(long)]
+        aad_b64: Option<String>,
+        #[arg(long)]
+        key_version: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// Query audit events from the server.
+    Query {
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        key_spec: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        offset: Option<u64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// Offline verification of a JSONL audit log file against an Ed25519 public key.
+    Verify {
+        /// Base64-encoded 32-byte Ed25519 public key.
+        #[arg(long)]
+        pubkey: String,
+        /// Path to the JSONL audit log file.
+        file: PathBuf,
+    },
+}
+
+fn read_stdin_bytes() -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut buf = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read stdin: {e}"))?;
+    Ok(buf)
+}
+
+fn read_stdin_trimmed_secret(label: &str) -> Result<Zeroizing<String>, String> {
+    let bytes = read_stdin_bytes()?;
+    let s = String::from_utf8(bytes.to_vec())
+        .map_err(|_| format!("{label} from stdin must be valid UTF-8"))?;
+    let trimmed = Zeroizing::new(s.trim().to_string());
+    if trimmed.is_empty() {
+        return Err(format!("{label} from stdin must not be empty"));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_aad_b64(aad: Option<String>, aad_b64: Option<String>) -> Result<Option<String>, String> {
+    match (aad, aad_b64) {
+        (Some(_), Some(_)) => Err("specify at most one of --aad or --aad-b64".into()),
+        (Some(raw), None) => Ok(Some(STANDARD.encode(raw.as_bytes()))),
+        (None, Some(b64)) => Ok(Some(b64)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_action(raw: &str) -> Result<Action, String> {
+    serde_json::from_value(Value::String(raw.to_string()))
+        .map_err(|_| format!("unknown policy action '{raw}'"))
+}
+
+fn print_json(val: &Value) -> Result<(), String> {
+    let out = serde_json::to_string_pretty(val)
+        .map_err(|e| format!("failed to format JSON output: {e}"))?;
+    println!("{out}");
+    Ok(())
+}
+
+pub fn run_offline_audit_verify(pubkey_b64: &str, file: &PathBuf) -> Result<(), String> {
+    let raw_pk = STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("invalid base64 in --pubkey: {e}"))?;
+    let pubkey: [u8; 32] = raw_pk
+        .try_into()
+        .map_err(|_| "Ed25519 --pubkey must decode to exactly 32 bytes".to_string())?;
+
+    let report = verify_jsonl_file(file, &pubkey)
+        .map_err(|e| format!("audit verification failed: {e}"))?;
+
+    print_json(&json!({
+        "verified": true,
+        "total_events": report.total_events,
+        "signed_events": report.signed_events,
+        "unsealed_pending_events": report.unsealed_pending_events,
+        "nodes_verified": report.nodes_verified,
+    }))
+}
+
+pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Result<(), String> {
+    match cmd {
+        Command::Init(args) => {
+            let res = client
+                .post_json(
+                    "/v1/sys/init",
+                    &json!({ "threshold": args.threshold, "shares": args.shares }),
+                    false,
+                )
+                .await?;
+            print_json(&res)
+        }
+        Command::Unseal(args) => {
+            let share: Zeroizing<String> = match (args.share.as_deref(), args.stdin) {
+                (Some("-"), _) | (None, true) => read_stdin_trimmed_secret("share")?,
+                (Some(s), false) => Zeroizing::new(s.trim().to_string()),
+                (Some(_), true) => {
+                    return Err("cannot specify both positional share and --stdin".into())
+                }
+                (None, false) => {
+                    return Err("share is required (pass <SHARE>, '-', or --stdin)".into())
+                }
+            };
+            let payload = Zeroizing::new(json!({ "share": share.as_str() }).to_string());
+            let body: Value = serde_json::from_str(&payload)
+                .map_err(|e| format!("internal JSON error: {e}"))?;
+            let res = client.post_json("/v1/sys/unseal", &body, false).await?;
+            print_json(&res)
+        }
+        Command::Seal => {
+            let res = client.post_empty("/v1/sys/seal", true).await?;
+            print_json(&res)
+        }
+        Command::Status => {
+            let (_health_code, health) = client.get_allow_503("/v1/sys/health").await?;
+            let seal_status = client.get("/v1/sys/seal-status").await?;
+            print_json(&json!({
+                "health": health,
+                "seal_status": seal_status,
+            }))
+        }
+        Command::AuditPubkey => {
+            let res = client.get("/v1/sys/audit-pubkey").await?;
+            print_json(&res)
+        }
+        Command::Ns { cmd } => match cmd {
+            NsCommand::Create { name } => {
+                let res = client
+                    .post_json("/v1/namespaces", &json!({ "name": name }), true)
+                    .await?;
+                print_json(&res)
+            }
+            NsCommand::List => {
+                let res = client.get_with_query("/v1/namespaces", &[], true).await?;
+                print_json(&res)
+            }
+            NsCommand::Get { name } => {
+                let res = client
+                    .get_with_query(&format!("/v1/namespaces/{name}"), &[], true)
+                    .await?;
+                print_json(&res)
+            }
+        },
+        Command::Key { cmd } => match cmd {
+            KeyCommand::Create {
+                name,
+                algorithm,
+                allowed_ops,
+                require_aad,
+                max_payload_bytes,
+                auto_rotate,
+                rotation_interval_secs,
+            } => {
+                let alg: CipherAlgorithm = algorithm.into();
+                let mut body = json!({
+                    "name": name,
+                    "algorithm": alg,
+                    "require_aad": require_aad,
+                    "rotation_policy": {
+                        "auto_rotate": auto_rotate,
+                        "interval_secs": rotation_interval_secs,
+                    },
+                });
+                if let Some(ops) = allowed_ops {
+                    body["allowed_ops"] = json!(ops);
+                }
+                if let Some(max_bytes) = max_payload_bytes {
+                    body["max_payload_bytes"] = json!(max_bytes);
+                }
+                let res = client
+                    .post_json(&format!("/v1/namespaces/{namespace}/keys"), &body, true)
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::Get { name } => {
+                let res = client
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/keys/{name}"), &[], true)
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::List => {
+                let res = client
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/keys"), &[], true)
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::Rotate { name } => {
+                let res = client
+                    .post_empty(
+                        &format!("/v1/namespaces/{namespace}/keys/{name}/rotate"),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::Update {
+                name,
+                allowed_ops,
+                min_decryption_version,
+                require_aad,
+                max_payload_bytes,
+                state,
+                auto_rotate,
+                rotation_interval_secs,
+            } => {
+                let mut body = serde_json::Map::new();
+                if let Some(ops) = allowed_ops {
+                    body.insert("allowed_ops".into(), json!(ops));
+                }
+                if let Some(min_v) = min_decryption_version {
+                    body.insert("min_decryption_version".into(), json!(min_v));
+                }
+                if let Some(req_aad) = require_aad {
+                    body.insert("require_aad".into(), json!(req_aad));
+                }
+                if let Some(max_b) = max_payload_bytes {
+                    body.insert("max_payload_bytes".into(), json!(max_b));
+                }
+                if let Some(st) = state {
+                    let ks: KeyState = st.into();
+                    body.insert("state".into(), json!(ks));
+                }
+                if auto_rotate.is_some() || rotation_interval_secs.is_some() {
+                    body.insert(
+                        "rotation_policy".into(),
+                        json!({
+                            "auto_rotate": auto_rotate.unwrap_or(false),
+                            "interval_secs": rotation_interval_secs,
+                        }),
+                    );
+                }
+                let res = client
+                    .patch_json(
+                        &format!("/v1/namespaces/{namespace}/keys/{name}"),
+                        &Value::Object(body),
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::Delete {
+                name,
+                grace_period_secs,
+            } => {
+                let path = format!("/v1/namespaces/{namespace}/keys/{name}/delete");
+                let res = match grace_period_secs {
+                    Some(secs) => {
+                        client
+                            .post_json(&path, &json!({ "grace_period_secs": secs }), true)
+                            .await?
+                    }
+                    None => client.post_empty(&path, true).await?,
+                };
+                print_json(&res)
+            }
+            KeyCommand::CancelDelete { name } => {
+                let res = client
+                    .post_empty(
+                        &format!("/v1/namespaces/{namespace}/keys/{name}/cancel-delete"),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::PurgeVersions { name } => {
+                let res = client
+                    .post_empty(
+                        &format!("/v1/namespaces/{namespace}/keys/{name}/purge-versions"),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+        },
+        Command::Policy { cmd } => match cmd {
+            PolicyCommand::Create {
+                name,
+                rules_json,
+                rules_file,
+                effect,
+                pattern,
+                actions,
+            } => {
+                let rules: Vec<PolicyRule> = if let Some(raw) = rules_json {
+                    serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid --rules-json: {e}"))?
+                } else if let Some(path) = rules_file {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        format!("failed to read rules file '{}': {e}", path.display())
+                    })?;
+                    serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))?
+                } else if let Some(pat) = pattern {
+                    if actions.is_empty() {
+                        return Err("--actions is required when using --pattern".into());
+                    }
+                    let parsed_actions = actions
+                        .iter()
+                        .map(|a| parse_action(a))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    vec![PolicyRule {
+                        effect: effect.into(),
+                        key_spec_pattern: pat,
+                        actions: parsed_actions,
+                    }]
+                } else {
+                    return Err(
+                        "provide --rules-json, --rules-file, or (--pattern and --actions)".into(),
+                    );
+                };
+
+                let res = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/policies"),
+                        &json!({ "name": name, "rules": rules }),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::Get { name } => {
+                let res = client
+                    .get_with_query(
+                        &format!("/v1/namespaces/{namespace}/policies/{name}"),
+                        &[],
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::List => {
+                let res = client
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/policies"), &[], true)
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::Delete { name } => {
+                client
+                    .delete(&format!("/v1/namespaces/{namespace}/policies/{name}"))
+                    .await?;
+                print_json(&json!({ "deleted": true, "name": name }))
+            }
+            PolicyCommand::Bind {
+                policy_name,
+                subject_type,
+                subject_id,
+            } => {
+                let st: SubjectType = subject_type.into();
+                let res = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/policies/{policy_name}/bindings"),
+                        &json!({ "subject_type": st, "subject_id": subject_id }),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::Unbind {
+                policy_name,
+                binding_id,
+            } => {
+                client
+                    .delete(&format!(
+                        "/v1/namespaces/{namespace}/policies/{policy_name}/bindings/{binding_id}"
+                    ))
+                    .await?;
+                print_json(&json!({ "unbound": true, "binding_id": binding_id }))
+            }
+        },
+        Command::Token { cmd } => match cmd {
+            TokenCommand::Create {
+                name,
+                policy_ids,
+                ttl_secs,
+            } => {
+                let res = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/tokens"),
+                        &json!({
+                            "name": name,
+                            "policy_ids": policy_ids,
+                            "ttl_secs": ttl_secs,
+                        }),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            TokenCommand::List => {
+                let res = client
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/tokens"), &[], true)
+                    .await?;
+                print_json(&res)
+            }
+            TokenCommand::Revoke { id } => {
+                let res = client
+                    .delete(&format!("/v1/namespaces/{namespace}/tokens/{id}"))
+                    .await?
+                    .unwrap_or_else(|| json!({ "revoked": true }));
+                print_json(&res)
+            }
+        },
+        Command::Encrypt(args) => {
+            let plaintext_b64 = Zeroizing::new(
+                match (args.plaintext.as_deref(), args.stdin, args.plaintext_b64) {
+                    (Some(_), _, Some(_)) | (_, true, Some(_)) => {
+                        return Err(
+                            "specify only one of <PLAINTEXT>, --stdin, or --plaintext-b64".into(),
+                        );
+                    }
+                    (Some("-"), _, None) | (None, true, None) => {
+                        let bytes = read_stdin_bytes()?;
+                        STANDARD.encode(bytes.as_slice())
+                    }
+                    (Some(s), false, None) => STANDARD.encode(s.as_bytes()),
+                    (Some(_), true, None) => {
+                        return Err("cannot specify both <PLAINTEXT> and --stdin".into())
+                    }
+                    (None, false, Some(b64)) => b64,
+                    (None, false, None) => {
+                        return Err(
+                            "plaintext is required (pass <PLAINTEXT>, '-', --stdin, or --plaintext-b64)"
+                                .into(),
+                        );
+                    }
+                },
+            );
+            let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
+            let mut body = json!({ "plaintext": plaintext_b64.as_str() });
+            if let Some(a) = aad {
+                body["aad"] = json!(a);
+            }
+            let res = client
+                .post_json(
+                    &format!("/v1/namespaces/{namespace}/keys/{}/encrypt", args.key_spec),
+                    &body,
+                    true,
+                )
+                .await?;
+            print_json(&res)
+        }
+        Command::Decrypt(args) => {
+            let ciphertext = match (args.ciphertext.as_deref(), args.stdin) {
+                (Some("-"), _) | (None, true) => read_stdin_trimmed_secret("ciphertext")?.to_string(),
+                (Some(s), false) => s.trim().to_string(),
+                (Some(_), true) => {
+                    return Err("cannot specify both <CIPHERTEXT> and --stdin".into())
+                }
+                (None, false) => {
+                    return Err("ciphertext is required (pass <CIPHERTEXT>, '-', or --stdin)".into())
+                }
+            };
+            let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
+            let mut body = json!({ "ciphertext": ciphertext });
+            if let Some(a) = aad {
+                body["aad"] = json!(a);
+            }
+            if let Some(v) = args.key_version {
+                body["key_version"] = json!(v);
+            }
+            let res = client
+                .post_json(
+                    &format!("/v1/namespaces/{namespace}/keys/{}/decrypt", args.key_spec),
+                    &body,
+                    true,
+                )
+                .await?;
+
+            let b64 = res
+                .get("plaintext")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "missing plaintext in decrypt response".to_string())?;
+            let decoded = Zeroizing::new(
+                STANDARD
+                    .decode(b64)
+                    .map_err(|e| format!("invalid base64 in decrypt response: {e}"))?,
+            );
+
+            if args.raw {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&decoded)
+                    .and_then(|()| out.flush())
+                    .map_err(|e| format!("failed to write decrypted bytes: {e}"))?;
+                return Ok(());
+            }
+
+            let key_version = res
+                .get("key_version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let mut out = json!({
+                "plaintext_b64": b64,
+                "key_version": key_version,
+            });
+            if let Ok(utf8) = std::str::from_utf8(&decoded) {
+                out["plaintext"] = json!(utf8);
+            }
+            print_json(&out)
+        }
+        Command::Rewrap(args) => {
+            let ciphertext = match (args.ciphertext.as_deref(), args.stdin) {
+                (Some("-"), _) | (None, true) => read_stdin_trimmed_secret("ciphertext")?.to_string(),
+                (Some(s), false) => s.trim().to_string(),
+                (Some(_), true) => {
+                    return Err("cannot specify both <CIPHERTEXT> and --stdin".into())
+                }
+                (None, false) => {
+                    return Err("ciphertext is required (pass <CIPHERTEXT>, '-', or --stdin)".into())
+                }
+            };
+            let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
+            let mut body = json!({ "ciphertext": ciphertext });
+            if let Some(a) = aad {
+                body["aad"] = json!(a);
+            }
+            if let Some(v) = args.key_version {
+                body["key_version"] = json!(v);
+            }
+            let res = client
+                .post_json(
+                    &format!("/v1/namespaces/{namespace}/keys/{}/rewrap", args.key_spec),
+                    &body,
+                    true,
+                )
+                .await?;
+            print_json(&res)
+        }
+        Command::Datakey { cmd } => match cmd {
+            DatakeyCommand::Generate {
+                key_spec,
+                aad,
+                aad_b64,
+                no_plaintext,
+            } => {
+                let aad = resolve_aad_b64(aad, aad_b64)?;
+                let mut body = json!({ "return_plaintext": !no_plaintext });
+                if let Some(a) = aad {
+                    body["aad"] = json!(a);
+                }
+                let res = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/keys/{key_spec}/datakey"),
+                        &body,
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            DatakeyCommand::Decrypt {
+                key_spec,
+                wrapped_key,
+                aad,
+                aad_b64,
+                key_version,
+            } => {
+                let aad = resolve_aad_b64(aad, aad_b64)?;
+                let mut body = json!({ "wrapped_key": wrapped_key });
+                if let Some(a) = aad {
+                    body["aad"] = json!(a);
+                }
+                if let Some(v) = key_version {
+                    body["key_version"] = json!(v);
+                }
+                let res = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/keys/{key_spec}/datakey/decrypt"),
+                        &body,
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+        },
+        Command::Audit { cmd } => match cmd {
+            AuditCommand::Query {
+                action,
+                key_spec,
+                from,
+                to,
+                offset,
+                limit,
+            } => {
+                let mut params = Vec::new();
+                if let Some(a) = action {
+                    params.push(("action".into(), a));
+                }
+                if let Some(k) = key_spec {
+                    params.push(("key_spec".into(), k));
+                }
+                if let Some(f) = from {
+                    params.push(("from".into(), f));
+                }
+                if let Some(t) = to {
+                    params.push(("to".into(), t));
+                }
+                if let Some(o) = offset {
+                    params.push(("offset".into(), o.to_string()));
+                }
+                if let Some(l) = limit {
+                    params.push(("limit".into(), l.to_string()));
+                }
+                let res = client
+                    .get_with_query(&format!("/v1/namespaces/{namespace}/audit"), &params, true)
+                    .await?;
+                print_json(&res)
+            }
+            AuditCommand::Verify { pubkey, file } => run_offline_audit_verify(&pubkey, &file),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_aad_b64_handles_plain_b64_and_conflict() {
+        assert_eq!(resolve_aad_b64(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_aad_b64(Some("tenant=acme".into()), None).unwrap(),
+            Some(STANDARD.encode(b"tenant=acme"))
+        );
+        assert_eq!(
+            resolve_aad_b64(None, Some("dGVuYW50".into())).unwrap(),
+            Some("dGVuYW50".into())
+        );
+        assert!(resolve_aad_b64(Some("a".into()), Some("b".into())).is_err());
+    }
+
+    #[test]
+    fn offline_audit_verify_rejects_bad_pubkey_length() {
+        let err = run_offline_audit_verify("AAAA", &PathBuf::from("nonexistent.jsonl")).unwrap_err();
+        assert!(err.contains("32 bytes"));
+    }
+}

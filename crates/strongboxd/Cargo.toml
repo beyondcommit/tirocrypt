@@ -1,0 +1,36 @@
+[package]
+name = "strongboxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "strongboxd"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+axum-server.workspace = true
+clap.workspace = true
+http.workspace = true
+rustls.workspace = true
+serde.workspace = true
+strongbox-api = { path = "../strongbox-api" }
+strongbox-audit = { path = "../strongbox-audit" }
+strongbox-auth = { path = "../strongbox-auth" }
+strongbox-core.workspace = true
+strongbox-crypto = { path = "../strongbox-crypto" }
+strongbox-service = { path = "../strongbox-service" }
+strongbox-storage = { path = "../strongbox-storage" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+toml.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
