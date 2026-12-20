@@ -1,0 +1,30 @@
+[package]
+name = "strongbox-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+jsonwebtoken.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strongbox-core.workspace = true
+strongbox-crypto = { path = "../strongbox-crypto" }
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ring = "0.17"
+rsa = "0.9"
+strongbox-storage = { path = "../strongbox-storage" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

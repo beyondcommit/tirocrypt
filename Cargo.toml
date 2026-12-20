@@ -4,6 +4,7 @@ members = [
     "crates/strongbox-crypto",
     "crates/strongbox-storage",
     "crates/strongbox-audit",
+    "crates/strongbox-auth",
 ]
 resolver = "2"
 
@@ -27,8 +28,10 @@ futures-core = "0.3"
 futures-util = "0.3"
 hkdf = "0.12"
 hmac = "0.12"
+jsonwebtoken = "9"
 proptest = "1"
 rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
