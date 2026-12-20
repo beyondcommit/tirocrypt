@@ -66,13 +66,13 @@ See [config/tirocrypt.example.toml](config/tirocrypt.example.toml) for all confi
 
 ### Docker Compose Quickstart (Local Dev)
 
-Start PostgreSQL 16 and `tirocryptd` locally using [docker-compose.yml](docker-compose.yml) (configured with `--insecure-allow-plaintext` for local dev only):
+Start PostgreSQL 16, `tirocryptd`, and the Admin Portal locally using [docker-compose.yml](docker-compose.yml) (configured with `--insecure-allow-plaintext` and `PORTAL_ENABLE_PLAYGROUND=true` for local dev only):
 
 ```bash
 docker compose up --build
 ```
 
-For production containers built with [Dockerfile](Dockerfile), mount TLS certificates into `/etc/tirocrypt/tls` and omit `--insecure-allow-plaintext`.
+Then open `http://localhost:8080` for the Admin Portal (API proxied to `tirocryptd` at `http://tirocrypt:8200`). For production containers built with [Dockerfile](Dockerfile), mount TLS certificates into `/etc/tirocrypt/tls` and omit `--insecure-allow-plaintext`.
 
 ### Local Development Mode (Plaintext)
 
@@ -133,6 +133,63 @@ tirocrypt-cli seal
 - Tokens: `token {create, list [--offset N --limit N], revoke}`
 - Data plane: `encrypt`, `decrypt`, `rewrap`, `datakey {generate, decrypt}`
 - Audit: `audit {query, verify --pubkey <b64> <file>}`
+
+## Admin Portal
+
+The [portal/](portal/) directory provides a standalone, non-root Nginx (`uid 101`, port `8080`) web console for `tirocryptd` covering cluster lifecycle (`init`, `unseal`, quorum `rekey`, `seal`, Prometheus metrics), namespaces, key specs & version lifecycle, visual/JSON RBAC policies & bindings, scoped tokens, online audit exploration, in-browser offline Ed25519 audit verification, and an env-gated Crypto Playground. Bearer tokens and OIDC JWTs are kept strictly in React memory (never written to `localStorage`, `sessionStorage`, or cookies).
+
+### Quick Start
+
+Via Docker Compose (recommended for local evaluation — enables the Crypto Playground automatically):
+
+```bash
+docker compose up --build
+# Portal: http://localhost:8080
+```
+
+Or run the standalone container against an existing `tirocryptd` instance:
+
+```bash
+docker build -t tirocrypt-portal ./portal
+docker run --rm -p 8080:8080 \
+  -e VAULT_UPSTREAM_URL="https://tirocrypt.internal:8200" \
+  -e VAULT_UPSTREAM_CA_CERT="/etc/ssl/certs/tirocrypt-ca.pem" \
+  -v /path/to/ca.pem:/etc/ssl/certs/tirocrypt-ca.pem:ro \
+  tirocrypt-portal
+```
+
+### Container Environment Variables (`/config.js` & Nginx)
+
+At container startup, [portal/nginx/99-portal-config.sh](portal/nginx/99-portal-config.sh) renders `/usr/share/nginx/html/config.js` (`Cache-Control: no-store`, safely JSON-escaped) and the Nginx reverse-proxy configuration from environment variables, enabling zero-rebuild runtime rebranding and OIDC configuration:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORTAL_BRAND_NAME` | `"TiroCrypt"` | Brand name shown across header, login, and title |
+| `PORTAL_BRAND_TAGLINE` | `"Enterprise Encryption Console"` | Login subtitle |
+| `PORTAL_CIPHERTEXT_PREFIX` | `"tc:v1:"` | Ciphertext prefix hint in Crypto Playground |
+| `PORTAL_TOKEN_PREFIX` | `"tc_tok_"` | Service token prefix hint in Login & Tokens |
+| `PORTAL_METRIC_PREFIX` | `"tirocrypt"` | Prometheus metric prefix parsed on the Cluster page |
+| `PORTAL_API_BASE` | `"/api"` | Base path for REST requests (same-origin Nginx proxy) |
+| `PORTAL_ENABLE_PLAYGROUND` | `"false"` | Enables `/playground` nav & route (`"true"` in `docker-compose.yml`) |
+| `PORTAL_OIDC_ENABLED` | `"false"` | Enables OIDC PKCE (`S256`) login option |
+| `PORTAL_OIDC_ISSUER` | `""` | IdP issuer URL (origin automatically added to CSP `connect-src`) |
+| `PORTAL_OIDC_CLIENT_ID` | `""` | Public SPA OIDC client ID |
+| `PORTAL_OIDC_AUDIENCE` | `""` | Optional `audience` parameter on `/authorize` |
+| `PORTAL_OIDC_TOKEN_FIELD` | `"access_token"` | Token field sent as `Bearer`: `"access_token"` or `"id_token"` |
+| `PORTAL_OIDC_CONNECT_ORIGINS` | `""` | Extra space-separated origins added to CSP `connect-src` |
+| `PORTAL_OIDC_REDIRECT_URI` | `""` | Callback URL (defaults to `window.location.origin + "/"`) |
+| `PORTAL_OIDC_SCOPES` | `"openid profile email"` | Requested OIDC scopes |
+| `VAULT_UPSTREAM_URL` | `"http://tirocrypt:8200"` | Upstream `tirocryptd` URL for `/api/` proxy |
+| `VAULT_UPSTREAM_SSL_VERIFY` | `"on"` | Nginx `proxy_ssl_verify` (`on` / `off`) for HTTPS upstreams |
+| `VAULT_UPSTREAM_CA_CERT` | `""` | Optional CA bundle path for `proxy_ssl_trusted_certificate` |
+
+### Offline Ed25519 Audit Verification
+
+On `/audit` (**Offline Verifier** tab), operators can drop an exported `.jsonl` audit log and verify every event's `CanonicalAuditEvent` SHA-256 hash chain (including cross-boot `node_last_signed` continuity and unsigned `UnsealedPending` prefixes) and Ed25519 signature directly in the browser via native Web Crypto — using the public key auto-fetched from `GET /v1/sys/audit-pubkey` or pasted manually.
+
+### Reverse-Proxy Rate Limiting & Audit `client_addr` Note
+
+Nginx proxies `/api/` to `tirocryptd` with `X-Real-IP` and `X-Forwarded-For` headers. However, `tirocryptd` v0.1 derives `client_addr` and per-IP rate-limit buckets directly from the TCP socket `ConnectInfo<SocketAddr>` (ignoring forwarded headers). When accessing `tirocryptd` through the portal's Nginx proxy, all browser sessions share Nginx's container IP rate-limit bucket and record Nginx's IP in `client_addr` until trusted-proxy CIDR support is added to `vault-server`.
 
 ## Rebranding
 

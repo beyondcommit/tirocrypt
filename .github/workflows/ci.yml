@@ -104,3 +104,30 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t tirocrypt:ci .
+
+  portal:
+    name: Admin Portal (Tests, Build & Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: portal/package-lock.json
+
+      - name: Install portal dependencies
+        working-directory: portal
+        run: npm ci
+
+      - name: Run portal tests
+        working-directory: portal
+        run: npm test
+
+      - name: Build portal bundle
+        working-directory: portal
+        run: npm run build
+
+      - name: Build portal Docker image
+        run: docker build -t tirocrypt-portal:ci ./portal

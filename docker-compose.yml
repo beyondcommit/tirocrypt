@@ -45,6 +45,18 @@ services:
       - tirocrypt-data:/var/lib/tirocrypt
       - tirocrypt-logs:/var/log/tirocrypt
 
+  portal:
+    build:
+      context: ./portal
+      dockerfile: Dockerfile
+    depends_on:
+      - tirocrypt
+    ports:
+      - "8080:8080"
+    environment:
+      PORTAL_ENABLE_PLAYGROUND: "true"
+      VAULT_UPSTREAM_URL: "http://tirocrypt:8200"
+
 volumes:
   tirocrypt-pgdata:
   tirocrypt-data:
