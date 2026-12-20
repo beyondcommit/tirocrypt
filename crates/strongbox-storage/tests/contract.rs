@@ -1,0 +1,567 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use strongbox_core::{
+    Action, AlgorithmParams, CipherAlgorithm, CoreError, Effect, KeySpec, KeyState, KeyUsageFlags,
+    KeyVersion, Namespace, Policy, PolicyBinding, PolicyRule, RotationPolicy, SealMetadata,
+    ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType, VersionState,
+};
+use strongbox_storage::{InMemoryStorage, PostgresStorage, SqliteStorage};
+use uuid::Uuid;
+
+struct TempDbDir {
+    path: PathBuf,
+}
+
+impl TempDbDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("strongbox-storage-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn db_url(&self) -> String {
+        let file = self.path.join("strongbox.sqlite");
+        format!("sqlite://{}", file.display())
+    }
+}
+
+impl Drop for TempDbDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+}
+
+fn make_ns(name: &str, created_at: DateTime<Utc>) -> Namespace {
+    Namespace {
+        id: Uuid::now_v7(),
+        name: name.to_string(),
+        created_at,
+        deleted_at: None,
+    }
+}
+
+fn make_key_spec(
+    namespace_id: Uuid,
+    name: &str,
+    now: DateTime<Utc>,
+    rotation_policy: RotationPolicy,
+    state: KeyState,
+) -> (KeySpec, KeyVersion) {
+    let spec = KeySpec {
+        id: Uuid::now_v7(),
+        namespace_id,
+        name: name.to_string(),
+        algorithm: CipherAlgorithm::HkdfAes256Gcm,
+        algorithm_params: AlgorithmParams::None,
+        allowed_ops: KeyUsageFlags::ALL,
+        current_version: 1,
+        min_decryption_version: 1,
+        require_aad: false,
+        max_payload_bytes: 65_536,
+        rotation_policy,
+        state,
+        created_at: now,
+        updated_at: now,
+    };
+    let ver = KeyVersion {
+        key_spec_id: spec.id,
+        version: 1,
+        wrapped_dek: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        wrap_nonce: vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+        state: VersionState::Active,
+        created_at: now,
+    };
+    (spec, ver)
+}
+
+async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
+    let t0 = ts(1_766_200_000);
+    let t1 = t0 + Duration::seconds(60);
+    let t2 = t0 + Duration::seconds(3_600);
+    let t_grace = t0 + Duration::days(7);
+
+    // 1. Seal metadata set-once
+    assert_eq!(store.get_seal_metadata().await.unwrap(), None);
+    let seal = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 3,
+        shares: 5,
+        canary_ciphertext: vec![0xAA; 32],
+        canary_nonce: vec![0xBB; 12],
+        created_at: t0,
+    };
+    store.save_seal_metadata(&seal).await.unwrap();
+    assert_eq!(store.get_seal_metadata().await.unwrap(), Some(seal.clone()));
+    let err = store.save_seal_metadata(&seal).await.unwrap_err();
+    assert_eq!(err, CoreError::AlreadyInitialized);
+
+    // 2. Namespace CRUD + unique slug constraint
+    let ns_a = make_ns("payments", t0);
+    let ns_b = make_ns("analytics", t1);
+    store.create_namespace(&ns_a).await.unwrap();
+    store.create_namespace(&ns_b).await.unwrap();
+
+    assert_eq!(
+        store.get_namespace_by_name("payments").await.unwrap(),
+        Some(ns_a.clone())
+    );
+    assert_eq!(
+        store.get_namespace_by_id(ns_a.id).await.unwrap(),
+        Some(ns_a.clone())
+    );
+    assert_eq!(store.get_namespace_by_name("missing").await.unwrap(), None);
+    assert_eq!(store.get_namespace_by_id(Uuid::now_v7()).await.unwrap(), None);
+
+    let all_ns = store.list_namespaces().await.unwrap();
+    assert_eq!(all_ns.len(), 2);
+    assert!(all_ns.contains(&ns_a));
+    assert!(all_ns.contains(&ns_b));
+
+    let dup_ns = make_ns("payments", t2);
+    assert!(matches!(
+        store.create_namespace(&dup_ns).await.unwrap_err(),
+        CoreError::AlreadyExists(_)
+    ));
+
+    // 3. KeySpec CRUD + unique (namespace_id, name) + KeyVersion fetch/list
+    let (mut spec_a, ver_a1) = make_key_spec(
+        ns_a.id,
+        "card-vault",
+        t0,
+        RotationPolicy {
+            auto_rotate: true,
+            interval_secs: Some(3_600),
+            next_rotation_at: Some(t1),
+        },
+        KeyState::Active,
+    );
+    // Same key name in another namespace must succeed.
+    let (spec_b, ver_b1) = make_key_spec(
+        ns_b.id,
+        "card-vault",
+        t0,
+        RotationPolicy::default(),
+        KeyState::Active,
+    );
+    store.create_key_spec(&spec_a, &ver_a1).await.unwrap();
+    store.create_key_spec(&spec_b, &ver_b1).await.unwrap();
+
+    let (dup_spec, dup_ver) = make_key_spec(
+        ns_a.id,
+        "card-vault",
+        t1,
+        RotationPolicy::default(),
+        KeyState::Active,
+    );
+    assert!(matches!(
+        store.create_key_spec(&dup_spec, &dup_ver).await.unwrap_err(),
+        CoreError::AlreadyExists(_)
+    ));
+
+    assert_eq!(
+        store
+            .get_key_spec_by_name(ns_a.id, "card-vault")
+            .await
+            .unwrap(),
+        Some(spec_a.clone())
+    );
+    assert_eq!(
+        store.get_key_spec_by_id(spec_a.id).await.unwrap(),
+        Some(spec_a.clone())
+    );
+    assert_eq!(store.list_key_specs(ns_a.id).await.unwrap(), vec![spec_a.clone()]);
+    assert_eq!(
+        store.get_key_version(spec_a.id, 1).await.unwrap(),
+        Some(ver_a1.clone())
+    );
+    assert_eq!(store.get_key_version(spec_a.id, 2).await.unwrap(), None);
+    assert_eq!(
+        store.list_key_versions(spec_a.id).await.unwrap(),
+        vec![ver_a1.clone()]
+    );
+
+    spec_a.require_aad = true;
+    spec_a.allowed_ops = KeyUsageFlags::ENCRYPT | KeyUsageFlags::DECRYPT;
+    spec_a.updated_at = t1;
+    store.update_key_spec(&spec_a).await.unwrap();
+    assert_eq!(
+        store.get_key_spec_by_id(spec_a.id).await.unwrap(),
+        Some(spec_a.clone())
+    );
+
+    let (missing_spec, _) = make_key_spec(
+        ns_a.id,
+        "nonexistent",
+        t0,
+        RotationPolicy::default(),
+        KeyState::Active,
+    );
+    assert!(matches!(
+        store.update_key_spec(&missing_spec).await.unwrap_err(),
+        CoreError::NotFound(_)
+    ));
+
+    // 4. Policy & binding CRUD + subject lookup + delete cascade
+    let pol_enc = Policy {
+        id: Uuid::now_v7(),
+        namespace_id: ns_a.id,
+        name: "encrypt-cards".to_string(),
+        rules: vec![PolicyRule {
+            effect: Effect::Allow,
+            key_spec_pattern: "card-*".to_string(),
+            actions: vec![Action::Encrypt],
+        }],
+        created_at: t0,
+        updated_at: t0,
+    };
+    let pol_dec = Policy {
+        id: Uuid::now_v7(),
+        namespace_id: ns_a.id,
+        name: "decrypt-cards".to_string(),
+        rules: vec![PolicyRule {
+            effect: Effect::Allow,
+            key_spec_pattern: "card-vault".to_string(),
+            actions: vec![Action::Decrypt],
+        }],
+        created_at: t0,
+        updated_at: t0,
+    };
+    let pol_other_ns = Policy {
+        id: Uuid::now_v7(),
+        namespace_id: ns_b.id,
+        name: "encrypt-cards".to_string(),
+        rules: vec![PolicyRule {
+            effect: Effect::Allow,
+            key_spec_pattern: "*".to_string(),
+            actions: vec![Action::Encrypt],
+        }],
+        created_at: t0,
+        updated_at: t0,
+    };
+    store.create_policy(&pol_enc).await.unwrap();
+    store.create_policy(&pol_dec).await.unwrap();
+    store.create_policy(&pol_other_ns).await.unwrap();
+
+    let mut dup_pol = pol_enc.clone();
+    dup_pol.id = Uuid::now_v7();
+    assert!(matches!(
+        store.create_policy(&dup_pol).await.unwrap_err(),
+        CoreError::AlreadyExists(_)
+    ));
+
+    assert_eq!(
+        store
+            .get_policy_by_name(ns_a.id, "encrypt-cards")
+            .await
+            .unwrap(),
+        Some(pol_enc.clone())
+    );
+    assert_eq!(
+        store.get_policy_by_id(pol_dec.id).await.unwrap(),
+        Some(pol_dec.clone())
+    );
+    assert_eq!(store.list_policies(ns_a.id).await.unwrap().len(), 2);
+
+    let bind_principal = PolicyBinding {
+        id: Uuid::now_v7(),
+        namespace_id: ns_a.id,
+        policy_id: pol_enc.id,
+        subject_type: SubjectType::Principal,
+        subject_id: "mtls:spiffe://example.org/svc/checkout".to_string(),
+        created_at: t0,
+    };
+    let bind_role = PolicyBinding {
+        id: Uuid::now_v7(),
+        namespace_id: ns_a.id,
+        policy_id: pol_dec.id,
+        subject_type: SubjectType::Role,
+        subject_id: "role:fraud".to_string(),
+        created_at: t0,
+    };
+    let bind_other_ns = PolicyBinding {
+        id: Uuid::now_v7(),
+        namespace_id: ns_b.id,
+        policy_id: pol_other_ns.id,
+        subject_type: SubjectType::Role,
+        subject_id: "role:fraud".to_string(),
+        created_at: t0,
+    };
+    store.create_policy_binding(&bind_principal).await.unwrap();
+    store.create_policy_binding(&bind_role).await.unwrap();
+    store.create_policy_binding(&bind_other_ns).await.unwrap();
+
+    // Cross-namespace policy binding must fail.
+    let bad_bind = PolicyBinding {
+        id: Uuid::now_v7(),
+        namespace_id: ns_b.id,
+        policy_id: pol_enc.id,
+        subject_type: SubjectType::Role,
+        subject_id: "role:bad".to_string(),
+        created_at: t0,
+    };
+    assert!(store.create_policy_binding(&bad_bind).await.is_err());
+
+    assert_eq!(
+        store.list_bindings_for_policy(pol_enc.id).await.unwrap(),
+        vec![bind_principal.clone()]
+    );
+    assert!(store
+        .list_policies_for_principal(ns_a.id, &[])
+        .await
+        .unwrap()
+        .is_empty());
+
+    let matched = store
+        .list_policies_for_principal(
+            ns_a.id,
+            &[
+                "mtls:spiffe://example.org/svc/checkout".to_string(),
+                "role:fraud".to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched.len(), 2);
+    assert!(matched.contains(&pol_enc));
+    assert!(matched.contains(&pol_dec));
+
+    // Deleting policy cascades to its bindings.
+    store
+        .delete_policy(ns_a.id, "encrypt-cards")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_policy_by_name(ns_a.id, "encrypt-cards")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(store
+        .list_bindings_for_policy(pol_enc.id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    store
+        .delete_policy_binding(ns_a.id, bind_role.id)
+        .await
+        .unwrap();
+    assert!(store
+        .list_bindings_for_policy(pol_dec.id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        store
+            .delete_policy_binding(ns_a.id, bind_role.id)
+            .await
+            .unwrap_err(),
+        CoreError::NotFound(_)
+    ));
+
+    // 5. Token create / lookup by hash / revoke / list (metadata never contains raw token or hash)
+    let token_hash = [0x42u8; 32];
+    let token = ServiceTokenRecord {
+        id: Uuid::now_v7(),
+        namespace_id: ns_a.id,
+        name: "checkout-tok".to_string(),
+        token_hash,
+        policy_ids: vec![pol_dec.id],
+        created_by: "bootstrap".to_string(),
+        created_at: t0,
+        expires_at: t2,
+        revoked_at: None,
+    };
+    store.create_token(&token).await.unwrap();
+
+    let mut dup_tok = token.clone();
+    dup_tok.id = Uuid::now_v7();
+    assert!(matches!(
+        store.create_token(&dup_tok).await.unwrap_err(),
+        CoreError::AlreadyExists(_)
+    ));
+
+    assert_eq!(
+        store.get_token_by_hash(&token_hash).await.unwrap(),
+        Some(token.clone())
+    );
+    assert_eq!(
+        store.get_token_by_id(ns_a.id, token.id).await.unwrap(),
+        Some(token.clone())
+    );
+    assert_eq!(store.get_token_by_id(ns_b.id, token.id).await.unwrap(), None);
+
+    let listed = store.list_tokens(ns_a.id).await.unwrap();
+    assert_eq!(listed, vec![ServiceTokenMetadata::from(&token)]);
+    let serialized = serde_json::to_string(&listed).unwrap();
+    assert!(!serialized.contains("token_hash"));
+    assert!(!serialized.contains("sbx_tok_"));
+
+    assert!(store.revoke_token(ns_a.id, token.id, t1).await.unwrap());
+    assert!(!store.revoke_token(ns_a.id, token.id, t2).await.unwrap());
+    let revoked = store.get_token_by_id(ns_a.id, token.id).await.unwrap().unwrap();
+    assert_eq!(revoked.revoked_at, Some(t1));
+
+    // 6. Rotation due query + require_due_at guard + concurrent_rotation_race_increments_exactly_once
+    assert!(store.list_due_rotations(t0).await.unwrap().is_empty());
+    let due = store.list_due_rotations(t1).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].key_spec_id, spec_a.id);
+    assert_eq!(due[0].expected_version, 1);
+
+    let early_v2 = KeyVersion {
+        key_spec_id: spec_a.id,
+        version: 2,
+        wrapped_dek: vec![0x22; 48],
+        wrap_nonce: vec![0x33; 12],
+        state: VersionState::Active,
+        created_at: t0,
+    };
+    assert_eq!(
+        store
+            .try_rotate_key_spec(spec_a.id, 1, Some(t0), early_v2, Some(t2))
+            .await
+            .unwrap(),
+        None
+    );
+
+    let mut handles = Vec::new();
+    for i in 0u8..8 {
+        let s = Arc::clone(&store);
+        let key_id = spec_a.id;
+        handles.push(tokio::spawn(async move {
+            let new_ver = KeyVersion {
+                key_spec_id: key_id,
+                version: 2,
+                wrapped_dek: vec![i.wrapping_add(1); 48],
+                wrap_nonce: vec![i.wrapping_add(10); 12],
+                state: VersionState::Active,
+                created_at: t1,
+            };
+            s.try_rotate_key_spec(key_id, 1, Some(t1), new_ver, Some(t2))
+                .await
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut losers = 0usize;
+    for handle in handles {
+        match handle.await.expect("task join").expect("rotate result") {
+            Some(updated) => winners.push(updated),
+            None => losers += 1,
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one racer must win rotation");
+    assert_eq!(losers, 7, "all other racers must return None");
+    assert_eq!(winners[0].current_version, 2);
+    assert_eq!(winners[0].rotation_policy.next_rotation_at, Some(t2));
+    assert_eq!(winners[0].updated_at, t1);
+
+    let versions = store.list_key_versions(spec_a.id).await.unwrap();
+    assert_eq!(
+        versions.iter().map(|v| v.version).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(versions[0].state, VersionState::DecryptOnly);
+    assert_eq!(versions[1].state, VersionState::Active);
+
+    // 7. Purge old versions below version 2
+    let purged_old = store.purge_old_versions(spec_a.id, 2).await.unwrap();
+    assert_eq!(purged_old, 1);
+    let v1_after = store.get_key_version(spec_a.id, 1).await.unwrap().unwrap();
+    assert_eq!(v1_after.state, VersionState::Destroyed);
+    assert!(v1_after.wrapped_dek.is_empty());
+    assert!(v1_after.wrap_nonce.is_empty());
+    assert_eq!(store.purge_old_versions(spec_a.id, 2).await.unwrap(), 0);
+    let v2_after = store.get_key_version(spec_a.id, 2).await.unwrap().unwrap();
+    assert_eq!(v2_after.state, VersionState::Active);
+    assert!(!v2_after.wrapped_dek.is_empty());
+
+    // 8. Soft-delete grace-period query (list_due_purges) & permanent purge_key_spec
+    let (mut spec_del, ver_del) = make_key_spec(
+        ns_a.id,
+        "retiring-key",
+        t0,
+        RotationPolicy::default(),
+        KeyState::PendingDeletion {
+            delete_after: t_grace,
+        },
+    );
+    spec_del.updated_at = t0;
+    store.create_key_spec(&spec_del, &ver_del).await.unwrap();
+
+    assert!(store
+        .list_due_purges(t_grace - Duration::seconds(1))
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!store
+        .purge_key_spec(spec_del.id, t_grace - Duration::seconds(1))
+        .await
+        .unwrap());
+
+    let due_purges = store.list_due_purges(t_grace).await.unwrap();
+    assert_eq!(due_purges.len(), 1);
+    assert_eq!(due_purges[0].key_spec_id, spec_del.id);
+    assert_eq!(due_purges[0].name, "retiring-key");
+    assert_eq!(due_purges[0].delete_after, t_grace);
+
+    assert!(store.purge_key_spec(spec_del.id, t_grace).await.unwrap());
+    let destroyed = store.get_key_version(spec_del.id, 1).await.unwrap().unwrap();
+    assert_eq!(destroyed.state, VersionState::Destroyed);
+    assert!(destroyed.wrapped_dek.is_empty());
+    assert!(destroyed.wrap_nonce.is_empty());
+
+    assert!(store.list_due_purges(t_grace).await.unwrap().is_empty());
+    assert!(!store.purge_key_spec(spec_del.id, t_grace).await.unwrap());
+
+    // 9. subscribe_invalidations returns an object-safe stream cleanly
+    let _stream = store.subscribe_invalidations().await.unwrap();
+}
+
+#[tokio::test]
+async fn contract_in_memory() {
+    let store: Arc<dyn StorageBackend> = Arc::new(InMemoryStorage::new());
+    run_contract_suite(store).await;
+}
+
+#[tokio::test]
+async fn contract_sqlite_in_memory() {
+    let store: Arc<dyn StorageBackend> = Arc::new(
+        SqliteStorage::connect(":memory:")
+            .await
+            .expect("connect sqlite :memory:"),
+    );
+    run_contract_suite(store).await;
+}
+
+#[tokio::test]
+async fn contract_sqlite_file_wal() {
+    let dir = TempDbDir::new();
+    let store: Arc<dyn StorageBackend> = Arc::new(
+        SqliteStorage::connect(&dir.db_url())
+            .await
+            .expect("connect sqlite file"),
+    );
+    run_contract_suite(store).await;
+}
+
+#[tokio::test]
+async fn contract_postgres_if_configured() {
+    let Ok(url) = std::env::var("STRONGBOX_TEST_POSTGRES_URL") else {
+        eprintln!("STRONGBOX_TEST_POSTGRES_URL unset; skipping Postgres contract test");
+        return;
+    };
+    let store = PostgresStorage::connect(&url, 8)
+        .await
+        .expect("connect postgres");
+    let _pool = store.pool();
+    run_contract_suite(Arc::new(store)).await;
+}
