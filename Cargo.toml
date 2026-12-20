@@ -3,6 +3,7 @@ members = [
     "crates/strongbox-core",
     "crates/strongbox-crypto",
     "crates/strongbox-storage",
+    "crates/strongbox-audit",
 ]
 resolver = "2"
 
