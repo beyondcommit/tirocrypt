@@ -2,21 +2,21 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: strongbox
-      POSTGRES_USER: strongbox
-      POSTGRES_PASSWORD: strongbox-dev-password
+      POSTGRES_DB: tirocrypt
+      POSTGRES_USER: tirocrypt
+      POSTGRES_PASSWORD: tirocrypt-dev-password
     ports:
       - "5432:5432"
     volumes:
-      - strongbox_pgdata:/var/lib/postgresql/data
+      - tirocrypt-pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U strongbox -d strongbox"]
+      test: ["CMD-SHELL", "pg_isready -U tirocrypt -d tirocrypt"]
       interval: 5s
       timeout: 3s
       retries: 10
       start_period: 5s
 
-  strongboxd:
+  tirocrypt:
     build:
       context: .
       dockerfile: Dockerfile
@@ -27,25 +27,25 @@ services:
     # For production deployments, mount TLS certs and remove --insecure-allow-plaintext.
     command: ["--insecure-allow-plaintext"]
     environment:
-      STRONGBOX_NODE_ID: "node-1"
-      STRONGBOX_REST_LISTEN_ADDR: "0.0.0.0:8200"
-      STRONGBOX_GRPC_LISTEN_ADDR: "0.0.0.0:8201"
-      STRONGBOX_STORAGE_BACKEND: "postgres"
-      STRONGBOX_DATABASE_URL: "postgres://strongbox:strongbox-dev-password@postgres:5432/strongbox"
-      STRONGBOX_STORAGE_MAX_CONNECTIONS: "16"
-      STRONGBOX_AUDIT_MODE: "all_must_succeed"
-      STRONGBOX_AUDIT_JSON_FILE_ENABLED: "true"
-      STRONGBOX_AUDIT_JSON_FILE_PATH: "/var/log/strongbox/audit.jsonl"
-      STRONGBOX_AUDIT_POSTGRES_ENABLED: "true"
-      STRONGBOX_METRICS_ENABLED: "true"
+      TIROCRYPT_NODE_ID: "node-1"
+      TIROCRYPT_REST_LISTEN_ADDR: "0.0.0.0:8200"
+      TIROCRYPT_GRPC_LISTEN_ADDR: "0.0.0.0:8201"
+      TIROCRYPT_STORAGE_BACKEND: "postgres"
+      TIROCRYPT_DATABASE_URL: "postgres://tirocrypt:tirocrypt-dev-password@postgres:5432/tirocrypt"
+      TIROCRYPT_STORAGE_MAX_CONNECTIONS: "16"
+      TIROCRYPT_AUDIT_MODE: "all_must_succeed"
+      TIROCRYPT_AUDIT_JSON_FILE_ENABLED: "true"
+      TIROCRYPT_AUDIT_JSON_FILE_PATH: "/var/log/tirocrypt/audit.jsonl"
+      TIROCRYPT_AUDIT_POSTGRES_ENABLED: "true"
+      TIROCRYPT_METRICS_ENABLED: "true"
     ports:
       - "8200:8200"
       - "8201:8201"
     volumes:
-      - strongbox_data:/var/lib/strongbox
-      - strongbox_logs:/var/log/strongbox
+      - tirocrypt-data:/var/lib/tirocrypt
+      - tirocrypt-logs:/var/log/tirocrypt
 
 volumes:
-  strongbox_pgdata:
-  strongbox_data:
-  strongbox_logs:
+  tirocrypt-pgdata:
+  tirocrypt-data:
+  tirocrypt-logs:

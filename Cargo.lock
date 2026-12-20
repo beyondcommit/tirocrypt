@@ -2733,207 +2733,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "strongbox-api"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "axum",
- "axum-server",
- "base64 0.22.1",
- "chrono",
- "http",
- "prost",
- "prost-types",
- "protoc-bin-vendored",
- "reqwest",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "strongbox-audit",
- "strongbox-auth",
- "strongbox-core",
- "strongbox-crypto",
- "strongbox-service",
- "strongbox-storage",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tonic",
- "tonic-build",
- "tower",
- "tower-http",
- "tracing",
- "uuid",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "strongbox-audit"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "serde_json",
- "sqlx",
- "strongbox-core",
- "strongbox-crypto",
- "subtle",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "strongbox-auth"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "jsonwebtoken",
- "rand_core 0.6.4",
- "reqwest",
- "ring",
- "rsa",
- "serde",
- "serde_json",
- "strongbox-core",
- "strongbox-crypto",
- "strongbox-storage",
- "tokio",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "strongbox-cli"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "clap",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "strongbox-audit",
- "strongbox-core",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "strongbox-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-core",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "strongbox-crypto"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "aes-gcm-siv",
- "async-trait",
- "base64 0.22.1",
- "chacha20poly1305",
- "chrono",
- "ed25519-dalek",
- "hkdf",
- "hmac",
- "proptest",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2",
- "strongbox-core",
- "subtle",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "strongbox-service"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "rand_core 0.6.4",
- "serde",
- "serde_json",
- "sha2",
- "strongbox-audit",
- "strongbox-auth",
- "strongbox-core",
- "strongbox-crypto",
- "strongbox-storage",
- "tokio",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "strongbox-storage"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures-util",
- "serde",
- "serde_json",
- "sqlx",
- "strongbox-core",
- "tokio",
- "tokio-stream",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "strongboxd"
-version = "0.1.0"
-dependencies = [
- "axum",
- "axum-server",
- "clap",
- "http",
- "rustls",
- "serde",
- "strongbox-api",
- "strongbox-audit",
- "strongbox-auth",
- "strongbox-core",
- "strongbox-crypto",
- "strongbox-service",
- "strongbox-storage",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "toml",
- "tonic",
- "tower",
- "tracing",
- "tracing-subscriber",
- "zeroize",
-]
-
-[[package]]
 name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3486,6 +3285,207 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vault-api"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "chrono",
+ "http",
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tower",
+ "tower-http",
+ "tracing",
+ "uuid",
+ "vault-audit",
+ "vault-auth",
+ "vault-core",
+ "vault-crypto",
+ "vault-service",
+ "vault-storage",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-audit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "subtle",
+ "tokio",
+ "uuid",
+ "vault-core",
+ "vault-crypto",
+]
+
+[[package]]
+name = "vault-auth"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "jsonwebtoken",
+ "rand_core 0.6.4",
+ "reqwest",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vault-core",
+ "vault-crypto",
+ "vault-storage",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "vault-audit",
+ "vault-core",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-crypto"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "aes-gcm-siv",
+ "async-trait",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "chrono",
+ "ed25519-dalek",
+ "hkdf",
+ "hmac",
+ "proptest",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "uuid",
+ "vault-core",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "axum-server",
+ "clap",
+ "http",
+ "rustls",
+ "serde",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "vault-api",
+ "vault-audit",
+ "vault-auth",
+ "vault-core",
+ "vault-crypto",
+ "vault-service",
+ "vault-storage",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-service"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "uuid",
+ "vault-audit",
+ "vault-auth",
+ "vault-core",
+ "vault-crypto",
+ "vault-storage",
+ "zeroize",
+]
+
+[[package]]
+name = "vault-storage"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "uuid",
+ "vault-core",
+]
 
 [[package]]
 name = "vcpkg"

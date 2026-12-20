@@ -1,0 +1,30 @@
+[package]
+name = "vault-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+vault-auth = { path = "../vault-auth" }
+vault-core.workspace = true
+vault-crypto = { path = "../vault-crypto" }
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+vault-audit = { path = "../vault-audit" }
+vault-storage = { path = "../vault-storage" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

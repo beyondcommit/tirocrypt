@@ -11,12 +11,12 @@
 Do **not** open a public GitHub issue for security vulnerabilities.
 
 Please report suspected vulnerabilities privately by emailing the maintainers at
-`security@strongbox.example` (replace with your deployment's security contact before
+`security@tirocrypt.example` (replace with your deployment's security contact before
 publishing) or via GitHub Private Vulnerability Reporting if enabled on the repository.
 
 Include as much of the following as possible:
 
-- Affected component or crate (e.g. `strongbox-crypto`, `strongbox-api`, `strongbox-auth`).
+- Affected component or crate (e.g. `vault-crypto`, `vault-api`, `vault-auth`).
 - Version or commit SHA.
 - Steps to reproduce or a minimal proof of concept.
 - Security impact assessment (confidentiality, integrity, availability, tenant isolation).
@@ -42,7 +42,7 @@ Out of scope:
 
 - Vulnerabilities requiring physical access to an already-compromised host with unsealed root memory.
 - Denial of service requiring unauthenticated volumetric network saturation beyond application-level rate limiting.
-- Issues in third-party dependencies with no reachable impact on Strongbox.
+- Issues in third-party dependencies with no reachable impact on TiroCrypt.
 
 ## Disclosure Policy
 

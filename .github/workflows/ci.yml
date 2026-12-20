@@ -27,10 +27,10 @@ jobs:
               "jsonwebtoken", "proptest", "prost", "prost-types",
               "protoc-bin-vendored", "rand_core", "reqwest", "rustls",
               "rustls-pemfile", "rustls-pki-types", "serde", "serde_json",
-              "sha2", "sqlx", "strongbox-core", "subtle", "thiserror", "toml",
+              "sha2", "sqlx", "subtle", "thiserror", "toml",
               "tokio", "tokio-rustls", "tokio-stream", "tonic", "tonic-build",
               "tower", "tower-http", "tracing", "tracing-subscriber", "uuid",
-              "x509-parser", "zeroize",
+              "vault-core", "x509-parser", "zeroize",
           }
 
           approved_dev = approved | {"ring", "rsa"}
@@ -72,19 +72,19 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_USER: strongbox
-          POSTGRES_PASSWORD: strongbox
-          POSTGRES_DB: strongbox_test
+          POSTGRES_USER: tirocrypt
+          POSTGRES_PASSWORD: tirocrypt
+          POSTGRES_DB: tirocrypt_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U strongbox -d strongbox_test"
+          --health-cmd="pg_isready -U tirocrypt -d tirocrypt_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
 
     env:
-      STRONGBOX_TEST_POSTGRES_URL: postgres://strongbox:strongbox@127.0.0.1:5432/strongbox_test
+      TIROCRYPT_TEST_POSTGRES_URL: postgres://tirocrypt:tirocrypt@127.0.0.1:5432/tirocrypt_test
 
     steps:
       - uses: actions/checkout@v4
@@ -103,4 +103,4 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build Docker image
-        run: docker build -t strongbox:ci .
+        run: docker build -t tirocrypt:ci .
