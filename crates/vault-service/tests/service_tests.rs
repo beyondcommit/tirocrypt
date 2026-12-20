@@ -4229,6 +4229,8 @@ async fn auto_seal_init_post_persist_unwrap_failure_returns_credentials_and_stay
     assert!(!init.bootstrap_token.as_bytes().is_empty());
     let warning = init.auto_unseal_warning.expect("auto_unseal_warning");
     assert!(warning.contains("Sealed"));
+    assert!(warning.contains("STORAGE_ERROR"));
+    assert!(!warning.contains("mock unwrap delayed outage"));
     assert_eq!(h.service.seal_status().await.state, SealState::Sealed);
 
     let events = h.audit.events();
@@ -4765,4 +4767,146 @@ async fn rekey_update_on_mismatched_seal_type_returns_conflict() {
         .await
         .unwrap_err();
     assert!(matches!(err, CoreError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn cache_flush_during_failing_unseal_audit_still_rolls_back_to_sealed() {
+    struct FlushAndFailAuditSink {
+        inner: FaultableAuditSink,
+        cache: std::sync::OnceLock<Arc<KeyCache>>,
+        fail_action: &'static str,
+    }
+
+    #[async_trait]
+    impl AuditSink for FlushAndFailAuditSink {
+        async fn record(&self, event: &AuditEvent) -> Result<(), CoreError> {
+            if event.action == self.fail_action {
+                if let Some(cache) = self.cache.get() {
+                    // Simulate a background invalidation flush bumping cache.epoch()
+                    // while the attach audit write is in flight.
+                    cache.clear_and_zeroize();
+                }
+                return Err(CoreError::AuditUnavailable("audit failed after cache flush".into()));
+            }
+            self.inner.record(event).await
+        }
+
+        async fn last_chain_link(
+            &self,
+            node_id: &str,
+        ) -> Result<Option<(u64, [u8; 32])>, CoreError> {
+            self.inner.last_chain_link(node_id).await
+        }
+
+        async fn query(&self, q: &AuditQuery) -> Result<AuditPage, CoreError> {
+            self.inner.query(q).await
+        }
+    }
+
+    let storage = Arc::new(InMemoryStorage::new());
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "flush-key", 0xAB));
+    let seal = Arc::new(AutoSeal::new_uninitialized(Some(
+        wrapper as Arc<dyn RootKeyWrapper>,
+    )));
+    let audit = Arc::new(FlushAndFailAuditSink {
+        inner: FaultableAuditSink::new(),
+        cache: std::sync::OnceLock::new(),
+        fail_action: "sys.auto_unseal_complete",
+    });
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-flush-rb".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage,
+        seal,
+        Arc::new(CipherRegistry::new_default()),
+        audit.clone(),
+        clock,
+    );
+    audit.cache.set(service.cache().clone()).ok();
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .expect("init must still return credentials");
+    let warning = init.auto_unseal_warning.expect("auto_unseal_warning");
+    assert!(warning.contains("AUDIT_UNAVAILABLE"));
+    assert!(!warning.contains("audit failed after cache flush"));
+    assert_eq!(service.seal_status().await.state, SealState::Sealed);
+    assert!(service.cache().get_token_hash_key().is_none());
+    assert!(!service.audit_chain().has_keypair().await);
+}
+
+#[tokio::test]
+async fn auto_unseal_stale_storage_metadata_conflict_stays_sealed_and_audits() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "stale-key", 0xBC));
+    let storage = Arc::new(InMemoryStorage::new());
+    let bootstrap_seal = AutoSeal::new_uninitialized(Some(wrapper.clone() as Arc<dyn RootKeyWrapper>));
+    let init_out = bootstrap_seal
+        .initialize(SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    // Storage holds older generation 1 metadata.
+    storage.save_seal_metadata(&init_out.metadata).await.unwrap();
+
+    // Local sealed node already observed generation 2 metadata.
+    let gen2_out = bootstrap_seal
+        .prepare_rekey(
+            &init_out.shares[..2],
+            SealInitConfig {
+                threshold: 2,
+                shares: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(gen2_out.metadata.generation, 2);
+    let seal = Arc::new(AutoSeal::new_sealed(
+        gen2_out.metadata,
+        Some(wrapper as Arc<dyn RootKeyWrapper>),
+    ));
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-stale-meta".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage,
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit.clone(),
+        clock,
+    );
+
+    let err = service.auto_unseal().await.unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+    assert_eq!(service.seal_status().await.state, SealState::Sealed);
+    assert_eq!(seal.metadata().unwrap().generation, 2);
+
+    let events = audit.events();
+    let failed = events
+        .iter()
+        .find(|e| e.action == "sys.auto_unseal_failed")
+        .expect("sys.auto_unseal_failed");
+    assert_eq!(failed.outcome, AuditOutcome::Error);
+    assert_eq!(failed.error_code.as_deref(), Some("CONFLICT"));
+    assert_eq!(
+        failed.details,
+        Some(serde_json::json!({
+            "seal_type": "mock_kms",
+            "generation": 1,
+            "key_id": "stale-key",
+        }))
+    );
 }

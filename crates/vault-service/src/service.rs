@@ -652,6 +652,22 @@ fn clear_rekey_session(slot: &mut Option<RekeySession>) {
     }
 }
 
+struct LifecycleState {
+    rekey_session: Option<RekeySession>,
+    epoch: u64,
+}
+
+impl LifecycleState {
+    fn clear_rekey_session(&mut self) {
+        clear_rekey_session(&mut self.rekey_session);
+    }
+
+    fn bump_epoch(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch
+    }
+}
+
 /// Core orchestration service coordinating seal, storage, ciphers, RBAC, cache, and audit.
 pub struct VaultService {
     config: ServiceConfig,
@@ -663,7 +679,7 @@ pub struct VaultService {
     metrics: Arc<VaultMetrics>,
     cache: Arc<KeyCache>,
     audit_chain: Arc<AuditChainCoordinator>,
-    lifecycle_lock: Mutex<Option<RekeySession>>,
+    lifecycle_lock: Mutex<LifecycleState>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -703,7 +719,10 @@ impl VaultService {
             metrics,
             cache,
             audit_chain,
-            lifecycle_lock: Mutex::new(None),
+            lifecycle_lock: Mutex::new(LifecycleState {
+                rekey_session: None,
+                epoch: 0,
+            }),
             shutdown_tx,
         }
     }
@@ -1005,7 +1024,6 @@ impl VaultService {
             && init_out.metadata.auto_seal_ciphertext.is_some()
         {
             let details = auto_unseal_audit_details(&init_out.metadata);
-            let pre_epoch = self.cache.epoch();
             let auto_res = match self.seal.auto_unseal().await {
                 Ok(()) => {
                     self.attach_unsealed_runtime("sys.auto_unseal_complete", Some(details))
@@ -1013,25 +1031,20 @@ impl VaultService {
                 }
                 Err(err) => {
                     self.record_auto_unseal_failed(&err, Some(details)).await;
+                    // Do not seal/detach on auto_unseal() Err so a concurrent successful
+                    // auto-unseal or manual unseal is never clobbered.
                     Err(err)
                 }
             };
             if let Err(err) = auto_res {
-                // Fail safe to Sealed only if no concurrent cycle superseded pre_epoch.
-                let _lifecycle = self.lifecycle_lock.lock().await;
-                if self.cache.epoch() == pre_epoch {
-                    let _ = self.seal.seal().await;
-                    self.cache.clear_and_zeroize();
-                    let _ = self.audit_chain.detach_keypair().await;
-                }
                 tracing::warn!(
                     error_code = error_code(&err),
                     seal_type = %init_out.metadata.seal_type,
                     generation = init_out.metadata.generation,
-                    "post-init auto-unseal failed; node left Sealed"
+                    "post-init auto-unseal failed"
                 );
                 auto_unseal_warning = Some(format!(
-                    "auto-unseal failed after init ({}): node remains Sealed; retry auto-unseal or unseal with recovery shares ({err})",
+                    "auto-unseal failed after init ({}): node remains Sealed; retry auto-unseal or use recovery shares",
                     error_code(&err)
                 ));
             }
@@ -1105,7 +1118,11 @@ impl VaultService {
     pub async fn auto_unseal(&self) -> Result<SealStatusResponse, CoreError> {
         match self.seal.state().await {
             SealState::Uninitialized => return Err(CoreError::Uninitialized),
-            SealState::Unsealed => return Ok(self.seal_status().await),
+            SealState::Unsealed => {
+                if let Some(status) = self.confirm_unsealed_attached().await {
+                    return Ok(status);
+                }
+            }
             SealState::Sealed => {}
         }
 
@@ -1115,7 +1132,9 @@ impl VaultService {
                     if matches!(err, CoreError::Conflict(_))
                         && self.seal.state().await == SealState::Unsealed
                     {
-                        return Ok(self.seal_status().await);
+                        if let Some(status) = self.confirm_unsealed_attached().await {
+                            return Ok(status);
+                        }
                     }
                     self.record_auto_unseal_failed(&err, Some(auto_unseal_audit_details(&meta)))
                         .await;
@@ -1144,13 +1163,29 @@ impl VaultService {
         Ok(self.seal_status().await)
     }
 
+    async fn confirm_unsealed_attached(&self) -> Option<SealStatusResponse> {
+        let lifecycle = self.lifecycle_lock.lock().await;
+        if self.seal.state().await == SealState::Unsealed && self.audit_chain.has_keypair().await {
+            drop(lifecycle);
+            return Some(self.seal_status().await);
+        }
+        None
+    }
+
+    async fn rollback_locked(&self, lifecycle: &mut LifecycleState) {
+        lifecycle.bump_epoch();
+        let _ = self.seal.seal().await;
+        self.cache.clear_and_zeroize();
+        let _ = self.audit_chain.detach_keypair().await;
+    }
+
     async fn attach_unsealed_runtime(
         &self,
         action: &str,
         details: Option<serde_json::Value>,
     ) -> Result<(), CoreError> {
-        let attach_epoch = {
-            let _lifecycle = self.lifecycle_lock.lock().await;
+        let attach_lifecycle_epoch = {
+            let mut lifecycle = self.lifecycle_lock.lock().await;
             if self.audit_chain.has_keypair().await {
                 return Ok(());
             }
@@ -1161,21 +1196,22 @@ impl VaultService {
                 Err(CoreError::Sealed | CoreError::Uninitialized) => {
                     return Err(CoreError::Sealed);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.rollback_locked(&mut lifecycle).await;
+                    return Err(err);
+                }
             };
             let audit_keypair = match AuditKeypair::from_root_key(&root_key) {
                 Ok(kp) => kp,
                 Err(err) => {
-                    let _ = self.seal.seal().await;
-                    self.cache.clear_and_zeroize();
+                    self.rollback_locked(&mut lifecycle).await;
                     return Err(err);
                 }
             };
             let token_hash_key = match derive_token_hash_key(&root_key) {
                 Ok(k) => k,
                 Err(err) => {
-                    let _ = self.seal.seal().await;
-                    self.cache.clear_and_zeroize();
+                    self.rollback_locked(&mut lifecycle).await;
                     return Err(err);
                 }
             };
@@ -1184,8 +1220,7 @@ impl VaultService {
             let last_link = match self.audit_chain.last_chain_link().await {
                 Ok(link) => link,
                 Err(err) => {
-                    let _ = self.seal.seal().await;
-                    self.cache.clear_and_zeroize();
+                    self.rollback_locked(&mut lifecycle).await;
                     return Err(CoreError::AuditUnavailable(err.to_string()));
                 }
             };
@@ -1199,7 +1234,7 @@ impl VaultService {
             self.audit_chain
                 .attach_keypair(audit_keypair, last_link)
                 .await;
-            cache_epoch
+            lifecycle.bump_epoch()
         };
 
         if let Err(err) = self
@@ -1222,12 +1257,11 @@ impl VaultService {
             )
             .await
         {
-            // Fail closed: roll back only if no newer seal/unseal cycle superseded this epoch.
-            let _lifecycle = self.lifecycle_lock.lock().await;
-            if self.cache.epoch() == attach_epoch {
-                let _ = self.seal.seal().await;
-                self.cache.clear_and_zeroize();
-                let _ = self.audit_chain.detach_keypair().await;
+            // Fail closed: roll back only if no newer lifecycle seal/unseal cycle superseded
+            // this attach (background cache invalidation flushes do NOT bump lifecycle.epoch).
+            let mut lifecycle = self.lifecycle_lock.lock().await;
+            if lifecycle.epoch == attach_lifecycle_epoch {
+                self.rollback_locked(&mut lifecycle).await;
             }
             return Err(err);
         }
@@ -1309,8 +1343,9 @@ impl VaultService {
         action: &str,
     ) -> SealResponse {
         let detached_kp = {
-            let mut rekey_session = self.lifecycle_lock.lock().await;
-            clear_rekey_session(&mut rekey_session);
+            let mut lifecycle = self.lifecycle_lock.lock().await;
+            lifecycle.clear_rekey_session();
+            lifecycle.bump_epoch();
             if let Err(err) = self.seal.seal().await {
                 tracing::error!(error = %err, "seal transition returned error during fail-safe seal");
             }
@@ -1374,13 +1409,13 @@ impl VaultService {
         }
 
         let (nonce, status) = {
-            let mut session_slot = self.lifecycle_lock.lock().await;
+            let mut lifecycle = self.lifecycle_lock.lock().await;
             match self.seal.state().await {
                 SealState::Uninitialized => return Err(CoreError::Uninitialized),
                 SealState::Sealed => return Err(CoreError::Sealed),
                 SealState::Unsealed => {}
             }
-            if session_slot.is_some() {
+            if lifecycle.rekey_session.is_some() {
                 return Err(CoreError::Conflict("a rekey session is already active".into()));
             }
             let current_meta = self.current_seal_metadata().await?;
@@ -1403,7 +1438,7 @@ impl VaultService {
                 new_threshold: req.new_threshold,
                 generation: current_meta.generation,
             };
-            *session_slot = Some(RekeySession {
+            lifecycle.rekey_session = Some(RekeySession {
                 nonce: SecretBytes::from_slice(nonce_str.as_bytes()),
                 new_shares: req.new_shares,
                 new_threshold: req.new_threshold,
@@ -1421,8 +1456,8 @@ impl VaultService {
         });
         let draft = base_ctx_draft(ctx, None, "sys.rekey_init", AuditOutcome::Success);
         if let Err(err) = self.audit_chain.record_with_details(draft, Some(details)).await {
-            let mut session_slot = self.lifecycle_lock.lock().await;
-            clear_rekey_session(&mut session_slot);
+            let mut lifecycle = self.lifecycle_lock.lock().await;
+            lifecycle.clear_rekey_session();
             return Err(err);
         }
 
@@ -1434,8 +1469,8 @@ impl VaultService {
 
     /// Returns progress metadata for the active rekey session (if any).
     pub async fn rekey_status(&self) -> RekeyStatus {
-        let session_slot = self.lifecycle_lock.lock().await;
-        if let Some(session) = session_slot.as_ref() {
+        let lifecycle = self.lifecycle_lock.lock().await;
+        if let Some(session) = lifecycle.rekey_session.as_ref() {
             return RekeyStatus {
                 active: true,
                 progress: session.pending_shares.len() as u8,
@@ -1454,8 +1489,8 @@ impl VaultService {
         self.authorize_system(ctx, Action::SystemAdmin).await?;
 
         let status = {
-            let mut session_slot = self.lifecycle_lock.lock().await;
-            clear_rekey_session(&mut session_slot);
+            let mut lifecycle = self.lifecycle_lock.lock().await;
+            lifecycle.clear_rekey_session();
             self.inactive_rekey_status().await
         };
 
@@ -1473,29 +1508,29 @@ impl VaultService {
         &self,
         req: RekeyUpdateRequest,
     ) -> Result<RekeyUpdateResponse, CoreError> {
-        let mut session_slot = self.lifecycle_lock.lock().await;
+        let mut lifecycle = self.lifecycle_lock.lock().await;
         match self.seal.state().await {
             SealState::Uninitialized => {
-                clear_rekey_session(&mut session_slot);
+                lifecycle.clear_rekey_session();
                 return Err(CoreError::Uninitialized);
             }
             SealState::Sealed => {
-                clear_rekey_session(&mut session_slot);
+                lifecycle.clear_rekey_session();
                 return Err(CoreError::Sealed);
             }
             SealState::Unsealed => {}
         }
 
         let current_meta = self.current_seal_metadata().await?;
-        let Some(session) = session_slot.as_mut() else {
-            drop(session_slot);
+        let Some(session) = lifecycle.rekey_session.as_mut() else {
+            drop(lifecycle);
             let err = CoreError::InvalidInput("no active rekey session".into());
             self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
             return Err(err);
         };
 
         if !ct_eq(session.nonce.as_bytes(), req.nonce.as_bytes()) {
-            drop(session_slot);
+            drop(lifecycle);
             let err = CoreError::InvalidInput("invalid rekey nonce".into());
             self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
             return Err(err);
@@ -1506,7 +1541,7 @@ impl VaultService {
             || share_bytes[0] == 0
             || share_bytes[0] > current_meta.shares
         {
-            drop(session_slot);
+            drop(lifecycle);
             let err = CoreError::InvalidShare;
             self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
             return Err(err);
@@ -1525,7 +1560,7 @@ impl VaultService {
                 new_threshold: session.new_threshold,
                 generation: session.expected_generation,
             };
-            drop(session_slot);
+            drop(lifecycle);
             self.audit_chain
                 .record(AuditEventDraft {
                     request_id: Uuid::now_v7().to_string(),
@@ -1560,8 +1595,8 @@ impl VaultService {
             Ok(out) => out,
             Err(err) => {
                 drop(collected);
-                clear_rekey_session(&mut session_slot);
-                drop(session_slot);
+                lifecycle.clear_rekey_session();
+                drop(lifecycle);
                 let outcome = match err {
                     CoreError::InvalidShare | CoreError::CanaryMismatch => AuditOutcome::Denied,
                     _ => AuditOutcome::Error,
@@ -1578,8 +1613,8 @@ impl VaultService {
             .await
         {
             drop(prepared);
-            clear_rekey_session(&mut session_slot);
-            drop(session_slot);
+            lifecycle.clear_rekey_session();
+            drop(lifecycle);
             self.audit_rekey_error(AuditOutcome::Error, &err).await?;
             return Err(err);
         }
@@ -1606,8 +1641,8 @@ impl VaultService {
         };
 
         // Zeroize session and transient bootstrap root key immediately after commit.
-        clear_rekey_session(&mut session_slot);
-        drop(session_slot);
+        lifecycle.clear_rekey_session();
+        drop(lifecycle);
         let new_shares = std::mem::take(&mut prepared.shares);
         let new_meta = prepared.metadata;
         drop(prepared.bootstrap_root_key);
@@ -1684,13 +1719,13 @@ impl VaultService {
         self.authorize_system(ctx, Action::SystemAdmin).await?;
 
         let (new_meta, target_label) = {
-            let session_slot = self.lifecycle_lock.lock().await;
+            let lifecycle = self.lifecycle_lock.lock().await;
             match self.seal.state().await {
                 SealState::Uninitialized => return Err(CoreError::Uninitialized),
                 SealState::Sealed => return Err(CoreError::Sealed),
                 SealState::Unsealed => {}
             }
-            if session_slot.is_some() {
+            if lifecycle.rekey_session.is_some() {
                 return Err(CoreError::Conflict(
                     "cannot migrate seal while a rekey is in progress".into(),
                 ));
