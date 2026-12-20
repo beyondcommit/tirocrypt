@@ -529,6 +529,11 @@ async fn postgres_audit_sink_record_resume_and_query_if_configured() {
         .connect(&url)
         .await
         .expect("connect postgres");
+    // This suite can run before the storage contract tests on a fresh database.
+    sqlx::migrate!("../vault-storage/migrations/postgres")
+        .run(&pool)
+        .await
+        .expect("apply PostgreSQL migrations");
     let sink = PostgresAuditSink::new(pool);
 
     let kp = make_keypair(0xbb);
