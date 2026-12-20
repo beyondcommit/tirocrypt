@@ -14,6 +14,7 @@ use strongbox_core::{
     SealMetadata, SealState, SecretBytes, ServiceTokenMetadata, ServiceTokenRecord, StorageBackend,
     SubjectType, VersionState,
 };
+use strongbox_core::types::{SealInitConfig, SealInitOutput, UnsealProgress};
 use strongbox_crypto::{
     derive_namespace_kek, encode_hex_32, wrap_dek, CipherRegistry, ShamirSeal,
 };
@@ -2903,6 +2904,131 @@ async fn rekey_stale_generation_cas_conflict_leaves_seal_metadata_unchanged() {
     service.unseal(init.shares[0].clone()).await.unwrap();
     let done = service.unseal(init.shares[2].clone()).await.unwrap();
     assert!(!done.sealed);
+}
+
+struct FailingCommitSeal {
+    inner: ShamirSeal,
+}
+
+#[async_trait]
+impl Seal for FailingCommitSeal {
+    fn seal_type(&self) -> &'static str {
+        self.inner.seal_type()
+    }
+    async fn state(&self) -> SealState {
+        self.inner.state().await
+    }
+    async fn initialize(&self, config: SealInitConfig) -> Result<SealInitOutput, CoreError> {
+        self.inner.initialize(config).await
+    }
+    async fn submit_unseal_share(&self, share: SecretBytes) -> Result<UnsealProgress, CoreError> {
+        self.inner.submit_unseal_share(share).await
+    }
+    async fn seal(&self) -> Result<(), CoreError> {
+        self.inner.seal().await
+    }
+    async fn root_key(&self) -> Result<SecretBytes, CoreError> {
+        self.inner.root_key().await
+    }
+    async fn reset_progress(&self) -> Result<(), CoreError> {
+        self.inner.reset_progress().await
+    }
+    fn progress(&self) -> u8 {
+        self.inner.progress()
+    }
+    fn metadata(&self) -> Option<SealMetadata> {
+        self.inner.metadata()
+    }
+    async fn prepare_rekey(
+        &self,
+        current_shares: &[SecretBytes],
+        new_config: SealInitConfig,
+    ) -> Result<SealInitOutput, CoreError> {
+        self.inner.prepare_rekey(current_shares, new_config).await
+    }
+    async fn commit_rekey_metadata(&self, _metadata: SealMetadata) -> Result<(), CoreError> {
+        Err(CoreError::Internal("simulated in-memory commit failure".into()))
+    }
+}
+
+#[tokio::test]
+async fn rekey_returns_new_shares_and_warning_when_in_memory_commit_fails() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let seal = Arc::new(FailingCommitSeal {
+        inner: ShamirSeal::new_uninitialized(),
+    });
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-commit-fail".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit.clone(),
+        clock.clone(),
+    );
+    let auth = TokenAuthenticator::new(storage.clone(), seal, clock);
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    service.unseal(init.shares[0].clone()).await.unwrap();
+    service.unseal(init.shares[1].clone()).await.unwrap();
+    let admin = auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let init_r = service
+        .rekey_init(
+            &ctx(admin, "r-cf-init"),
+            RekeyInitRequest {
+                new_shares: 4,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let u1 = service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!u1.complete);
+
+    let u2 = service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce,
+            share: init.shares[1].clone(),
+        })
+        .await
+        .expect("must return Ok with new shares so generation 2 is not locked out");
+    assert!(u2.complete);
+    assert_eq!(u2.status.generation, 2);
+    assert!(!u2.status.active);
+    let new_shares = u2.shares.expect("new shares must be returned");
+    assert_eq!(new_shares.len(), 4);
+    let warning = u2.audit_warning.expect("warning must report commit failure");
+    assert!(warning.contains("simulated in-memory commit failure"));
+
+    // Storage actually holds generation 2 and session is cleared.
+    assert_eq!(storage.get_seal_metadata().await.unwrap().unwrap().generation, 2);
+    assert!(!service.rekey_status().await.active);
+    assert!(audit.events().iter().any(|e| e.action == "sys.rekey_complete"));
 }
 
 #[tokio::test]

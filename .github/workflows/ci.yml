@@ -40,14 +40,19 @@ jobs:
           extra = ws_deps - approved
           assert not extra, f"Unapproved workspace dependencies in Cargo.toml: {sorted(extra)}"
 
-          for mf in sorted(glob.glob("crates/*/Cargo.toml")):
-              doc = tomllib.loads(pathlib.Path(mf).read_text())
+          def check_deps(table, manifest, prefix=""):
               for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
                   allow = approved_dev if sec == "dev-dependencies" else approved
-                  for name, spec in doc.get(sec, {}).items():
+                  for name, spec in table.get(sec, {}).items():
                       if isinstance(spec, dict) and "path" in spec:
                           continue
-                      assert name in allow, f"Unapproved crate '{name}' in {mf} [{sec}]"
+                      assert name in allow, f"Unapproved crate '{name}' in {manifest} [{prefix}{sec}]"
+
+          for mf in sorted(glob.glob("crates/*/Cargo.toml")):
+              doc = tomllib.loads(pathlib.Path(mf).read_text())
+              check_deps(doc, mf)
+              for target_cfg, target_doc in doc.get("target", {}).items():
+                  check_deps(target_doc, mf, f"target.{target_cfg}.")
           print(f"Verified {len(ws_deps)} approved workspace dependencies.")
           PY
 

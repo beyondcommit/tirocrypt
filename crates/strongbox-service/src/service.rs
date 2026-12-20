@@ -1406,17 +1406,26 @@ impl VaultService {
             return Err(err);
         }
 
-        if let Err(err) = self
+        let commit_warning = match self
             .seal
             .commit_rekey_metadata(prepared.metadata.clone())
             .await
         {
-            drop(prepared);
-            clear_rekey_session(&mut session_slot);
-            drop(session_slot);
-            self.audit_rekey_error(AuditOutcome::Error, &err).await?;
-            return Err(err);
-        }
+            Ok(()) => None,
+            Err(err) => {
+                // Storage has already irreversibly committed generation N+1; never drop
+                // the only copy of new_shares on an in-memory commit failure.
+                tracing::error!(
+                    generation = prepared.metadata.generation,
+                    error = %err,
+                    "seal metadata persisted at new generation but in-memory commit failed; returning new shares to prevent lockout"
+                );
+                Some(format!(
+                    "in-memory seal metadata commit failed after storage persisted generation {}: {err}",
+                    prepared.metadata.generation
+                ))
+            }
+        };
 
         // Zeroize session and transient bootstrap root key immediately after commit.
         clear_rekey_session(&mut session_slot);
@@ -1430,7 +1439,7 @@ impl VaultService {
             "shares": new_meta.shares,
             "threshold": new_meta.threshold,
         });
-        let audit_warning = match self
+        let audit_err_warning = match self
             .audit_chain
             .record_with_details(
                 AuditEventDraft {
@@ -1461,6 +1470,13 @@ impl VaultService {
                 );
                 Some(err.to_string())
             }
+        };
+
+        let audit_warning = match (commit_warning, audit_err_warning) {
+            (Some(c), Some(a)) => Some(format!("{c}; audit recording failed: {a}")),
+            (Some(c), None) => Some(c),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
         };
 
         Ok(RekeyUpdateResponse {

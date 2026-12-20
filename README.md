@@ -57,7 +57,7 @@ See [config/strongbox.example.toml](config/strongbox.example.toml) for all confi
 - `strongboxd` refuses to start if `tls.cert_path` or `tls.key_path` is missing unless `--insecure-allow-plaintext` is explicitly passed.
 - `strongboxd` refuses to start if `--insecure-allow-plaintext` is combined with `auth.mtls` (`enabled = true` or non-empty `auth.mtls.rules`).
 - On `SIGINT` or `SIGTERM`, `strongboxd` immediately calls `system_seal_on_shutdown()` to zeroize the root key, caches, and audit signer before awaiting listener drain and exiting.
-- On Unix `SIGHUP`, `strongboxd` hot-reloads the REST TLS certificate/key (`ReloadableCertResolver`) and reopens file-backed audit sinks (`reopen_audit_sinks`) for seamless `logrotate` integration. When `tls.reload_interval_secs > 0` (default `60`), `strongboxd` also polls certificate/key mtimes for automatic reload.
+- On Unix `SIGHUP`, `strongboxd` hot-reloads the REST and gRPC TLS certificate/key (`ReloadableCertResolver`) and reopens file-backed audit sinks (`reopen_audit_sinks`) for seamless `logrotate` integration. When `tls.reload_interval_secs > 0` (default `60`), `strongboxd` also polls certificate/key mtimes for automatic reload.
 - Health & observability endpoints:
   - `GET /v1/sys/health`: Vault seal status (`200` unsealed, `503` sealed/uninitialized).
   - `GET /v1/sys/health/live`: Kubernetes liveness probe (`200` whenever the daemon process is responsive).

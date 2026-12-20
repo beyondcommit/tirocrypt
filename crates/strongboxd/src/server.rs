@@ -33,10 +33,11 @@ use strongbox_service::{VaultMetrics, VaultService};
 use strongbox_storage::{InMemoryStorage, PostgresStorage, SqliteStorage};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::transport::{Certificate, Identity, Server as TonicServer, ServerTlsConfig};
-use zeroize::Zeroizing;
+use tonic::transport::Server as TonicServer;
 
 use crate::config::{StorageBackendKind, StrongboxConfig};
 
@@ -224,10 +225,75 @@ fn wire_authenticator(
     Arc::new(CompositeAuthenticator::new(auths))
 }
 
+struct TlsListener {
+    incoming: TcpListenerStream,
+    acceptor: TlsAcceptor,
+    handshakes: JoinSet<io::Result<TlsStream<TcpStream>>>,
+    incoming_closed: bool,
+}
+
+impl TlsListener {
+    fn new(incoming: TcpListenerStream, acceptor: TlsAcceptor) -> Self {
+        Self {
+            incoming,
+            acceptor,
+            handshakes: JoinSet::new(),
+            incoming_closed: false,
+        }
+    }
+}
+
+impl tokio_stream::Stream for TlsListener {
+    type Item = io::Result<TlsStream<TcpStream>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match self.handshakes.poll_join_next(cx) {
+                Poll::Ready(Some(Ok(Ok(tls_stream)))) => {
+                    return Poll::Ready(Some(Ok(tls_stream)));
+                }
+                Poll::Ready(Some(Ok(Err(err)))) => {
+                    tracing::debug!(error = %err, "gRPC TLS handshake failed");
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Some(Err(join_err))) => {
+                    tracing::debug!(error = %join_err, "gRPC TLS handshake task failed");
+                    continue;
+                }
+                Poll::Ready(None) | Poll::Pending => {}
+            }
+
+            if self.incoming_closed {
+                return if self.handshakes.is_empty() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                };
+            }
+
+            match Pin::new(&mut self.incoming).poll_next(cx) {
+                Poll::Ready(Some(Ok(tcp_stream))) => {
+                    let acceptor = self.acceptor.clone();
+                    self.handshakes
+                        .spawn(async move { acceptor.accept(tcp_stream).await });
+                }
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err))),
+                Poll::Ready(None) => {
+                    self.incoming_closed = true;
+                    if self.handshakes.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
 fn build_tls_configs(
     cfg: &StrongboxConfig,
     metrics: Arc<VaultMetrics>,
-) -> Result<(RustlsConfig, ServerTlsConfig, Arc<ReloadableCertResolver>), String> {
+) -> Result<(RustlsConfig, TlsAcceptor, Arc<ReloadableCertResolver>), String> {
     let cert_path = cfg
         .tls
         .cert_path
@@ -255,25 +321,10 @@ fn build_tls_configs(
     rest_server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let rest_rustls = RustlsConfig::from_config(Arc::new(rest_server_cfg));
 
-    let cert_pem = std::fs::read(&cert_path)
-        .map_err(|e| format!("failed to read TLS cert '{}': {e}", cert_path.display()))?;
-    let key_pem = Zeroizing::new(
-        std::fs::read(&key_path)
-            .map_err(|e| format!("failed to read TLS key '{}': {e}", key_path.display()))?,
-    );
-
-    let mut grpc_tls = ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, &*key_pem));
-    if let Some(ca_path) = &cfg.tls.client_ca_path {
-        let ca_pem = std::fs::read(ca_path).map_err(|e| {
-            format!(
-                "failed to read TLS client CA '{}': {e}",
-                ca_path.display()
-            )
-        })?;
-        grpc_tls = grpc_tls
-            .client_ca_root(Certificate::from_pem(ca_pem))
-            .client_auth_optional(!cfg.tls.require_client_cert);
-    }
+    let mut grpc_server_cfg = build_reloadable_server_config(&tls_cfg, cert_resolver.clone())
+        .map_err(|e| format!("failed to build gRPC TLS config: {e}"))?;
+    grpc_server_cfg.alpn_protocols = vec![b"h2".to_vec()];
+    let grpc_tls = TlsAcceptor::from(Arc::new(grpc_server_cfg));
 
     Ok((rest_rustls, grpc_tls, cert_resolver))
 }
@@ -383,7 +434,7 @@ fn spawn_rest_server(
 fn spawn_grpc_server(
     grpc_service: StrongboxGrpcService,
     listen_addr: SocketAddr,
-    grpc_tls: Option<ServerTlsConfig>,
+    grpc_tls: Option<TlsAcceptor>,
     max_body_bytes: usize,
     max_concurrency: usize,
     shutdown_rx: watch::Receiver<bool>,
@@ -400,21 +451,28 @@ fn spawn_grpc_server(
         .map_err(|e| format!("failed to read gRPC listener local_addr: {e}"))?;
     let incoming = TcpListenerStream::new(listener);
 
+    let svc = VaultServiceServer::new(grpc_service).max_decoding_message_size(max_body_bytes);
     let mut builder = TonicServer::builder().concurrency_limit_per_connection(max_concurrency);
-    if let Some(tls) = grpc_tls {
-        builder = builder
-            .tls_config(tls)
-            .map_err(|e| format!("failed to configure gRPC TLS: {e}"))?;
-    }
 
     let task = tokio::spawn(async move {
-        builder
-            .add_service(
-                VaultServiceServer::new(grpc_service).max_decoding_message_size(max_body_bytes),
-            )
-            .serve_with_incoming_shutdown(incoming, wait_for_watch_shutdown(shutdown_rx))
-            .await
-            .map_err(|e| format!("gRPC server failed: {e}"))
+        let res = match grpc_tls {
+            Some(acceptor) => {
+                builder
+                    .add_service(svc)
+                    .serve_with_incoming_shutdown(
+                        TlsListener::new(incoming, acceptor),
+                        wait_for_watch_shutdown(shutdown_rx),
+                    )
+                    .await
+            }
+            None => {
+                builder
+                    .add_service(svc)
+                    .serve_with_incoming_shutdown(incoming, wait_for_watch_shutdown(shutdown_rx))
+                    .await
+            }
+        };
+        res.map_err(|e| format!("gRPC server failed: {e}"))
     });
     Ok((bound_addr, task))
 }
@@ -710,4 +768,200 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
 
     tracing::info!("strongboxd shut down cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use tokio_rustls::TlsConnector;
+    use tokio_stream::StreamExt;
+    use tonic::transport::server::Connected;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "strongboxd-tls-reload-test-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn generate_self_signed_cert(cert_path: &Path, key_path: &Path, cn: &str) {
+        let subj = format!("/CN={cn}");
+        let output = Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:P-256",
+                "-nodes",
+                "-keyout",
+            ])
+            .arg(key_path)
+            .arg("-out")
+            .arg(cert_path)
+            .args(["-days", "1", "-subj", &subj])
+            .output()
+            .expect("run openssl");
+        assert!(
+            output.status.success(),
+            "openssl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[derive(Debug)]
+    struct AcceptAnyCertVerifier;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+                rustls::SignatureScheme::ED25519,
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+            ]
+        }
+    }
+
+    async fn handshake_and_get_leaf_der(
+        addr: SocketAddr,
+    ) -> (
+        Vec<u8>,
+        Option<Vec<u8>>,
+        tokio_rustls::client::TlsStream<TcpStream>,
+    ) {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier))
+            .with_no_client_auth();
+        client_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(server_name, tcp).await.unwrap();
+        let (_, conn) = tls.get_ref();
+        let leaf = conn.peer_certificates().unwrap()[0].as_ref().to_vec();
+        let alpn = conn.alpn_protocol().map(|p| p.to_vec());
+        (leaf, alpn, tls)
+    }
+
+    #[tokio::test]
+    async fn grpc_tls_listener_hot_reloads_shared_cert_and_exposes_connect_info() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let tmp = TempDir::new();
+        let cert_path = tmp.0.join("server.crt");
+        let key_path = tmp.0.join("server.key");
+        let rotated_cert = tmp.0.join("rotated.crt");
+        let rotated_key = tmp.0.join("rotated.key");
+        generate_self_signed_cert(&cert_path, &key_path, "initial.grpc.local");
+        generate_self_signed_cert(&rotated_cert, &rotated_key, "rotated.grpc.local");
+
+        let mut cfg = StrongboxConfig::default();
+        cfg.tls.cert_path = Some(cert_path.clone());
+        cfg.tls.key_path = Some(key_path.clone());
+
+        let metrics = Arc::new(VaultMetrics::new());
+        let (_rest_tls, grpc_acceptor, resolver) = build_tls_configs(&cfg, metrics).unwrap();
+        let expected_initial = resolver.current_cert_key().cert[0].as_ref().to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut tls_listener = TlsListener::new(TcpListenerStream::new(listener), grpc_acceptor);
+
+        let (leaf1, alpn1, _client_tls1) = {
+            let client = handshake_and_get_leaf_der(addr);
+            let server = async {
+                let accepted = tls_listener.next().await.unwrap().unwrap();
+                let info = accepted.connect_info();
+                assert!(info.get_ref().remote_addr().is_some());
+                assert!(info.peer_certs().is_none());
+            };
+            let (client_res, ()) = tokio::time::timeout(
+                Duration::from_secs(10),
+                async move { tokio::join!(client, server) },
+            )
+            .await
+            .expect("initial gRPC TLS handshake timed out");
+            client_res
+        };
+        assert_eq!(leaf1, expected_initial);
+        assert_eq!(alpn1.as_deref(), Some(b"h2".as_slice()));
+
+        std::fs::copy(&rotated_cert, &cert_path).unwrap();
+        std::fs::copy(&rotated_key, &key_path).unwrap();
+        assert!(resolver.reload().unwrap());
+        let expected_rotated = resolver.current_cert_key().cert[0].as_ref().to_vec();
+        assert_ne!(expected_rotated, expected_initial);
+
+        let (leaf2, alpn2, _client_tls2) = {
+            let client = handshake_and_get_leaf_der(addr);
+            let server = async {
+                let accepted = tls_listener.next().await.unwrap().unwrap();
+                let info = accepted.connect_info();
+                assert!(info.get_ref().remote_addr().is_some());
+            };
+            let (client_res, ()) = tokio::time::timeout(
+                Duration::from_secs(10),
+                async move { tokio::join!(client, server) },
+            )
+            .await
+            .expect("reloaded gRPC TLS handshake timed out");
+            client_res
+        };
+        assert_eq!(leaf2, expected_rotated);
+        assert_eq!(alpn2.as_deref(), Some(b"h2".as_slice()));
+    }
 }

@@ -6,15 +6,15 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 /// Default general-tier sustained requests per second per IP.
-pub const DEFAULT_REQUESTS_PER_SEC: u32 = 100;
+pub const DEFAULT_REQUESTS_PER_SEC: u32 = 500;
 /// Default general-tier burst capacity per IP.
-pub const DEFAULT_BURST: u32 = 200;
+pub const DEFAULT_BURST: u32 = 1000;
 /// Default unseal/init/rekey-update sustained requests per second per IP.
-pub const DEFAULT_UNSEAL_REQUESTS_PER_SEC: u32 = 5;
+pub const DEFAULT_UNSEAL_REQUESTS_PER_SEC: u32 = 2;
 /// Default unseal/init/rekey-update burst capacity per IP.
 pub const DEFAULT_UNSEAL_BURST: u32 = 10;
 /// Default cap on simultaneously tracked client IPs.
-pub const DEFAULT_MAX_TRACKED_IPS: usize = 10_000;
+pub const DEFAULT_MAX_TRACKED_IPS: usize = 16_384;
 
 /// Per-IP token-bucket rate limiter configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
