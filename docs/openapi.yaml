@@ -1,0 +1,2472 @@
+openapi: 3.1.0
+info:
+  title: TiroCrypt REST API
+  version: 0.1.0
+  description: >-
+    Plaintext, AAD and shares use standard base64. Ciphertext and wrapped keys use the tc:v1: prefix and unpadded base64url. Treat returned tokens, shares and
+    plaintext as secrets. Use TLS outside isolated development.
+security:
+- Bearer: []
+- ClientCertificate: []
+paths:
+  /v1/sys/health:
+    get:
+      operationId: sys_health
+      summary: Sys health
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Sealed or uninitialized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthBody'
+      security: []
+  /v1/sys/health/live:
+    get:
+      operationId: sys_health_live
+      summary: Sys health live
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LiveBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+  /v1/sys/health/ready:
+    get:
+      operationId: sys_health_ready
+      summary: Sys health ready
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: Sealed or uninitialized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthBody'
+      security: []
+  /metrics:
+    get:
+      operationId: sys_metrics
+      summary: Sys metrics
+      responses:
+        '200':
+          description: Success
+          content:
+            text/plain:
+              schema:
+                type: string
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+  /v1/sys/init:
+    post:
+      operationId: sys_init
+      summary: Sys init
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InitResponseBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InitBody'
+  /v1/sys/unseal:
+    post:
+      operationId: sys_unseal
+      summary: Sys unseal
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UnsealProgress'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnsealBody'
+  /v1/sys/rekey/update:
+    post:
+      operationId: sys_rekey_update
+      summary: Sys rekey update
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RekeyUpdateResponseBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RekeyUpdateBody'
+  /v1/auth/self:
+    get:
+      operationId: auth_self
+      summary: Auth self
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Identity'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v1/sys/seal-status:
+    get:
+      operationId: sys_seal_status
+      summary: Sys seal status
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SealStatusBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+  /v1/sys/audit-pubkey:
+    get:
+      operationId: sys_audit_pubkey
+      summary: Sys audit pubkey
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPubkeyBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+  /v1/sys/seal:
+    post:
+      operationId: sys_seal
+      summary: Sys seal
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SealBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v1/sys/rekey/init:
+    post:
+      operationId: sys_rekey_init
+      summary: Sys rekey init
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RekeyInitResponseBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RekeyInitBody'
+  /v1/sys/rekey/status:
+    get:
+      operationId: sys_rekey_status
+      summary: Sys rekey status
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RekeyStatus'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+  /v1/sys/rekey:
+    delete:
+      operationId: sys_rekey_cancel
+      summary: Sys rekey cancel
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RekeyStatus'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v1/namespaces:
+    post:
+      operationId: create_namespace
+      summary: Create namespace
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Namespace'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNamespaceBody'
+    get:
+      operationId: list_namespaces
+      summary: List namespaces
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NamespacePage'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+  /v1/namespaces/{ns}:
+    get:
+      operationId: get_namespace
+      summary: Get namespace
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Namespace'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/keys:
+    post:
+      operationId: create_key_spec
+      summary: Create key spec
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateKeySpecBody'
+    get:
+      operationId: list_key_specs
+      summary: List key specs
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpecPage'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+  /v1/namespaces/{ns}/keys/{key}:
+    get:
+      operationId: get_key_spec
+      summary: Get key spec
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    patch:
+      operationId: update_key_spec_policy
+      summary: Update key spec policy
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateKeySpecPolicyBody'
+  /v1/namespaces/{ns}/keys/{key}/versions:
+    get:
+      operationId: list_key_versions
+      summary: List key versions
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/KeyVersionMetadata'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/keys/{key}/rotate:
+    post:
+      operationId: rotate_key_spec
+      summary: Rotate key spec
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/keys/{key}/delete:
+    post:
+      operationId: schedule_key_deletion
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleDeleteBody'
+      summary: Schedule key deletion
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/keys/{key}/cancel-delete:
+    post:
+      operationId: cancel_key_deletion
+      summary: Cancel key deletion
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/keys/{key}/purge-versions:
+    post:
+      operationId: purge_old_versions
+      summary: Purge old versions
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PurgeVersionsBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/policies:
+    post:
+      operationId: create_policy
+      summary: Create policy
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePolicyBody'
+    get:
+      operationId: list_policies
+      summary: List policies
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyPage'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+  /v1/namespaces/{ns}/policies/{name}:
+    get:
+      operationId: get_policy
+      summary: Get policy
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+    put:
+      operationId: update_policy
+      summary: Update policy
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePolicyBody'
+    delete:
+      operationId: delete_policy
+      summary: Delete policy
+      responses:
+        '204':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/policies/{name}/bindings:
+    post:
+      operationId: bind_policy
+      summary: Bind policy
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyBinding'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BindPolicyBody'
+    get:
+      operationId: list_policy_bindings
+      summary: List policy bindings
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PolicyBinding'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/namespaces/{ns}/policies/{name}/bindings/{id}:
+    delete:
+      operationId: unbind_policy
+      summary: Unbind policy
+      responses:
+        '204':
+          description: Success
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /v1/namespaces/{ns}/tokens:
+    post:
+      operationId: create_token
+      summary: Create token
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateTokenResponseBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTokenBody'
+    get:
+      operationId: list_tokens
+      summary: List tokens
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceTokenMetadataPage'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+  /v1/namespaces/{ns}/tokens/{id}:
+    delete:
+      operationId: revoke_token
+      summary: Revoke token
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeTokenBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /v1/namespaces/{ns}/audit:
+    get:
+      operationId: query_audit
+      summary: Query audit
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPage'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: offset
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      - name: from
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: to
+        in: query
+        schema:
+          type: string
+          format: date-time
+      - name: action
+        in: query
+        schema:
+          type: string
+      - name: key_spec
+        in: query
+        schema:
+          type: string
+  /v1/namespaces/{ns}/keys/{key}/encrypt:
+    post:
+      operationId: encrypt
+      summary: Encrypt
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EncryptBodyResponse'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EncryptBody'
+  /v1/namespaces/{ns}/keys/{key}/decrypt:
+    post:
+      operationId: decrypt
+      summary: Decrypt
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecryptBodyResponse'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecryptBody'
+  /v1/namespaces/{ns}/keys/{key}/rewrap:
+    post:
+      operationId: rewrap
+      summary: Rewrap
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RewrapBodyResponse'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RewrapBody'
+  /v1/namespaces/{ns}/keys/{key}/batch-encrypt:
+    post:
+      operationId: batch_encrypt
+      summary: Batch encrypt
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchEncryptResult'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchEncryptBody'
+  /v1/namespaces/{ns}/keys/{key}/batch-decrypt:
+    post:
+      operationId: batch_decrypt
+      summary: Batch decrypt
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchDecryptResult'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchDecryptBody'
+  /v1/namespaces/{ns}/keys/{key}/batch-rewrap:
+    post:
+      operationId: batch_rewrap
+      summary: Batch rewrap
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchRewrapResult'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRewrapBody'
+  /v1/namespaces/{ns}/keys/{key}/datakey:
+    post:
+      operationId: generate_data_key
+      summary: Generate data key
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateDataKeyBodyResponse'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GenerateDataKeyBody'
+  /v1/namespaces/{ns}/keys/{key}/datakey/decrypt:
+    post:
+      operationId: decrypt_data_key
+      summary: Decrypt data key
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecryptDataKeyBodyResponse'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecryptDataKeyBody'
+components:
+  securitySchemes:
+    Bearer:
+      type: http
+      scheme: bearer
+    ClientCertificate:
+      type: mutualTLS
+  schemas:
+    Ciphertext:
+      type: string
+      pattern: '^tc:v1:[A-Za-z0-9_-]+$'
+    Action:
+      type: string
+      enum:
+      - Encrypt
+      - Decrypt
+      - Rewrap
+      - GenerateDataKey
+      - DecryptDataKey
+      - RewrapDataKey
+      - KeyRead
+      - KeyCreate
+      - KeyUpdate
+      - KeyRotate
+      - KeyDelete
+      - PolicyAdmin
+      - TokenAdmin
+      - AuditRead
+      - NamespaceAdmin
+      - SystemAdmin
+    VersionState:
+      type: string
+      enum:
+      - Active
+      - DecryptOnly
+      - Destroyed
+    SubjectType:
+      type: string
+      enum:
+      - Principal
+      - Role
+    AuthMethod:
+      type: string
+      enum:
+      - ScopedToken
+      - OidcJwt
+      - Mtls
+    AuditOutcome:
+      type: string
+      enum:
+      - Success
+      - Denied
+      - Error
+    ChainStatus:
+      type: string
+      enum:
+      - Signed
+      - UnsealedPending
+    SealState:
+      type: string
+      enum:
+      - Uninitialized
+      - Sealed
+      - Unsealed
+    Effect:
+      type: string
+      enum:
+      - Allow
+      - Deny
+    CipherAlgorithm:
+      type: string
+      enum:
+      - HkdfAes256Gcm
+      - Aes256GcmSiv
+      - XChaCha20Poly1305
+    KeyState:
+      oneOf:
+      - type: string
+        enum:
+        - Active
+        - DecryptOnly
+        - Disabled
+      - type: object
+        properties:
+          PendingDeletion:
+            $ref: '#/components/schemas/Deletion'
+        required:
+        - PendingDeletion
+    Deletion:
+      type: object
+      properties:
+        delete_after:
+          type: string
+          format: date-time
+      required:
+      - delete_after
+    HealthBody:
+      type: object
+      properties:
+        status:
+          type: string
+        seal_state:
+          $ref: '#/components/schemas/SealState'
+        initialized:
+          type: boolean
+        sealed:
+          type: boolean
+      required:
+      - status
+      - seal_state
+      - initialized
+      - sealed
+    LiveBody:
+      type: object
+      properties:
+        status:
+          type: string
+      required:
+      - status
+    SealStatusBody:
+      type: object
+      properties:
+        state:
+          $ref: '#/components/schemas/SealState'
+        seal_type:
+          type: string
+        threshold:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 255
+          - type: 'null'
+        shares:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 255
+          - type: 'null'
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 255
+        generation:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - state
+      - seal_type
+      - progress
+      - generation
+    AuditPubkeyBody:
+      type: object
+      properties:
+        algorithm:
+          type: string
+        public_key:
+          type: string
+        public_key_hex:
+          type: string
+      required:
+      - algorithm
+      - public_key
+      - public_key_hex
+    InitBody:
+      type: object
+      properties:
+        threshold:
+          type: integer
+          minimum: 1
+          maximum: 255
+        shares:
+          type: integer
+          minimum: 1
+          maximum: 255
+      required:
+      - threshold
+      - shares
+    SealMetadataBody:
+      type: object
+      properties:
+        seal_type:
+          type: string
+        threshold:
+          type: integer
+          minimum: 0
+          maximum: 255
+        shares:
+          type: integer
+          minimum: 0
+          maximum: 255
+        generation:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - seal_type
+      - threshold
+      - shares
+      - generation
+      - created_at
+    InitResponseBody:
+      type: object
+      properties:
+        shares:
+          type: array
+          items:
+            type: string
+            contentEncoding: base64
+        bootstrap_token:
+          type: string
+        default_namespace_id:
+          type: string
+          format: uuid
+        system_admin_policy_id:
+          type: string
+          format: uuid
+        metadata:
+          $ref: '#/components/schemas/SealMetadataBody'
+      required:
+      - shares
+      - bootstrap_token
+      - default_namespace_id
+      - system_admin_policy_id
+      - metadata
+    UnsealBody:
+      type: object
+      properties:
+        share:
+          type: string
+          contentEncoding: base64
+      required:
+      - share
+    SealBody:
+      type: object
+      properties:
+        sealed:
+          type: boolean
+        audit_warning:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - sealed
+    RekeyInitBody:
+      type: object
+      properties:
+        new_shares:
+          type: integer
+          minimum: 1
+          maximum: 255
+        new_threshold:
+          type: integer
+          minimum: 1
+          maximum: 255
+      required:
+      - new_shares
+      - new_threshold
+    RekeyInitResponseBody:
+      type: object
+      properties:
+        nonce:
+          type: string
+        status:
+          $ref: '#/components/schemas/RekeyStatus'
+      required:
+      - nonce
+      - status
+    RekeyUpdateBody:
+      type: object
+      properties:
+        nonce:
+          type: string
+        share:
+          type: string
+          contentEncoding: base64
+      required:
+      - nonce
+      - share
+    RekeyUpdateResponseBody:
+      type: object
+      properties:
+        complete:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/RekeyStatus'
+        shares:
+          anyOf:
+          - type: array
+            items:
+              type: string
+              contentEncoding: base64
+          - type: 'null'
+        audit_warning:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - complete
+      - status
+    CreateNamespaceBody:
+      type: object
+      properties:
+        name:
+          type: string
+      required:
+      - name
+    CreateKeySpecBody:
+      type: object
+      properties:
+        name:
+          type: string
+        algorithm:
+          $ref: '#/components/schemas/CipherAlgorithm'
+        allowed_ops:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 255
+          - type: 'null'
+        require_aad:
+          type: boolean
+        max_payload_bytes:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        rotation_policy:
+          $ref: '#/components/schemas/RotationPolicy'
+      required:
+      - name
+    UpdateKeySpecPolicyBody:
+      type: object
+      properties:
+        allowed_ops:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 255
+          - type: 'null'
+        min_decryption_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+        require_aad:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+        max_payload_bytes:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+        rotation_policy:
+          anyOf:
+          - $ref: '#/components/schemas/RotationPolicy'
+          - type: 'null'
+        state:
+          anyOf:
+          - $ref: '#/components/schemas/KeyState'
+          - type: 'null'
+    ScheduleDeleteBody:
+      type: object
+      properties:
+        grace_period_secs:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 18446744073709551615
+          - type: 'null'
+    PurgeVersionsBody:
+      type: object
+      properties:
+        purged_versions:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      required:
+      - purged_versions
+    CreatePolicyBody:
+      type: object
+      properties:
+        name:
+          type: string
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyRule'
+      required:
+      - name
+      - rules
+    UpdatePolicyBody:
+      type: object
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyRule'
+      required:
+      - rules
+    BindPolicyBody:
+      type: object
+      properties:
+        subject_type:
+          $ref: '#/components/schemas/SubjectType'
+        subject_id:
+          type: string
+      required:
+      - subject_type
+      - subject_id
+    CreateTokenBody:
+      type: object
+      properties:
+        name:
+          type: string
+        policy_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        ttl_secs:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      required:
+      - name
+      - policy_ids
+      - ttl_secs
+    CreateTokenResponseBody:
+      type: object
+      properties:
+        token:
+          type: string
+        metadata:
+          $ref: '#/components/schemas/ServiceTokenMetadata'
+      required:
+      - token
+      - metadata
+    RevokeTokenBody:
+      type: object
+      properties:
+        revoked:
+          type: boolean
+      required:
+      - revoked
+    EncryptBody:
+      type: object
+      properties:
+        plaintext:
+          type: string
+          contentEncoding: base64
+        aad:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+      required:
+      - plaintext
+    EncryptBodyResponse:
+      type: object
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Ciphertext'
+        key_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - ciphertext
+      - key_version
+    DecryptBody:
+      type: object
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Ciphertext'
+        aad:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        key_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+      required:
+      - ciphertext
+    DecryptBodyResponse:
+      type: object
+      properties:
+        plaintext:
+          type: string
+          contentEncoding: base64
+        key_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - plaintext
+      - key_version
+    RewrapBody:
+      type: object
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Ciphertext'
+        aad:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        key_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+      required:
+      - ciphertext
+    RewrapBodyResponse:
+      type: object
+      properties:
+        ciphertext:
+          $ref: '#/components/schemas/Ciphertext'
+        key_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - ciphertext
+      - key_version
+    BatchEncryptBody:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EncryptBody'
+      required:
+      - items
+    BatchDecryptBody:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecryptBody'
+      required:
+      - items
+    BatchRewrapBody:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RewrapBody'
+      required:
+      - items
+    GenerateDataKeyBody:
+      type: object
+      properties:
+        key_bits:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+        aad:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        return_plaintext:
+          type: boolean
+    GenerateDataKeyBodyResponse:
+      type: object
+      properties:
+        plaintext_key:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        wrapped_key:
+          $ref: '#/components/schemas/Ciphertext'
+        key_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - wrapped_key
+      - key_version
+    DecryptDataKeyBody:
+      type: object
+      properties:
+        wrapped_key:
+          $ref: '#/components/schemas/Ciphertext'
+        aad:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        key_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+      required:
+      - wrapped_key
+    DecryptDataKeyBodyResponse:
+      type: object
+      properties:
+        plaintext_key:
+          type: string
+          contentEncoding: base64
+        key_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - plaintext_key
+      - key_version
+    Namespace:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        deleted_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - id
+      - name
+      - created_at
+    RotationPolicy:
+      type: object
+      properties:
+        auto_rotate:
+          type: boolean
+        interval_secs:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 18446744073709551615
+          - type: 'null'
+        next_rotation_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - auto_rotate
+    KeySpec:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        namespace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        algorithm:
+          $ref: '#/components/schemas/CipherAlgorithm'
+        algorithm_params:
+          type: string
+        allowed_ops:
+          type: integer
+          minimum: 0
+          maximum: 255
+        current_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        min_decryption_version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        require_aad:
+          type: boolean
+        max_payload_bytes:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        rotation_policy:
+          $ref: '#/components/schemas/RotationPolicy'
+        state:
+          $ref: '#/components/schemas/KeyState'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - namespace_id
+      - name
+      - algorithm
+      - algorithm_params
+      - allowed_ops
+      - current_version
+      - min_decryption_version
+      - require_aad
+      - max_payload_bytes
+      - rotation_policy
+      - state
+      - created_at
+      - updated_at
+    KeyVersionMetadata:
+      type: object
+      properties:
+        version:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        state:
+          $ref: '#/components/schemas/VersionState'
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - version
+      - state
+      - created_at
+    RekeyStatus:
+      type: object
+      properties:
+        active:
+          type: boolean
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 255
+        required_threshold:
+          type: integer
+          minimum: 0
+          maximum: 255
+        new_shares:
+          type: integer
+          minimum: 0
+          maximum: 255
+        new_threshold:
+          type: integer
+          minimum: 0
+          maximum: 255
+        generation:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+      required:
+      - active
+      - progress
+      - required_threshold
+      - new_shares
+      - new_threshold
+      - generation
+    UnsealProgress:
+      type: object
+      properties:
+        sealed:
+          type: boolean
+        threshold:
+          type: integer
+          minimum: 0
+          maximum: 255
+        progress:
+          type: integer
+          minimum: 0
+          maximum: 255
+      required:
+      - sealed
+      - threshold
+      - progress
+    PolicyRule:
+      type: object
+      properties:
+        effect:
+          $ref: '#/components/schemas/Effect'
+        key_spec_pattern:
+          type: string
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Action'
+      required:
+      - effect
+      - key_spec_pattern
+      - actions
+    Policy:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        namespace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyRule'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - namespace_id
+      - name
+      - rules
+      - created_at
+      - updated_at
+    PolicyBinding:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        namespace_id:
+          type: string
+          format: uuid
+        policy_id:
+          type: string
+          format: uuid
+        subject_type:
+          $ref: '#/components/schemas/SubjectType'
+        subject_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - id
+      - namespace_id
+      - policy_id
+      - subject_type
+      - subject_id
+      - created_at
+    ServiceTokenMetadata:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        namespace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        policy_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        created_by:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - id
+      - namespace_id
+      - name
+      - policy_ids
+      - created_by
+      - created_at
+      - expires_at
+    AuditEvent:
+      type: object
+      properties:
+        event_id:
+          type: string
+          format: uuid
+        node_id:
+          type: string
+        boot_id:
+          type: string
+        seq:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        timestamp:
+          type: string
+          format: date-time
+        request_id:
+          type: string
+        namespace_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        principal_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+        auth_method:
+          anyOf:
+          - $ref: '#/components/schemas/AuthMethod'
+          - type: 'null'
+        action:
+          type: string
+        resource_key_spec:
+          anyOf:
+          - type: string
+          - type: 'null'
+        resource_key_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+        outcome:
+          $ref: '#/components/schemas/AuditOutcome'
+        error_code:
+          anyOf:
+          - type: string
+          - type: 'null'
+        aad_sha256:
+          anyOf:
+          - type: string
+          - type: 'null'
+        client_addr:
+          anyOf:
+          - type: string
+          - type: 'null'
+        details:
+          anyOf:
+          - {}
+          - type: 'null'
+        chain_status:
+          $ref: '#/components/schemas/ChainStatus'
+        prev_hash:
+          type: string
+        event_hash:
+          type: string
+        signature:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - event_id
+      - node_id
+      - boot_id
+      - seq
+      - timestamp
+      - request_id
+      - action
+      - outcome
+      - chain_status
+      - prev_hash
+      - event_hash
+    AuditPage:
+      type: object
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEvent'
+        total:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        limit:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      required:
+      - events
+      - total
+      - offset
+      - limit
+    Identity:
+      type: object
+      properties:
+        id:
+          type: string
+        auth_method:
+          $ref: '#/components/schemas/AuthMethod'
+        namespace_scope:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - id
+      - auth_method
+      - namespace_scope
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+      required:
+      - code
+      - message
+    ErrorEnvelope:
+      type: object
+      properties:
+        error:
+          $ref: '#/components/schemas/Error'
+      required:
+      - error
+    NamespacePage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Namespace'
+        total:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        next_offset:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 18446744073709551615
+          - type: 'null'
+      required:
+      - items
+      - total
+      - next_offset
+    KeySpecPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/KeySpec'
+        total:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        next_offset:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 18446744073709551615
+          - type: 'null'
+      required:
+      - items
+      - total
+      - next_offset
+    PolicyPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Policy'
+        total:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        next_offset:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 18446744073709551615
+          - type: 'null'
+      required:
+      - items
+      - total
+      - next_offset
+    ServiceTokenMetadataPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceTokenMetadata'
+        total:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        next_offset:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 18446744073709551615
+          - type: 'null'
+      required:
+      - items
+      - total
+      - next_offset
+    EncryptResult:
+      oneOf:
+      - type: object
+        properties:
+          ok:
+            $ref: '#/components/schemas/EncryptBodyResponse'
+        required:
+        - ok
+      - $ref: '#/components/schemas/ErrorEnvelope'
+    BatchEncryptResult:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/EncryptResult'
+      required:
+      - results
+    DecryptResult:
+      oneOf:
+      - type: object
+        properties:
+          ok:
+            $ref: '#/components/schemas/DecryptBodyResponse'
+        required:
+        - ok
+      - $ref: '#/components/schemas/ErrorEnvelope'
+    BatchDecryptResult:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecryptResult'
+      required:
+      - results
+    RewrapResult:
+      oneOf:
+      - type: object
+        properties:
+          ok:
+            $ref: '#/components/schemas/RewrapBodyResponse'
+        required:
+        - ok
+      - $ref: '#/components/schemas/ErrorEnvelope'
+    BatchRewrapResult:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/RewrapResult'
+      required:
+      - results

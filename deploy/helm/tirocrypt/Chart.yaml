@@ -1,0 +1,7 @@
+apiVersion: v2
+name: tirocrypt
+type: application
+description: Single-node TiroCrypt vault with TLS and persistent SQLite storage
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/beyondcommit/tirocrypt

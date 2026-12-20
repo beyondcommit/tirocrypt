@@ -2,6 +2,28 @@
 
 TiroCrypt is a pure-Rust (`#![forbid(unsafe_code)]`, MIT-licensed) cryptographic vault and encryption-as-a-service daemon (`tirocryptd`) with an administrative and data-plane CLI (`tirocrypt-cli`). It provides Shamir threshold sealing, multi-tenant namespace key isolation, versioned AEAD encryption, envelope data keys, RBAC policies, and tamper-evident Ed25519-signed hash-chained audit logs over REST (HTTP/HTTPS) and gRPC.
 
+## Try the engine locally
+
+Run `tirocryptd --dev` with a downloaded binary or use
+`cargo run --locked -p vault-server -- --dev` from source. The daemon ignores
+configuration overrides, initializes an in-memory 1-of-1 vault, unseals it
+and prints a temporary administrator token. REST and gRPC use plaintext
+loopback ports 8200 and 8201. Use an isolated workstation and synthetic data.
+Stopping the process discards the vault. Restart if you seal it manually.
+
+In a second Bash terminal, paste the token at the hidden prompt.
+
+```bash
+read -rs -p "Development token " TOKEN
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8200/v1/auth/self
+unset TOKEN
+```
+
+The [REST contract](docs/openapi.yaml) includes the identity endpoint used by
+Portal token login. See the [Helm guide](deploy/helm/tirocrypt/README.md),
+[threat model](THREAT_MODEL.md), [release verification](docs/releases.md)
+and [contribution guide](CONTRIBUTING.md).
+
 ## Architecture
 
 | Crate | Purpose |
@@ -54,7 +76,7 @@ See [config/tirocrypt.example.toml](config/tirocrypt.example.toml) for all confi
 
 ### Security Startup Guards & Operational Endpoints
 
-- `tirocryptd` refuses to start if `tls.cert_path` or `tls.key_path` is missing unless `--insecure-allow-plaintext` is explicitly passed.
+- `tirocryptd` refuses to start if `tls.cert_path` or `tls.key_path` is missing except in explicit `--insecure-allow-plaintext` or `--dev` mode.
 - `tirocryptd` refuses to start if `--insecure-allow-plaintext` is combined with `auth.mtls` (`enabled = true` or non-empty `auth.mtls.rules`).
 - On `SIGINT` or `SIGTERM`, `tirocryptd` immediately calls `system_seal_on_shutdown()` to zeroize the root key, caches, and audit signer before awaiting listener drain and exiting.
 - On Unix `SIGHUP`, `tirocryptd` hot-reloads the REST and gRPC TLS certificate/key (`ReloadableCertResolver`) and reopens file-backed audit sinks (`reopen_audit_sinks`) for seamless `logrotate` integration. When `tls.reload_interval_secs > 0` (default `60`), `tirocryptd` also polls certificate/key mtimes for automatic reload.
@@ -190,7 +212,14 @@ On `/audit` (**Offline Verifier** tab), operators can drop an exported `.jsonl` 
 
 ### Reverse-Proxy Rate Limiting & Audit `client_addr` Note
 
-Nginx proxies `/api/` to `tirocryptd` with `X-Real-IP` and `X-Forwarded-For` headers. However, `tirocryptd` v0.1 derives `client_addr` and per-IP rate-limit buckets directly from the TCP socket `ConnectInfo<SocketAddr>` (ignoring forwarded headers). When accessing `tirocryptd` through the portal's Nginx proxy, all browser sessions share Nginx's container IP rate-limit bucket and record Nginx's IP in `client_addr` until trusted-proxy CIDR support is added to `vault-server`.
+The default `server.trusted_proxies = []` ignores forwarded addresses.
+When a controlled reverse proxy fronts the engine, set its exact address ranges
+in the TOML configuration, for example `trusted_proxies = ["10.0.0.9/32", "fd00::9/128"]`
+under `[server]`. Each trusted proxy must append the real socket peer to
+`X-Forwarded-For`. REST and gRPC start at the immediate peer and walk right
+to left until an untrusted address or malformed hop. Audit identity and rate
+limits use the same IP. Avoid blanket trust of client networks.
+
 
 ## Rebranding
 

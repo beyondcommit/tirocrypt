@@ -10,9 +10,9 @@
 
 Do **not** open a public GitHub issue for security vulnerabilities.
 
-Please report suspected vulnerabilities privately by emailing the maintainers at
-`security@tirocrypt.example` (replace with your deployment's security contact before
-publishing) or via GitHub Private Vulnerability Reporting if enabled on the repository.
+Use [GitHub Private Vulnerability Reporting](https://github.com/beyondcommit/tirocrypt/security/advisories/new).
+If reporting is unavailable, ask a maintainer to enable it without disclosing the issue.
+Use synthetic inputs and redact credentials, shares, keys and customer data.
 
 Include as much of the following as possible:
 
