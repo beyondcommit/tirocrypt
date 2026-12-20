@@ -1438,8 +1438,13 @@ async fn batch_partial_failure_succeeds_valid_items_and_reports_per_item_error()
             "batch-key".into(),
             vec![
                 BatchRewrapItem {
-                    ciphertext: ct1,
+                    ciphertext: ct1.clone(),
                     aad: None,
+                    key_version: None,
+                },
+                BatchRewrapItem {
+                    ciphertext: ct1,
+                    aad: Some(b"wrong".to_vec()),
                     key_version: None,
                 },
                 BatchRewrapItem {
@@ -1453,6 +1458,15 @@ async fn batch_partial_failure_succeeds_valid_items_and_reports_per_item_error()
         .unwrap();
     assert_eq!(rw_results[0].as_ref().unwrap().key_version, 2);
     assert!(rw_results[1].is_err());
+    assert!(rw_results[2].is_err());
+
+    let events = h.audit.events();
+    for action in ["data.batch_encrypt.item", "data.batch_rewrap.item"] {
+        let event = events.iter().find(|e| e.action == action).unwrap();
+        assert_eq!(event.resource_key_spec.as_deref(), Some("batch-key"));
+        assert_eq!(event.resource_key_version, Some(1));
+        assert_eq!(event.outcome, AuditOutcome::Error);
+    }
 }
 
 #[tokio::test]
@@ -3855,7 +3869,29 @@ async fn batch_forensic_audit_records_upfront_error_and_item_error_counts() {
     assert_eq!(err, CoreError::KeyDisabled);
 
     let events = h.audit.events();
-    let by_req = |id: &str| events.iter().find(|e| e.request_id == id).unwrap();
+    let by_req = |id: &str| {
+        events
+            .iter()
+            .find(|e| e.request_id == id && !e.action.ends_with(".item"))
+            .unwrap()
+    };
+
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|e| e.request_id == "r-bf-partial" && e.action == "data.batch_decrypt.item")
+        .collect();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].outcome, AuditOutcome::Error);
+    assert_eq!(failures[0].error_code.as_deref(), Some("CRYPTO_ERROR"));
+    assert_eq!(failures[0].resource_key_version, Some(enc.key_version));
+    assert_eq!(
+        failures[0].aad_sha256,
+        Some(encode_hex_32(&Sha256::digest(b"wrong-aad").into()))
+    );
+    assert_eq!(failures[1].aad_sha256, None);
+    assert!(!serde_json::to_string(&failures)
+        .unwrap()
+        .contains("wrong-aad"));
 
     let partial_ev = by_req("r-bf-partial");
     assert_eq!(partial_ev.action, "data.batch_decrypt");

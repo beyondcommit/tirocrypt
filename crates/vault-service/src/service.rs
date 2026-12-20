@@ -2780,9 +2780,25 @@ impl VaultService {
         }
 
         let engine = self.ciphers.get(spec.algorithm)?;
-        let dek = self
+        let dek = match self
             .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
-            .await?;
+            .await
+        {
+            Ok(dek) => dek,
+            Err(err) => {
+                self.audit_crypto_error(
+                    ctx,
+                    Some(ns.id),
+                    "data.batch_encrypt",
+                    Some(&spec.name),
+                    Some(spec.current_version),
+                    None,
+                    &err,
+                )
+                .await?;
+                return Err(err);
+            }
+        };
 
         let mut results = Vec::with_capacity(items.len());
         let mut successes = 0usize;
@@ -2812,6 +2828,16 @@ impl VaultService {
             match &res {
                 Ok(_) => successes += 1,
                 Err(err) => {
+                    self.audit_crypto_error(
+                        ctx,
+                        Some(ns.id),
+                        "data.batch_encrypt.item",
+                        Some(&spec.name),
+                        Some(spec.current_version),
+                        item.aad.as_deref(),
+                        err,
+                    )
+                    .await?;
                     failures += 1;
                     *error_counts.entry(error_code(err)).or_insert(0) += 1;
                 }
@@ -2874,12 +2900,14 @@ impl VaultService {
         let mut error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         for item in items {
+            let mut audit_version = item.key_version;
             let res = async {
                 let (target_version, inspected_usage) = resolve_version_for_ciphertext(
                     engine.as_ref(),
                     &item.ciphertext,
                     item.key_version,
                 )?;
+                audit_version = Some(target_version);
                 if inspected_usage == Some(CipherUsage::DataKey) {
                     return Err(CoreError::InvalidInput(
                         "cannot decrypt DataKey envelope with decrypt; use decrypt_data_key".into(),
@@ -2917,6 +2945,16 @@ impl VaultService {
             match &res {
                 Ok(_) => successes += 1,
                 Err(err) => {
+                    self.audit_crypto_error(
+                        ctx,
+                        Some(ns.id),
+                        "data.batch_decrypt.item",
+                        Some(&spec.name),
+                        audit_version,
+                        item.aad.as_deref(),
+                        err,
+                    )
+                    .await?;
                     failures += 1;
                     *error_counts.entry(error_code(err)).or_insert(0) += 1;
                 }
@@ -2984,12 +3022,14 @@ impl VaultService {
         let mut error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         for item in items {
+            let mut audit_version = item.key_version;
             let res = async {
                 let (src_version, inspected_usage) = resolve_version_for_ciphertext(
                     engine.as_ref(),
                     &item.ciphertext,
                     item.key_version,
                 )?;
+                audit_version = Some(src_version);
                 let usage = inspected_usage.unwrap_or(CipherUsage::Direct);
                 let allowed = match usage {
                     CipherUsage::Direct => can_direct,
@@ -3045,6 +3085,16 @@ impl VaultService {
             match &res {
                 Ok(_) => successes += 1,
                 Err(err) => {
+                    self.audit_crypto_error(
+                        ctx,
+                        Some(ns.id),
+                        "data.batch_rewrap.item",
+                        Some(&spec.name),
+                        audit_version,
+                        item.aad.as_deref(),
+                        err,
+                    )
+                    .await?;
                     failures += 1;
                     *error_counts.entry(error_code(err)).or_insert(0) += 1;
                 }
