@@ -97,10 +97,19 @@ pub struct RekeyInitRequest {
 }
 
 /// Response returned when a rekey session is initialized.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RekeyInitResponse {
     pub nonce: String,
     pub status: RekeyStatus,
+}
+
+impl std::fmt::Debug for RekeyInitResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RekeyInitResponse")
+            .field("nonce", &"[REDACTED]")
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 /// Submission of a single existing Shamir share toward an active rekey session.
@@ -125,6 +134,7 @@ pub struct RekeyUpdateResponse {
     pub complete: bool,
     pub status: RekeyStatus,
     pub shares: Option<Vec<SecretBytes>>,
+    pub audit_warning: Option<String>,
 }
 
 /// Parameters for one-time cluster initialization.
@@ -1357,6 +1367,7 @@ impl VaultService {
                 complete: false,
                 status,
                 shares: None,
+                audit_warning: None,
             });
         }
 
@@ -1419,7 +1430,8 @@ impl VaultService {
             "shares": new_meta.shares,
             "threshold": new_meta.threshold,
         });
-        self.audit_chain
+        let audit_warning = match self
+            .audit_chain
             .record_with_details(
                 AuditEventDraft {
                     request_id: Uuid::now_v7().to_string(),
@@ -1436,7 +1448,20 @@ impl VaultService {
                 },
                 Some(details),
             )
-            .await?;
+            .await
+        {
+            Ok(_) => None,
+            Err(err) => {
+                // Generation N+1 is already durably committed and old shares are invalid;
+                // never drop the only copy of new_shares on a post-commit audit failure.
+                tracing::error!(
+                    generation = new_meta.generation,
+                    error = %err,
+                    "rekey committed irreversibly but sys.rekey_complete audit recording failed"
+                );
+                Some(err.to_string())
+            }
+        };
 
         Ok(RekeyUpdateResponse {
             complete: true,
@@ -1449,6 +1474,7 @@ impl VaultService {
                 generation: new_meta.generation,
             },
             shares: Some(new_shares),
+            audit_warning,
         })
     }
 
@@ -2745,6 +2771,7 @@ impl VaultService {
         let mut results = Vec::with_capacity(items.len());
         let mut successes = 0usize;
         let mut failures = 0usize;
+        let mut error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         for item in items {
             let res = (|| {
@@ -2766,10 +2793,12 @@ impl VaultService {
                     key_version: out.key_version,
                 })
             })();
-            if res.is_ok() {
-                successes += 1;
-            } else {
-                failures += 1;
+            match &res {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    failures += 1;
+                    *error_counts.entry(error_code(err)).or_insert(0) += 1;
+                }
             }
             results.push(res);
         }
@@ -2782,6 +2811,7 @@ impl VaultService {
             Some(spec.current_version),
             successes,
             failures,
+            error_counts,
         )
         .await?;
         Ok(results)
@@ -2825,6 +2855,7 @@ impl VaultService {
         let mut results = Vec::with_capacity(items.len());
         let mut successes = 0usize;
         let mut failures = 0usize;
+        let mut error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         for item in items {
             let res = async {
@@ -2867,10 +2898,12 @@ impl VaultService {
             }
             .await;
 
-            if res.is_ok() {
-                successes += 1;
-            } else {
-                failures += 1;
+            match &res {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    failures += 1;
+                    *error_counts.entry(error_code(err)).or_insert(0) += 1;
+                }
             }
             results.push(res);
         }
@@ -2883,6 +2916,7 @@ impl VaultService {
             None,
             successes,
             failures,
+            error_counts,
         )
         .await?;
         Ok(results)
@@ -2931,6 +2965,7 @@ impl VaultService {
         let mut results = Vec::with_capacity(items.len());
         let mut successes = 0usize;
         let mut failures = 0usize;
+        let mut error_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         for item in items {
             let res = async {
@@ -2991,10 +3026,12 @@ impl VaultService {
             }
             .await;
 
-            if res.is_ok() {
-                successes += 1;
-            } else {
-                failures += 1;
+            match &res {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    failures += 1;
+                    *error_counts.entry(error_code(err)).or_insert(0) += 1;
+                }
             }
             results.push(res);
         }
@@ -3007,6 +3044,7 @@ impl VaultService {
             Some(spec.current_version),
             successes,
             failures,
+            error_counts,
         )
         .await?;
         Ok(results)
@@ -3639,17 +3677,31 @@ impl VaultService {
         key_version: Option<u32>,
         successes: usize,
         failures: usize,
+        error_counts: BTreeMap<&'static str, usize>,
     ) -> Result<(), CoreError> {
         let (outcome, err_code) = match (successes, failures) {
             (_, 0) => (AuditOutcome::Success, None),
             (0, _) => (AuditOutcome::Error, Some("ALL_FAILED")),
             (_, _) => (AuditOutcome::Success, Some("PARTIAL_FAILURE")),
         };
+        let total = successes + failures;
+        let error_counts_map: serde_json::Map<String, serde_json::Value> = error_counts
+            .into_iter()
+            .map(|(code, count)| (code.to_string(), serde_json::Value::from(count as u64)))
+            .collect();
+        let details = serde_json::json!({
+            "total": total,
+            "succeeded": successes,
+            "failed": failures,
+            "error_counts": error_counts_map,
+        });
         let mut draft = base_ctx_draft(ctx, Some(namespace_id), action, outcome);
         draft.resource_key_spec = Some(key_spec.to_string());
         draft.resource_key_version = key_version;
         draft.error_code = err_code.map(str::to_string);
-        self.audit_chain.record(draft).await?;
+        self.audit_chain
+            .record_with_details(draft, Some(details))
+            .await?;
         Ok(())
     }
 }

@@ -2623,6 +2623,9 @@ async fn rekey_full_lifecycle_invalidates_old_shares_and_preserves_ciphertext() 
         )
         .await
         .unwrap();
+    let init_dbg = format!("{init_r:?}");
+    assert!(init_dbg.contains("REDACTED"));
+    assert!(!init_dbg.contains(&init_r.nonce));
     assert!(init_r.status.active);
     assert_eq!(init_r.status.progress, 0);
     assert_eq!(init_r.status.required_threshold, 2);
@@ -2757,6 +2760,7 @@ async fn rekey_full_lifecycle_invalidates_old_shares_and_preserves_ciphertext() 
         .await
         .unwrap();
     assert!(u_b.complete);
+    assert!(u_b.audit_warning.is_none());
     assert!(!u_b.status.active);
     assert_eq!(u_b.status.generation, 2);
     let new_shares = u_b.shares.expect("new shares returned once");
@@ -3503,4 +3507,268 @@ async fn metrics_prometheus_render_and_service_hooks() {
         svc_out.contains("strongbox_cache_misses_total ")
             && !svc_out.contains("strongbox_cache_misses_total 0\n")
     );
+}
+
+#[tokio::test]
+async fn rekey_post_commit_audit_failure_still_returns_new_shares() {
+    struct FailOnActionAuditSink {
+        inner: FaultableAuditSink,
+        fail_action: &'static str,
+    }
+
+    #[async_trait]
+    impl AuditSink for FailOnActionAuditSink {
+        async fn record(&self, event: &AuditEvent) -> Result<(), CoreError> {
+            if event.action == self.fail_action {
+                return Err(CoreError::AuditUnavailable("disk full on rekey_complete".into()));
+            }
+            self.inner.record(event).await
+        }
+        async fn last_chain_link(
+            &self,
+            node_id: &str,
+        ) -> Result<Option<(u64, [u8; 32])>, CoreError> {
+            self.inner.last_chain_link(node_id).await
+        }
+        async fn query(&self, q: &AuditQuery) -> Result<AuditPage, CoreError> {
+            self.inner.query(q).await
+        }
+    }
+
+    let storage = Arc::new(InMemoryStorage::new());
+    let seal = Arc::new(ShamirSeal::new_uninitialized());
+    let audit = Arc::new(FailOnActionAuditSink {
+        inner: FaultableAuditSink::new(),
+        fail_action: "sys.rekey_complete",
+    });
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-rk-auditfail".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit,
+        clock.clone(),
+    );
+    let auth = TokenAuthenticator::new(storage, seal.clone(), clock);
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    service.unseal(init.shares[0].clone()).await.unwrap();
+    service.unseal(init.shares[1].clone()).await.unwrap();
+    let admin = auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let init_r = service
+        .rekey_init(
+            &ctx(admin.clone(), "r-rk-af-init"),
+            RekeyInitRequest {
+                new_shares: 4,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let u1 = service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!u1.complete);
+    assert!(u1.audit_warning.is_none());
+
+    let u2 = service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce,
+            share: init.shares[1].clone(),
+        })
+        .await
+        .expect("post-commit audit failure must NOT drop new shares");
+    assert!(u2.complete);
+    assert!(u2.audit_warning.is_some());
+    assert_eq!(u2.status.generation, 2);
+    let new_shares = u2.shares.expect("new shares must still be returned");
+    assert_eq!(new_shares.len(), 4);
+
+    // Seal and prove old shares fail while returned new shares unseal cleanly.
+    service.seal(&ctx(admin, "r-rk-af-seal")).await.unwrap();
+    assert!(service.unseal(init.shares[0].clone()).await.unwrap().sealed);
+    assert_eq!(
+        service.unseal(init.shares[1].clone()).await.unwrap_err(),
+        CoreError::CanaryMismatch
+    );
+    assert!(service.unseal(new_shares[0].clone()).await.unwrap().sealed);
+    let unsealed = service.unseal(new_shares[3].clone()).await.unwrap();
+    assert!(!unsealed.sealed);
+    assert_eq!(service.seal_status().await.generation, 2);
+}
+
+#[tokio::test]
+async fn batch_forensic_audit_records_upfront_error_and_item_error_counts() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+
+    let mut req = default_key_req("default", "batch-forensic");
+    req.require_aad = true;
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "r-bf-ck"), req)
+        .await
+        .unwrap();
+
+    let secret_pt = b"super-secret-batch-pt";
+    let raw_aad = b"super-secret-batch-aad";
+    let enc = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "r-bf-enc"),
+            EncryptRequest {
+                namespace: "default".into(),
+                key_spec: "batch-forensic".into(),
+                plaintext: SecretBytes::from_slice(secret_pt),
+                aad: Some(raw_aad.to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Partial failure in batch_decrypt: 1 valid + 1 wrong AAD + 1 missing AAD.
+    let partial = h
+        .service
+        .batch_decrypt(
+            &ctx(admin.clone(), "r-bf-partial"),
+            "default".into(),
+            "batch-forensic".into(),
+            vec![
+                BatchDecryptItem {
+                    ciphertext: enc.ciphertext.clone(),
+                    aad: Some(raw_aad.to_vec()),
+                    key_version: None,
+                },
+                BatchDecryptItem {
+                    ciphertext: enc.ciphertext.clone(),
+                    aad: Some(b"wrong-aad".to_vec()),
+                    key_version: None,
+                },
+                BatchDecryptItem {
+                    ciphertext: enc.ciphertext.clone(),
+                    aad: None,
+                    key_version: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(partial[0].is_ok());
+    assert!(matches!(partial[1], Err(CoreError::CryptoError(_))));
+    assert!(matches!(partial[2], Err(CoreError::AadRequired)));
+
+    // All-failed batch_decrypt emits AuditOutcome::Error with error_counts.
+    let all_fail = h
+        .service
+        .batch_decrypt(
+            &ctx(admin.clone(), "r-bf-allfail"),
+            "default".into(),
+            "batch-forensic".into(),
+            vec![BatchDecryptItem {
+                ciphertext: enc.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(all_fail[0], Err(CoreError::AadRequired)));
+
+    // Disable key -> upfront batch_encrypt failure emits audit_crypto_error (Denied / KEY_DISABLED).
+    h.service
+        .update_key_spec_policy(
+            &ctx(admin.clone(), "r-bf-disable"),
+            UpdateKeySpecPolicyRequest {
+                namespace: "default".into(),
+                name: "batch-forensic".into(),
+                allowed_ops: None,
+                min_decryption_version: None,
+                require_aad: None,
+                max_payload_bytes: None,
+                rotation_policy: None,
+                state: Some(KeyState::Disabled),
+            },
+        )
+        .await
+        .unwrap();
+    let err = h
+        .service
+        .batch_encrypt(
+            &ctx(admin, "r-bf-enc-dis"),
+            "default".into(),
+            "batch-forensic".into(),
+            vec![BatchEncryptItem {
+                plaintext: SecretBytes::from_slice(secret_pt),
+                aad: Some(raw_aad.to_vec()),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, CoreError::KeyDisabled);
+
+    let events = h.audit.events();
+    let by_req = |id: &str| events.iter().find(|e| e.request_id == id).unwrap();
+
+    let partial_ev = by_req("r-bf-partial");
+    assert_eq!(partial_ev.action, "data.batch_decrypt");
+    assert_eq!(partial_ev.outcome, AuditOutcome::Success);
+    assert_eq!(partial_ev.error_code.as_deref(), Some("PARTIAL_FAILURE"));
+    assert_eq!(
+        partial_ev.details,
+        Some(serde_json::json!({
+            "total": 3,
+            "succeeded": 1,
+            "failed": 2,
+            "error_counts": {
+                "AAD_REQUIRED": 1,
+                "CRYPTO_ERROR": 1,
+            }
+        }))
+    );
+    let partial_json = serde_json::to_string(partial_ev).unwrap();
+    assert!(!partial_json.contains("super-secret-batch-pt"));
+    assert!(!partial_json.contains("super-secret-batch-aad"));
+
+    let allfail_ev = by_req("r-bf-allfail");
+    assert_eq!(allfail_ev.outcome, AuditOutcome::Error);
+    assert_eq!(allfail_ev.error_code.as_deref(), Some("ALL_FAILED"));
+    assert_eq!(
+        allfail_ev.details,
+        Some(serde_json::json!({
+            "total": 1,
+            "succeeded": 0,
+            "failed": 1,
+            "error_counts": {
+                "AAD_REQUIRED": 1,
+            }
+        }))
+    );
+
+    let enc_dis_ev = by_req("r-bf-enc-dis");
+    assert_eq!(enc_dis_ev.action, "data.batch_encrypt");
+    assert_eq!(enc_dis_ev.outcome, AuditOutcome::Denied);
+    assert_eq!(enc_dis_ev.error_code.as_deref(), Some("KEY_DISABLED"));
+    assert_eq!(enc_dis_ev.resource_key_spec.as_deref(), Some("batch-forensic"));
 }
