@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { useEffect } from 'react';
+import { StrictMode, useEffect } from 'react';
 import { AuthProvider, useAuth } from '../auth/AuthContext';
 import { OIDC_PKCE_STORAGE_KEY } from '../auth/oidc';
 import { LoginPage } from '../pages/LoginPage';
@@ -363,5 +363,147 @@ describe('LoginPage', () => {
     expect(screen.getByLabelText(/^unseal share$/i)).toHaveValue('');
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it('keeps OIDC button enabled under StrictMode when no callback params are present', async () => {
+    window.__PORTAL_CONFIG__ = {
+      oidcEnabled: true,
+      oidcIssuer: 'https://idp.example.com',
+      oidcClientId: 'portal-client',
+    };
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/v1/sys/seal-status')) {
+        return Promise.resolve(jsonResponse(unsealedStatus()));
+      }
+      if (url.endsWith('/v1/sys/rekey/status')) {
+        return Promise.resolve(
+          jsonResponse({
+            active: false,
+            progress: 0,
+            required_threshold: 3,
+            new_shares: 5,
+            new_threshold: 3,
+            generation: 2,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <LoginPage />
+          </AuthProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const oidcBtn = await screen.findByRole('button', {
+      name: /sign in with oidc/i,
+    });
+    expect(oidcBtn).toBeEnabled();
+    expect(oidcBtn).not.toHaveAttribute('aria-busy', 'true');
+  });
+
+  it('completes OIDC callback cleanly under StrictMode by reusing the in-flight promise', async () => {
+    window.__PORTAL_CONFIG__ = {
+      oidcEnabled: true,
+      oidcIssuer: 'https://idp.example.com',
+      oidcClientId: 'portal-client',
+      oidcTokenField: 'access_token',
+    };
+    window.sessionStorage.setItem(
+      OIDC_PKCE_STORAGE_KEY,
+      JSON.stringify({
+        code_verifier: 'verifier-strict',
+        state: 'state-strict',
+        return_namespace: 'ops',
+      }),
+    );
+    window.history.replaceState(null, '', '/?code=strict-code&state=state-strict');
+
+    let tokenExchangeCalls = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/.well-known/openid-configuration')) {
+        return Promise.resolve(
+          jsonResponse({
+            authorization_endpoint: 'https://idp.example.com/authorize',
+            token_endpoint: 'https://idp.example.com/token',
+          }),
+        );
+      }
+      if (url === 'https://idp.example.com/token') {
+        tokenExchangeCalls += 1;
+        return Promise.resolve(
+          jsonResponse({
+            access_token: 'strict.oidc.jwt',
+            expires_in: 3600,
+          }),
+        );
+      }
+      if (url.endsWith('/v1/sys/seal-status')) {
+        return Promise.resolve(jsonResponse(unsealedStatus()));
+      }
+      if (url.endsWith('/v1/sys/rekey/status')) {
+        return Promise.resolve(
+          jsonResponse({
+            active: false,
+            progress: 0,
+            required_threshold: 3,
+            new_shares: 5,
+            new_threshold: 3,
+            generation: 2,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    const onSuccess = vi.fn();
+    let observedToken: string | undefined;
+    let observedNs: string | undefined;
+    function SessionSpy() {
+      const { session } = useAuth();
+      observedToken = session?.token;
+      observedNs = session?.namespace;
+      return null;
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <SessionSpy />
+            <LoginPage onSuccess={onSuccess} />
+          </AuthProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(onSuccess).toHaveBeenCalledTimes(1);
+    });
+    expect(tokenExchangeCalls).toBe(1);
+    expect(observedToken).toBe('strict.oidc.jwt');
+    expect(observedNs).toBe('ops');
+    expect(window.sessionStorage.getItem(OIDC_PKCE_STORAGE_KEY)).toBeNull();
+    expect(window.location.search).toBe('');
+
+    const oidcBtn = screen.getByRole('button', { name: /sign in with oidc/i });
+    expect(oidcBtn).toBeEnabled();
+    expect(oidcBtn).not.toHaveAttribute('aria-busy', 'true');
   });
 });

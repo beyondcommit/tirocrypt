@@ -14,7 +14,11 @@ import {
 import { api } from '../api/client';
 import type { RekeyUpdateResponse } from '../api/types';
 import { LoginProbeError, useAuth } from '../auth/AuthContext';
-import { consumeOidcCallback, startOidcLogin } from '../auth/oidc';
+import {
+  consumeOidcCallback,
+  startOidcLogin,
+  type OidcCallbackResult,
+} from '../auth/oidc';
 import { getPortalConfig } from '../config/brand';
 import {
   ClusterPage,
@@ -75,7 +79,10 @@ export function LoginPage({ onSuccess, onOpenClusterLifecycle }: LoginPageProps)
     null,
   );
 
-  const handledOidcRef = useRef(false);
+  const oidcCallbackPromiseRef = useRef<Promise<OidcCallbackResult | null> | null>(
+    null,
+  );
+  const oidcSettledRef = useRef(false);
 
   // Clear any sensitive transient state on unmount.
   useEffect(() => {
@@ -85,25 +92,36 @@ export function LoginPage({ onSuccess, onOpenClusterLifecycle }: LoginPageProps)
     };
   }, []);
 
-  // Consume OIDC PKCE callback once on mount when OIDC is enabled.
+  // Consume OIDC PKCE callback safely across React StrictMode mount/remount cycles.
   useEffect(() => {
-    if (!config.oidcEnabled || handledOidcRef.current) return;
-    handledOidcRef.current = true;
+    if (!config.oidcEnabled || oidcSettledRef.current) return;
+
+    if (!oidcCallbackPromiseRef.current) {
+      const params = new URLSearchParams(window.location.search);
+      if (!params.has('code') && !params.has('error')) {
+        return;
+      }
+      oidcCallbackPromiseRef.current = consumeOidcCallback(config);
+    }
+
     let active = true;
     setOidcLoading(true);
-    void consumeOidcCallback(config)
+    void oidcCallbackPromiseRef.current
       .then((result) => {
+        oidcSettledRef.current = true;
         if (!active || !result) return;
         completeOidcLogin(result.token, result.namespace, result.expiresAt);
         onSuccess?.();
       })
       .catch((err: unknown) => {
+        oidcSettledRef.current = true;
         if (!active) return;
         setError(err instanceof Error ? err.message : 'OIDC sign-in failed.');
       })
       .finally(() => {
         if (active) setOidcLoading(false);
       });
+
     return () => {
       active = false;
     };
