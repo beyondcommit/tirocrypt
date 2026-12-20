@@ -39,11 +39,17 @@ export class LoginProbeError extends Error {
   }
 }
 
+export interface RateLimitState {
+  expiresAt: number | null;
+  message: string;
+}
+
 export interface AuthContextValue {
   session: AuthSession | null;
   isAuthenticated: boolean;
   namespace: string;
   sessionExpiredReason: string | null;
+  rateLimit: RateLimitState | null;
   loginWithToken: (token: string, namespace?: string) => Promise<void>;
   completeOidcLogin: (
     token: string,
@@ -53,6 +59,7 @@ export interface AuthContextValue {
   signOut: (reason?: string) => void;
   setNamespace: (namespace: string) => void;
   clearSessionExpiredReason: () => void;
+  clearRateLimit: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -80,6 +87,7 @@ export function AuthProvider({
   const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(
     null,
   );
+  const [rateLimit, setRateLimit] = useState<RateLimitState | null>(null);
 
   // Keep a synchronous ref so interceptors never read a stale token.
   const sessionRef = useRef<AuthSession | null>(null);
@@ -104,6 +112,10 @@ export function AuthProvider({
 
   const clearSessionExpiredReason = useCallback(() => {
     setSessionExpiredReason(null);
+  }, []);
+
+  const clearRateLimit = useCallback(() => {
+    setRateLimit(null);
   }, []);
 
   const setNamespace = useCallback((nextNs: string) => {
@@ -133,6 +145,16 @@ export function AuthProvider({
         onClusterSealedRef.current?.(
           code === 'UNINITIALIZED' ? 'Uninitialized' : 'Sealed',
         );
+      },
+      onRateLimited: (error) => {
+        const secs = error.retryAfterSecs;
+        setRateLimit({
+          expiresAt:
+            typeof secs === 'number' && secs > 0
+              ? Date.now() + secs * 1000
+              : null,
+          message: error.message,
+        });
       },
     });
     return () => {
@@ -248,21 +270,25 @@ export function AuthProvider({
       isAuthenticated: session !== null,
       namespace: session?.namespace ?? activeNamespace,
       sessionExpiredReason,
+      rateLimit,
       loginWithToken,
       completeOidcLogin,
       signOut,
       setNamespace,
       clearSessionExpiredReason,
+      clearRateLimit,
     }),
     [
       session,
       activeNamespace,
       sessionExpiredReason,
+      rateLimit,
       loginWithToken,
       completeOidcLogin,
       signOut,
       setNamespace,
       clearSessionExpiredReason,
+      clearRateLimit,
     ],
   );
 

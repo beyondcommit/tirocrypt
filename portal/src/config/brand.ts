@@ -6,6 +6,7 @@ export interface RawPortalConfig {
   ciphertextPrefix?: string;
   tokenPrefix?: string;
   metricPrefix?: string;
+  cliName?: string;
   apiBase?: string;
   enablePlayground?: boolean | string;
   oidcEnabled?: boolean | string;
@@ -24,6 +25,7 @@ export interface PortalConfig {
   ciphertextPrefix: string;
   tokenPrefix: string;
   metricPrefix: string;
+  cliName: string;
   apiBase: string;
   enablePlayground: boolean;
   oidcEnabled: boolean;
@@ -48,6 +50,7 @@ export const DEFAULT_PORTAL_CONFIG: Readonly<PortalConfig> = Object.freeze({
   ciphertextPrefix: 'tc:v1:',
   tokenPrefix: 'tc_tok_',
   metricPrefix: 'tirocrypt',
+  cliName: 'tirocrypt-cli',
   apiBase: '/api',
   enablePlayground: false,
   oidcEnabled: false,
@@ -139,6 +142,7 @@ export function getPortalConfig(): PortalConfig {
       raw.metricPrefix,
       DEFAULT_PORTAL_CONFIG.metricPrefix,
     ),
+    cliName: parseNonEmptyString(raw.cliName, DEFAULT_PORTAL_CONFIG.cliName),
     apiBase: normalizeApiBase(raw.apiBase),
     enablePlayground: parseBool(
       raw.enablePlayground,

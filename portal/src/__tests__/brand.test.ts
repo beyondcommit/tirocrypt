@@ -17,6 +17,7 @@ describe('brand config', () => {
     expect(cfg.ciphertextPrefix).toBe('tc:v1:');
     expect(cfg.tokenPrefix).toBe('tc_tok_');
     expect(cfg.metricPrefix).toBe('tirocrypt');
+    expect(cfg.cliName).toBe('tirocrypt-cli');
     expect(cfg.apiBase).toBe('/api');
     expect(cfg.enablePlayground).toBe(false);
     expect(cfg.oidcEnabled).toBe(false);
@@ -32,6 +33,7 @@ describe('brand config', () => {
       ciphertextPrefix: 'av:v2:',
       tokenPrefix: 'av_tok_',
       metricPrefix: 'acmevault',
+      cliName: 'acme-cli',
       apiBase: '/vault-api///',
       enablePlayground: 'true',
       oidcEnabled: true,
@@ -50,6 +52,7 @@ describe('brand config', () => {
     expect(cfg.ciphertextPrefix).toBe('av:v2:');
     expect(cfg.tokenPrefix).toBe('av_tok_');
     expect(cfg.metricPrefix).toBe('acmevault');
+    expect(cfg.cliName).toBe('acme-cli');
     expect(cfg.apiBase).toBe('/vault-api');
     expect(cfg.enablePlayground).toBe(true);
     expect(isPlaygroundEnabled()).toBe(true);

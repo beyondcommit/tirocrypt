@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect } from 'react';
@@ -276,5 +276,95 @@ describe('TokensPage', () => {
 
     expect(await screen.findByText(/permission denied/i)).toBeInTheDocument();
     expect(screen.getByText(/token management restricted/i)).toBeInTheDocument();
+  });
+
+  it('displays the originating namespace in SecretReveal when namespace switches mid-flight during mint', async () => {
+    const user = userEvent.setup();
+    let resolveCreate!: (value: Response) => void;
+    let switchNamespace!: (ns: string) => void;
+
+    function NamespaceSwitchHelper() {
+      const { completeOidcLogin, setNamespace } = useAuth();
+      useEffect(() => {
+        completeOidcLogin('session-token-for-test', 'payments');
+        switchNamespace = setNamespace;
+      }, [completeOidcLogin, setNamespace]);
+      return null;
+    }
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/policies')) {
+        return Promise.resolve(
+          jsonResponse({ items: [POLICY_A], total: 1, next_offset: null }),
+        );
+      }
+      if (url.includes('/tokens?') && (!init?.method || init.method === 'GET')) {
+        return Promise.resolve(
+          jsonResponse({ items: [], total: 0, next_offset: null }),
+        );
+      }
+      if (url.endsWith('/v1/namespaces/payments/tokens') && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider>
+          <NamespaceSwitchHelper />
+          <TokensPage />
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText(/no service tokens in this namespace/i);
+    await user.click(screen.getAllByRole('button', { name: /mint scoped token/i })[0]);
+    const mintDialog = screen.getByRole('dialog', { name: /mint scoped token/i });
+
+    await user.type(within(mintDialog).getByLabelText(/token name/i), 'race-token');
+    await user.click(within(mintDialog).getByLabelText(/payments-encrypt/i));
+    await user.click(within(mintDialog).getByRole('button', { name: /^mint token$/i }));
+
+    // Switch namespace while createToken is still in flight
+    await waitFor(() => {
+      expect(resolveCreate).toBeDefined();
+    });
+    act(() => {
+      switchNamespace('billing');
+    });
+    await waitFor(() => {
+      expect(screen.getByText('billing')).toBeInTheDocument();
+    });
+
+    // Now resolve the payments token creation
+    await act(async () => {
+      resolveCreate(
+        jsonResponse(
+          {
+            token: 'av_tok_race_secret',
+            metadata: {
+              ...EXISTING_TOKEN,
+              id: '00000000-0000-0000-0000-000000000499',
+              name: 'race-token',
+            },
+          },
+          201,
+        ),
+      );
+    });
+
+    const revealDialog = await screen.findByRole('dialog', {
+      name: /scoped token minted/i,
+    });
+    expect(
+      within(revealDialog).getByText(/in namespace "payments"/i),
+    ).toBeInTheDocument();
   });
 });

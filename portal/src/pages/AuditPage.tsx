@@ -34,6 +34,7 @@ import {
   type AuditVerificationResult,
 } from '../audit/verifyChain';
 import { useAuth } from '../auth/AuthContext';
+import { getPortalConfig } from '../config/brand';
 import {
   Alert,
   Badge,
@@ -167,6 +168,7 @@ function formatExpandedEventJson(event: AuditEvent): string {
 }
 
 export function AuditPage() {
+  const config = getPortalConfig();
   const { namespace } = useAuth();
   const [activeTab, setActiveTab] = useState<AuditTab>('explorer');
 
@@ -322,7 +324,9 @@ export function AuditPage() {
       const runId = ++verifyRunIdRef.current;
       setVerifying(true);
       try {
-        const result = await verifyAuditJsonl(text, pubkey);
+        const result = await verifyAuditJsonl(text, pubkey, {
+          cliName: config.cliName,
+        });
         if (verifyRunIdRef.current !== runId) return;
         setVerificationResult(result);
         if (result.status === 'unsupported') {
@@ -334,7 +338,7 @@ export function AuditPage() {
         }
       }
     },
-    [],
+    [config.cliName],
   );
 
   const handleSelectedFile = async (file: File | undefined | null) => {
@@ -835,7 +839,7 @@ export function AuditPage() {
               This browser cannot verify Ed25519 signatures natively in Web Crypto.
               Please run offline verification using the CLI:{' '}
               <code className="rounded bg-[var(--tc-surface-elevated)] px-1.5 py-0.5 font-mono text-xs">
-                tirocrypt-cli audit verify
+                {config.cliName} audit verify
               </code>
               .
             </Alert>
@@ -985,6 +989,8 @@ export function AuditPage() {
                       type="button"
                       aria-label="Clear loaded audit file"
                       onClick={() => {
+                        verifyRunIdRef.current += 1;
+                        setVerifying(false);
                         setLoadedFile(null);
                         setVerificationResult(null);
                       }}

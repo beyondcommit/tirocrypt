@@ -230,10 +230,12 @@ describe('Ed25519 audit chain verifier', () => {
       .mockRejectedValueOnce(new DOMException('Unsupported algorithm', 'NotSupportedError'));
 
     try {
-      const result = await verifyAuditJsonl(fixtureJsonl, fixturePubkey.trim());
+      const result = await verifyAuditJsonl(fixtureJsonl, fixturePubkey.trim(), {
+        cliName: 'acme-cli',
+      });
       expect(result.status).toBe('unsupported');
       expect(result.valid).toBe(false);
-      expect(result.message).toMatch(/tirocrypt-cli audit verify/i);
+      expect(result.message).toMatch(/acme-cli audit verify/i);
     } finally {
       importSpy.mockRestore();
       resetEd25519SupportCache();
@@ -289,10 +291,12 @@ describe('Ed25519 audit chain verifier', () => {
       .mockRejectedValueOnce(new DOMException('Ed25519 verify unsupported', 'NotSupportedError'));
 
     try {
-      const result = await verifyAuditJsonl(fixtureJsonl, fixturePubkey.trim());
+      const result = await verifyAuditJsonl(fixtureJsonl, fixturePubkey.trim(), {
+        cliName: 'acme-cli',
+      });
       expect(result.status).toBe('unsupported');
       expect(result.valid).toBe(false);
-      expect(result.message).toMatch(/tirocrypt-cli audit verify/i);
+      expect(result.message).toMatch(/acme-cli audit verify/i);
     } finally {
       verifySpy.mockRestore();
       resetEd25519SupportCache();

@@ -308,4 +308,111 @@ describe('AuditPage', () => {
 
     expect(await screen.findByText(/audit access restricted/i)).toBeInTheDocument();
   });
+
+  it('cancels in-flight verification when clearing the loaded audit file', async () => {
+    const user = userEvent.setup();
+    let resolveVerify!: (value: boolean) => void;
+    const origVerify = globalThis.crypto.subtle.verify.bind(globalThis.crypto.subtle);
+    vi.spyOn(globalThis.crypto.subtle, 'verify').mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveVerify = resolve;
+        }),
+    );
+
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/namespaces/default/audit')) {
+        return Promise.resolve(
+          jsonResponse({ events: [], total: 0, offset: 0, limit: 25 }),
+        );
+      }
+      if (url.endsWith('/v1/sys/audit-pubkey')) {
+        return Promise.resolve(
+          jsonResponse({
+            algorithm: 'Ed25519',
+            public_key: fixturePubkey.trim(),
+            public_key_hex: 'ce109490',
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderAuditPage();
+    await user.click(screen.getByRole('tab', { name: /offline verifier/i }));
+
+    const pubkeyBox = screen.getByLabelText(/ed25519 public key/i);
+    await waitFor(() => {
+      expect(pubkeyBox).toHaveValue(fixturePubkey.trim());
+    });
+
+    const fileInput = screen.getByLabelText(/audit jsonl file/i);
+    const validFile = new File([fixtureJsonl], 'audit-sample.jsonl', {
+      type: 'application/x-ndjson',
+    });
+    await user.upload(fileInput, validFile);
+
+    expect(
+      await screen.findByText(/verifying sha-256 chain/i),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: /clear loaded audit file/i }),
+    );
+    expect(
+      screen.queryByText(/verifying sha-256 chain/i),
+    ).not.toBeInTheDocument();
+
+    // Resolving the stale verification promise must not populate a result banner.
+    resolveVerify(true);
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/audit chain verified/i),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByText(/verifying sha-256 chain/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(origVerify).toBeDefined();
+  });
+
+  it('uses configured cliName in the unsupported Ed25519 banner', async () => {
+    const user = userEvent.setup();
+    window.__PORTAL_CONFIG__ = { cliName: 'acme-vault-cli' };
+    try {
+      resetEd25519SupportCache();
+      vi.spyOn(globalThis.crypto.subtle, 'importKey').mockRejectedValue(
+        new DOMException('Ed25519 not supported', 'NotSupportedError'),
+      );
+
+      fetchMock.mockImplementation((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/v1/namespaces/default/audit')) {
+          return Promise.resolve(
+            jsonResponse({ events: [], total: 0, offset: 0, limit: 25 }),
+          );
+        }
+        if (url.endsWith('/v1/sys/audit-pubkey')) {
+          return Promise.resolve(
+            jsonResponse({
+              algorithm: 'Ed25519',
+              public_key: fixturePubkey.trim(),
+              public_key_hex: 'ce109490',
+            }),
+          );
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+      });
+
+      renderAuditPage();
+      await user.click(screen.getByRole('tab', { name: /offline verifier/i }));
+
+      expect(
+        await screen.findByText(/acme-vault-cli audit verify/i),
+      ).toBeInTheDocument();
+    } finally {
+      delete window.__PORTAL_CONFIG__;
+    }
+  });
 });

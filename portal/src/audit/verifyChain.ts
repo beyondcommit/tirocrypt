@@ -2,6 +2,7 @@
 // Matches crates/vault-crypto/src/audit_signer.rs and crates/vault-audit/src/verify.rs byte-for-byte.
 
 import type { AuditEvent } from '../api/types';
+import { getPortalConfig } from '../config/brand';
 
 export const GENESIS_HASH_HEX = '0'.repeat(64);
 const GENESIS_HASH_BYTES = new Uint8Array(32);
@@ -251,6 +252,10 @@ interface ChainState {
   hashBytes: Uint8Array;
 }
 
+export interface VerifyAuditOptions {
+  cliName?: string;
+}
+
 /**
  * Streams through JSONL audit log text and verifies hash-chain linkage,
  * cross-boot `node_last_signed` continuity, `UnsealedPending` unsigned rules,
@@ -259,7 +264,9 @@ interface ChainState {
 export async function verifyAuditJsonl(
   jsonlText: string,
   pubkeyBase64: string,
+  options?: VerifyAuditOptions,
 ): Promise<AuditVerificationResult> {
+  const cliName = options?.cliName?.trim() || getPortalConfig().cliName;
   const emptyResult = {
     totalLines: 0,
     totalEvents: 0,
@@ -275,7 +282,7 @@ export async function verifyAuditJsonl(
       valid: false,
       ...emptyResult,
       message:
-        'This browser does not support native Web Crypto Ed25519 verification. Please verify offline using `tirocrypt-cli audit verify`.',
+        `This browser does not support native Web Crypto Ed25519 verification. Please verify offline using \`${cliName} audit verify\`.`,
     };
   }
 
@@ -508,7 +515,7 @@ export async function verifyAuditJsonl(
           crossBootContinuations,
           nodesVerified: nodesSeen.size,
           message:
-            'This browser does not support native Web Crypto Ed25519 verification. Please verify offline using `tirocrypt-cli audit verify`.',
+            `This browser does not support native Web Crypto Ed25519 verification. Please verify offline using \`${cliName} audit verify\`.`,
         };
       }
       return fail(

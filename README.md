@@ -169,6 +169,7 @@ At container startup, [portal/nginx/99-portal-config.sh](portal/nginx/99-portal-
 | `PORTAL_CIPHERTEXT_PREFIX` | `"tc:v1:"` | Ciphertext prefix hint in Crypto Playground |
 | `PORTAL_TOKEN_PREFIX` | `"tc_tok_"` | Service token prefix hint in Login & Tokens |
 | `PORTAL_METRIC_PREFIX` | `"tirocrypt"` | Prometheus metric prefix parsed on the Cluster page |
+| `PORTAL_CLI_NAME` | `"tirocrypt-cli"` | CLI binary name shown in offline audit verification hints |
 | `PORTAL_API_BASE` | `"/api"` | Base path for REST requests (same-origin Nginx proxy) |
 | `PORTAL_ENABLE_PLAYGROUND` | `"false"` | Enables `/playground` nav & route (`"true"` in `docker-compose.yml`) |
 | `PORTAL_OIDC_ENABLED` | `"false"` | Enables OIDC PKCE (`S256`) login option |

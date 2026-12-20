@@ -65,6 +65,7 @@ describe('OIDC PKCE S256 helper', () => {
     expect(url.searchParams.get('code_challenge_method')).toBe('S256');
     expect(url.searchParams.get('audience')).toBe('https://vault.example.test');
 
+    expect(OIDC_PKCE_STORAGE_KEY).toBe('vault_oidc_pkce_state');
     const storedRaw = window.sessionStorage.getItem(OIDC_PKCE_STORAGE_KEY);
     expect(storedRaw).not.toBeNull();
     const stored = JSON.parse(storedRaw!);

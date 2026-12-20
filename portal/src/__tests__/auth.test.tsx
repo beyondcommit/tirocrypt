@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { AuthProvider, LoginProbeError, useAuth } from '../auth/AuthContext';
 import { api, parseRetryAfter } from '../api/client';
+import { RateLimitBanner } from '../components/RateLimitBanner';
 
 function createWrapper(queryClient: QueryClient) {
   return function Wrapper({ children }: { children: ReactNode }) {
@@ -297,5 +299,134 @@ describe('AuthContext and API client interceptors', () => {
     expect(queryClient.getQueryData(['keys', 'default'])).toEqual([
       { name: 'fresh-data' },
     ]);
+  });
+
+  it('does not trigger onClusterSealed when getAuditPubkey returns 503 SEALED', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onClusterSealed = vi.fn();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthProvider onClusterSealed={onClusterSealed}>
+          <div>child</div>
+        </AuthProvider>
+      </QueryClientProvider>,
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        { error: { code: 'SEALED', message: 'vault is sealed' } },
+        503,
+      ),
+    );
+
+    await expect(api.getAuditPubkey()).rejects.toMatchObject({
+      status: 503,
+      code: 'SEALED',
+    });
+    expect(onClusterSealed).not.toHaveBeenCalled();
+
+    // Verify normal endpoints still trigger onClusterSealed
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(
+        { error: { code: 'SEALED', message: 'vault is sealed' } },
+        503,
+      ),
+    );
+    await expect(api.listNamespaces()).rejects.toMatchObject({
+      status: 503,
+      code: 'SEALED',
+    });
+    expect(onClusterSealed).toHaveBeenCalledWith('Sealed');
+  });
+
+  it('includes retryAfterSecs in non-JSON 429 fallback message and ticks down RateLimitBanner to zero', async () => {
+    vi.useFakeTimers();
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <RateLimitBanner />
+          </AuthProvider>
+        </QueryClientProvider>,
+      );
+
+      // Empty non-JSON 429 response
+      fetchMock.mockResolvedValueOnce(
+        new Response('', {
+          status: 429,
+          headers: { 'Retry-After': '3' },
+        }),
+      );
+
+      let caught: unknown;
+      await act(async () => {
+        try {
+          await api.getSealStatus();
+        } catch (err) {
+          caught = err;
+        }
+      });
+      expect(caught).toMatchObject({
+        status: 429,
+        code: 'RATE_LIMITED',
+        retryAfterSecs: 3,
+        message: 'Rate limited — retry after 3s',
+      });
+
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent('Rate limited — retry in 3s');
+
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Rate limited — retry in 2s',
+      );
+
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // Plain-text non-JSON 429 response + manual dismiss
+      fetchMock.mockResolvedValueOnce(
+        new Response('Too Many Requests', {
+          status: 429,
+          headers: { 'Content-Type': 'text/plain', 'Retry-After': '10' },
+        }),
+      );
+      await act(async () => {
+        try {
+          await api.getMetricsText();
+        } catch (err) {
+          caught = err;
+        }
+      });
+      expect(caught).toMatchObject({
+        status: 429,
+        code: 'RATE_LIMITED',
+        retryAfterSecs: 10,
+        message: 'Too Many Requests — retry after 10s',
+      });
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Rate limited — retry in 10s',
+      );
+
+      vi.useRealTimers();
+      const user = userEvent.setup();
+      await user.click(
+        screen.getByRole('button', { name: /dismiss notification/i }),
+      );
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

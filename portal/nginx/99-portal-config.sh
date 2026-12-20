@@ -60,6 +60,7 @@ brand_tagline="${PORTAL_BRAND_TAGLINE:-Enterprise Encryption Console}"
 ciphertext_prefix="${PORTAL_CIPHERTEXT_PREFIX:-tc:v1:}"
 token_prefix="${PORTAL_TOKEN_PREFIX:-tc_tok_}"
 metric_prefix="${PORTAL_METRIC_PREFIX:-tirocrypt}"
+cli_name="${PORTAL_CLI_NAME:-tirocrypt-cli}"
 api_base="${PORTAL_API_BASE:-/api}"
 enable_playground=$(json_bool "${PORTAL_ENABLE_PLAYGROUND:-false}")
 oidc_enabled=$(json_bool "${PORTAL_OIDC_ENABLED:-false}")
@@ -82,6 +83,7 @@ window.__PORTAL_CONFIG__ = Object.freeze({
   ciphertextPrefix: $(json_escape "$ciphertext_prefix"),
   tokenPrefix: $(json_escape "$token_prefix"),
   metricPrefix: $(json_escape "$metric_prefix"),
+  cliName: $(json_escape "$cli_name"),
   apiBase: $(json_escape "$api_base"),
   enablePlayground: ${enable_playground},
   oidcEnabled: ${oidc_enabled},
@@ -95,20 +97,18 @@ window.__PORTAL_CONFIG__ = Object.freeze({
 });
 EOF
 
-# Compute CSP connect-src additions safely (strip ;, quotes, backslashes, and control chars).
+# Compute CSP connect-src additions safely (strict origin validation on raw tokens).
 OIDC_CONNECT_SRC=$(LC_ALL=C __ISSUER="$oidc_issuer" __ORIGINS="$oidc_connect_origins" awk '
-  function sanitize(str,    out, i, n, c, code) {
-    n = length(str)
-    out = ""
+  function is_valid_origin(tok,    i, n, c, code) {
+    if (tok !~ /^https?:\/\/[^\/?#[:space:]]+$/) return 0
+    n = length(tok)
     for (i = 1; i <= n; i++) {
-      c = substr(str, i, 1)
+      c = substr(tok, i, 1)
       code = ord[c]
-      if (code > 0 && code < 32) continue
-      if (code == 127) continue
-      if (c == ";" || c == "\"" || c == "'"'"'" || c == "\\") continue
-      out = out c
+      if ((code > 0 && code <= 32) || code == 127) return 0
+      if (c == ";" || c == "\"" || c == "'"'"'" || c == "\\" || c == "{" || c == "}") return 0
     }
-    return out
+    return 1
   }
   function add_origin(tok) {
     if (tok == "" || (tok in seen)) return
@@ -119,17 +119,28 @@ OIDC_CONNECT_SRC=$(LC_ALL=C __ISSUER="$oidc_issuer" __ORIGINS="$oidc_connect_ori
     for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
     result = ""
 
-    issuer = sanitize(ENVIRON["__ISSUER"])
+    issuer = ENVIRON["__ISSUER"]
     gsub(/^[[:space:]]+|[[:space:]]+$/, "", issuer)
     if (issuer ~ /^https?:\/\/[^\/?#[:space:]]+/) {
       match(issuer, /^https?:\/\/[^\/?#[:space:]]+/)
-      add_origin(substr(issuer, RSTART, RLENGTH))
+      origin = substr(issuer, RSTART, RLENGTH)
+      if (is_valid_origin(origin)) {
+        add_origin(origin)
+      } else {
+        print "WARNING: ignoring invalid PORTAL_OIDC_ISSUER origin" > "/dev/stderr"
+      }
     }
 
-    origins = sanitize(ENVIRON["__ORIGINS"])
+    origins = ENVIRON["__ORIGINS"]
     cnt = split(origins, parts, /[[:space:]]+/)
     for (i = 1; i <= cnt; i++) {
-      add_origin(parts[i])
+      tok = parts[i]
+      if (tok == "") continue
+      if (is_valid_origin(tok)) {
+        add_origin(tok)
+      } else {
+        print "WARNING: ignoring invalid PORTAL_OIDC_CONNECT_ORIGINS entry: " tok > "/dev/stderr"
+      }
     }
 
     printf "%s", result
@@ -178,18 +189,17 @@ ca_cert_clean=$(LC_ALL=C __VAL="${VAULT_UPSTREAM_CA_CERT:-}" awk '
   BEGIN {
     for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
     s = ENVIRON["__VAL"]
-    out = ""
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
     n = length(s)
     for (i = 1; i <= n; i++) {
       c = substr(s, i, 1)
       code = ord[c]
-      if (code > 0 && code < 32) continue
-      if (code == 127) continue
-      if (c == ";" || c == "\"" || c == "'"'"'" || c == "\\") continue
-      out = out c
+      if ((code > 0 && code <= 32) || code == 127 || c == "#" || c == "{" || c == "}" || c == ";" || c == "\"" || c == "'"'"'" || c == "\\") {
+        print "ERROR: VAULT_UPSTREAM_CA_CERT contains disallowed character" > "/dev/stderr"
+        exit 1
+      }
     }
-    gsub(/^[[:space:]]+|[[:space:]]+$/, "", out)
-    printf "%s", out
+    printf "%s", s
   }
 ')
 

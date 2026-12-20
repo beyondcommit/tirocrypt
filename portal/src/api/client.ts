@@ -77,6 +77,7 @@ export interface ApiInterceptors {
   getToken?: () => string | null;
   onUnauthorized?: (error: ApiError, token: string | undefined) => void;
   onSealed?: (code: 'SEALED' | 'UNINITIALIZED', error: ApiError) => void;
+  onRateLimited?: (error: ApiError) => void;
 }
 
 let interceptors: ApiInterceptors = {};
@@ -175,10 +176,16 @@ function extractApiError(
           : status === 503
             ? 'SERVICE_UNAVAILABLE'
             : `HTTP_${status}`;
-  const fallbackMessage =
+  let fallbackMessage =
     typeof payload === 'string' && payload.trim().length > 0
       ? payload.trim()
       : `Request failed with status ${status}`;
+  if (status === 429 && retryAfterSecs !== undefined) {
+    fallbackMessage =
+      typeof payload === 'string' && payload.trim().length > 0
+        ? `${payload.trim()} — retry after ${retryAfterSecs}s`
+        : `Rate limited — retry after ${retryAfterSecs}s`;
+  }
   return new ApiError({
     status,
     code: fallbackCode,
@@ -262,6 +269,8 @@ export async function apiFetch<T>(
       (error.code === 'SEALED' || error.code === 'UNINITIALIZED')
     ) {
       interceptors.onSealed?.(error.code, error);
+    } else if (error.status === 429) {
+      interceptors.onRateLimited?.(error);
     }
     throw error;
   }
@@ -301,11 +310,15 @@ export const api = {
       return payload as HealthResponse;
     }
     if (!response.ok) {
-      throw extractApiError(
+      const error = extractApiError(
         response.status,
         payload,
         response.headers.get('retry-after'),
       );
+      if (error.status === 429) {
+        interceptors.onRateLimited?.(error);
+      }
+      throw error;
     }
     return payload as HealthResponse;
   },
@@ -323,6 +336,7 @@ export const api = {
       ...opts,
       auth: false,
       skipAuthInterceptor: true,
+      skipSealInterceptor: true,
     }),
 
   initCluster: (body: InitRequest, opts?: RequestOptions) =>
@@ -391,11 +405,15 @@ export const api = {
     });
     const text = await response.text();
     if (!response.ok) {
-      throw extractApiError(
+      const error = extractApiError(
         response.status,
         text,
         response.headers.get('retry-after'),
       );
+      if (error.status === 429) {
+        interceptors.onRateLimited?.(error);
+      }
+      throw error;
     }
     return text;
   },

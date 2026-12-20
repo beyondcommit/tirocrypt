@@ -30,6 +30,7 @@ ENV PORTAL_BRAND_NAME="TiroCrypt" \
     PORTAL_CIPHERTEXT_PREFIX="tc:v1:" \
     PORTAL_TOKEN_PREFIX="tc_tok_" \
     PORTAL_METRIC_PREFIX="tirocrypt" \
+    PORTAL_CLI_NAME="tirocrypt-cli" \
     PORTAL_API_BASE="/api" \
     PORTAL_ENABLE_PLAYGROUND="false" \
     PORTAL_OIDC_ENABLED="false" \

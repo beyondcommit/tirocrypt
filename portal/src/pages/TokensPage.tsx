@@ -36,6 +36,7 @@ interface EphemeralMintedToken {
   token: string;
   name: string;
   id: string;
+  namespace: string;
   expiresAt: string;
 }
 
@@ -197,20 +198,22 @@ export function TokensPage() {
       return;
     }
 
+    const targetNamespace = namespace;
     setMinting(true);
     try {
       // Call api.createToken directly so raw token material never enters TanStack Query cache.
-      const created = await api.createToken(namespace, {
+      const created = await api.createToken(targetNamespace, {
         name: cleanedName,
         policy_ids: policyIds,
         ttl_secs: parsedTtl,
       });
-      await queryClient.invalidateQueries({ queryKey: ['tokens', namespace] });
+      await queryClient.invalidateQueries({ queryKey: ['tokens', targetNamespace] });
       setMintOpen(false);
       setMintedToken({
         token: created.token,
         name: created.metadata.name,
         id: created.metadata.id,
+        namespace: targetNamespace,
         expiresAt: created.metadata.expires_at,
       });
     } catch (err) {
@@ -254,9 +257,12 @@ export function TokensPage() {
 
   const handleDismissMinted = () => {
     const mintedName = mintedToken?.name;
+    const mintedNamespace = mintedToken?.namespace;
     setMintedToken(null);
     if (mintedName) {
-      setNotice(`Token "${mintedName}" minted and cleared from browser memory.`);
+      setNotice(
+        `Token "${mintedName}" in namespace "${mintedNamespace}" minted and cleared from browser memory.`,
+      );
     }
   };
 
@@ -575,7 +581,7 @@ export function TokensPage() {
         title="Scoped token minted"
         description={
           mintedToken
-            ? `Token "${mintedToken.name}" expires at ${formatDate(
+            ? `Token "${mintedToken.name}" in namespace "${mintedToken.namespace}" expires at ${formatDate(
                 mintedToken.expiresAt,
               )}. Copy it now — it will never be displayed again.`
             : undefined

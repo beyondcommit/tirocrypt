@@ -436,4 +436,84 @@ describe('ClusterPage', () => {
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
   });
+
+  it('clears stale activeNonce when rekey status externally transitions to inactive', async () => {
+    const user = userEvent.setup();
+    let rekeyActive = false;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/sys/seal-status')) {
+        return Promise.resolve(
+          jsonResponse({
+            state: 'Unsealed',
+            seal_type: 'shamir',
+            threshold: 2,
+            shares: 3,
+            progress: 2,
+            generation: 1,
+          }),
+        );
+      }
+      if (url.endsWith('/v1/sys/health')) {
+        return Promise.resolve(
+          jsonResponse({
+            status: 'ok',
+            seal_state: 'Unsealed',
+            initialized: true,
+            sealed: false,
+          }),
+        );
+      }
+      if (url.endsWith('/metrics')) {
+        return Promise.resolve(textResponse('', 404));
+      }
+      if (url.endsWith('/v1/sys/rekey/status')) {
+        return Promise.resolve(
+          jsonResponse({
+            active: rekeyActive,
+            progress: 0,
+            required_threshold: 2,
+            new_shares: 3,
+            new_threshold: 2,
+            generation: 1,
+          }),
+        );
+      }
+      if (url.endsWith('/v1/sys/rekey/init') && init?.method === 'POST') {
+        rekeyActive = true;
+        return Promise.resolve(
+          jsonResponse({
+            nonce: 'stale-nonce-123',
+            status: {
+              active: true,
+              progress: 0,
+              required_threshold: 2,
+              new_shares: 3,
+              new_threshold: 2,
+              generation: 1,
+            },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderCluster({ authenticated: true });
+
+    await user.click(await screen.findByRole('button', { name: /start rekey/i }));
+    const nonceInput = await screen.findByLabelText(/^rekey nonce$/i);
+    expect(nonceInput).toHaveValue('stale-nonce-123');
+
+    // Simulate external cancellation observed on refresh
+    rekeyActive = false;
+    await user.click(screen.getByRole('button', { name: /refresh/i }));
+    await screen.findByRole('button', { name: /start rekey/i });
+
+    // Simulate a new rekey started externally by another operator
+    rekeyActive = true;
+    await user.click(screen.getByRole('button', { name: /refresh/i }));
+    const freshNonceInput = await screen.findByLabelText(/^rekey nonce$/i);
+    expect(freshNonceInput).toHaveValue('');
+  });
 });

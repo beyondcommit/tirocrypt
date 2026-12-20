@@ -374,6 +374,12 @@ export function ClusterPage({
     retry: false,
   });
 
+  useEffect(() => {
+    if (rekeyQuery.data?.active === false) {
+      setActiveNonce('');
+    }
+  }, [rekeyQuery.data?.active]);
+
   const metricsQuery = useQuery({
     queryKey: ['metrics'],
     queryFn: () => api.getMetricsText(),

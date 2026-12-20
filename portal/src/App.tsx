@@ -11,6 +11,7 @@ import { ShieldOff } from 'lucide-react';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { getPortalConfig, isPlaygroundEnabled } from './config/brand';
 import { Layout } from './components/Layout';
+import { RateLimitBanner } from './components/RateLimitBanner';
 import { Alert, Button, EmptyState } from './components/ui';
 import { AuditPage } from './pages/AuditPage';
 import { ClusterPage } from './pages/ClusterPage';
@@ -104,6 +105,7 @@ function AuthAndRouterShell() {
 
   return (
     <AuthProvider onClusterSealed={() => navigate('/')}>
+      <RateLimitBanner />
       <PortalShell />
     </AuthProvider>
   );

@@ -4,7 +4,7 @@ import type { PortalConfig } from '../config/brand';
  * Strictly scoped transient sessionStorage key holding ONLY PKCE state during
  * the IdP redirect round-trip. Deleted immediately upon callback consumption.
  */
-export const OIDC_PKCE_STORAGE_KEY = 'tirocrypt_oidc_pkce_state';
+export const OIDC_PKCE_STORAGE_KEY = 'vault_oidc_pkce_state';
 
 export interface OidcDiscoveryDocument {
   authorization_endpoint: string;
