@@ -976,6 +976,102 @@ fn shamir_seal_uses_two_layer_sk_gen_and_rekeys_invalidating_old_shares() {
 }
 
 #[test]
+fn shamir_seal_commit_rekey_metadata_validates_invariants() {
+    let seal = ShamirSeal::new_uninitialized();
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    let valid_rekey = block_on(seal.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 4,
+        },
+    ))
+    .unwrap();
+
+    // Unseal first so we can verify canary enforcement while Unsealed.
+    block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    block_on(seal.submit_unseal_share(init.shares[1].clone())).unwrap();
+    let gen1 = seal.metadata().unwrap();
+
+    // Non-advancing generation (equal and lower) rejected.
+    let mut same_gen = valid_rekey.metadata.clone();
+    same_gen.generation = gen1.generation;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(same_gen)),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let mut zero_gen = valid_rekey.metadata.clone();
+    zero_gen.generation = 0;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(zero_gen)),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // Invalid threshold (0 or > shares) rejected.
+    let mut zero_thresh = valid_rekey.metadata.clone();
+    zero_thresh.threshold = 0;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(zero_thresh)),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let mut too_high_thresh = valid_rekey.metadata.clone();
+    too_high_thresh.threshold = too_high_thresh.shares + 1;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(too_high_thresh)),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // Missing wrapped_rk or wrapped_rk_nonce rejected.
+    let mut no_wrapped_rk = valid_rekey.metadata.clone();
+    no_wrapped_rk.wrapped_rk = None;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(no_wrapped_rk)),
+        Err(CoreError::InvalidInput(_))
+    ));
+    let mut no_nonce = valid_rekey.metadata.clone();
+    no_nonce.wrapped_rk_nonce = None;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(no_nonce)),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // Wrong canary while Unsealed rejected without mutating metadata.
+    let mut bad_canary = valid_rekey.metadata.clone();
+    bad_canary.canary_ciphertext[0] ^= 0xFF;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(bad_canary)),
+        Err(CoreError::CanaryMismatch)
+    ));
+    assert_eq!(seal.metadata(), Some(gen1.clone()));
+
+    // Sealed mode also rejects invalid metadata without clearing pending shares.
+    block_on(seal.seal()).unwrap();
+    assert_eq!(
+        block_on(seal.submit_unseal_share(init.shares[0].clone()))
+            .unwrap()
+            .progress,
+        1
+    );
+    let mut bad_sealed = valid_rekey.metadata.clone();
+    bad_sealed.generation = gen1.generation;
+    assert!(matches!(
+        block_on(seal.commit_rekey_metadata(bad_sealed)),
+        Err(CoreError::InvalidInput(_))
+    ));
+    assert_eq!(seal.metadata(), Some(gen1));
+    assert_eq!(seal.progress(), 1);
+
+    // Valid metadata commits cleanly and clears pending shares.
+    block_on(seal.commit_rekey_metadata(valid_rekey.metadata.clone())).unwrap();
+    assert_eq!(seal.metadata(), Some(valid_rekey.metadata));
+    assert_eq!(seal.progress(), 0);
+}
+
+#[test]
 fn shamir_seal_legacy_wrapped_rk_none_unseals_and_rekeys_to_gen2() {
     use aes_gcm::aead::{Aead, KeyInit};
     use aes_gcm::{Aes256Gcm, Nonce};

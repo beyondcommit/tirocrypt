@@ -50,12 +50,14 @@ struct ChainState {
     pending_prev_hash: [u8; 32],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_event_base(
     node_id: &str,
     boot_id: &str,
     seq: u64,
     timestamp: DateTime<Utc>,
     draft: AuditEventDraft,
+    details: Option<serde_json::Value>,
     chain_status: ChainStatus,
     prev_hash: [u8; 32],
 ) -> AuditEvent {
@@ -76,7 +78,7 @@ fn build_event_base(
         error_code: draft.error_code,
         aad_sha256: draft.aad_sha256,
         client_addr: draft.client_addr,
-        details: None,
+        details,
         chain_status,
         prev_hash: encode_hex_32(&prev_hash),
         event_hash: String::new(),
@@ -163,7 +165,29 @@ impl AuditChainCoordinator {
     /// Sequence and `prev_hash` state advance only after [`AuditSink::record`] succeeds,
     /// keeping the hash chain contiguous across transient sink failures.
     pub async fn record(&self, draft: AuditEventDraft) -> Result<AuditEvent, CoreError> {
-        self.record_inner(None, draft).await
+        self.record_inner(None, draft, None).await
+    }
+
+    /// Hashes, signs (when unsealed), and persists an audit event with optional non-null JSON details.
+    ///
+    /// `Some(serde_json::Value::Null)` is normalized to `None` so canonical v0.1 omission
+    /// rules remain uniform across sinks.
+    pub async fn record_with_details(
+        &self,
+        draft: AuditEventDraft,
+        details: Option<serde_json::Value>,
+    ) -> Result<AuditEvent, CoreError> {
+        let normalized_details = match details {
+            Some(serde_json::Value::Null) | None => None,
+            Some(val) => Some(val),
+        };
+        self.record_inner(None, draft, normalized_details).await
+    }
+
+    /// Reopens underlying audit sink handles/transports while serialized with chain writes.
+    pub async fn reopen_sinks(&self) -> Result<(), CoreError> {
+        let _state = self.state.lock().await;
+        self.sink.reopen().await
     }
 
     /// Records an audit event using a keypair already detached during fail-safe seal.
@@ -172,13 +196,14 @@ impl AuditChainCoordinator {
         detached_keypair: Option<&AuditKeypair>,
         draft: AuditEventDraft,
     ) -> Result<AuditEvent, CoreError> {
-        self.record_inner(detached_keypair, draft).await
+        self.record_inner(detached_keypair, draft, None).await
     }
 
     async fn record_inner(
         &self,
         detached_keypair: Option<&AuditKeypair>,
         draft: AuditEventDraft,
+        details: Option<serde_json::Value>,
     ) -> Result<AuditEvent, CoreError> {
         let mut state = self.state.lock().await;
         let timestamp = truncate_to_micros(self.clock.now());
@@ -198,6 +223,7 @@ impl AuditChainCoordinator {
                     seq,
                     timestamp,
                     draft,
+                    details,
                     ChainStatus::Signed,
                     prev_hash,
                 );
@@ -220,6 +246,7 @@ impl AuditChainCoordinator {
                     seq,
                     timestamp,
                     draft,
+                    details,
                     ChainStatus::UnsealedPending,
                     prev_hash,
                 );

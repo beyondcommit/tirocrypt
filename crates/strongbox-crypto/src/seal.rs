@@ -32,6 +32,28 @@ fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), CoreError> 
     Ok(())
 }
 
+fn validate_rekey_metadata(
+    current: &SealMetadata,
+    metadata: &SealMetadata,
+) -> Result<(), CoreError> {
+    if metadata.generation <= current.generation {
+        return Err(CoreError::InvalidInput(
+            "rekey metadata generation must be greater than current generation".into(),
+        ));
+    }
+    if metadata.threshold == 0 || metadata.threshold > metadata.shares {
+        return Err(CoreError::InvalidInput(
+            "rekey metadata threshold must satisfy 1 <= threshold <= shares".into(),
+        ));
+    }
+    if metadata.wrapped_rk.is_none() || metadata.wrapped_rk_nonce.is_none() {
+        return Err(CoreError::InvalidInput(
+            "rekey metadata must include wrapped_rk and wrapped_rk_nonce".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn encrypt_canary(root_key: &SecretBytes) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
     let canary_key = kdf::derive_seal_canary_key(root_key)?;
     let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes())
@@ -408,13 +430,17 @@ impl Seal for ShamirSeal {
                 metadata: current,
                 pending_shares,
             } => {
+                validate_rekey_metadata(current, &metadata)?;
                 *current = metadata;
                 pending_shares.clear();
                 Ok(())
             }
             SealPhase::Unsealed {
-                metadata: current, ..
+                metadata: current,
+                root_key,
             } => {
+                validate_rekey_metadata(current, &metadata)?;
+                Self::verify_canary(root_key, &metadata)?;
                 *current = metadata;
                 Ok(())
             }

@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::audit_chain::{AuditChainCoordinator, AuditEventDraft};
 use crate::cache::KeyCache;
+use crate::metrics::VaultMetrics;
 
 /// Coordinates automatic DEK version rotation and expired `PendingDeletion` purges.
 #[derive(Clone)]
@@ -26,6 +27,7 @@ pub struct RotationScheduler {
     cache: Arc<KeyCache>,
     audit_chain: Arc<AuditChainCoordinator>,
     clock: Arc<dyn Clock>,
+    metrics: Option<Arc<VaultMetrics>>,
     poll_interval: StdDuration,
 }
 
@@ -45,14 +47,33 @@ impl RotationScheduler {
             cache,
             audit_chain,
             clock,
+            metrics: None,
             poll_interval: StdDuration::from_secs(poll_secs.max(1)),
         }
+    }
+
+    /// Attaches a [`VaultMetrics`] registry for rotation outcome counters.
+    pub fn with_metrics(mut self, metrics: Arc<VaultMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Runs a single automatic-rotation sweep and returns how many keys rotated.
     ///
     /// Returns `Ok(0)` while the node is `Sealed` or `Uninitialized`.
     pub async fn tick_once(&self) -> Result<usize, CoreError> {
+        match self.tick_once_inner().await {
+            Ok(rotated) => Ok(rotated),
+            Err(err) => {
+                if let Some(m) = &self.metrics {
+                    m.record_rotation(false);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn tick_once_inner(&self) -> Result<usize, CoreError> {
         let cache_epoch = self.cache.epoch();
         let root_key = match self.seal.root_key().await {
             Ok(rk) => rk,
@@ -159,6 +180,9 @@ impl RotationScheduler {
                         client_addr: None,
                     })
                     .await?;
+                if let Some(m) = &self.metrics {
+                    m.record_rotation(true);
+                }
                 rotated += 1;
             }
         }

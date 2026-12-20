@@ -1,6 +1,6 @@
 //! High-level Strongbox orchestration service (`VaultService`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -8,18 +8,20 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt;
 use rand_core::{OsRng, RngCore};
 use strongbox_auth::{generate_token_string, PolicyEngine};
+use strongbox_core::secret::ct_eq;
 use strongbox_core::types::DEFAULT_NAMESPACE;
 use strongbox_core::{
     validate_key_spec_name, validate_namespace_name, Action, AuditOutcome, AuditPage, AuditQuery,
-    AuditSink, CipherEngine, CipherInput, CipherUsage, CipherAlgorithm, Clock, CoreError, Effect,
-    InvalidationEvent, KeySpec, KeyState, KeyUsageFlags, KeyVersion, Namespace, Policy,
-    PolicyBinding, PolicyRule, Principal, RotationPolicy, Seal, SealInitConfig, SealMetadata,
-    SealState, SecretBytes, ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType,
-    UnsealProgress, VersionState,
+    AuditSink, AuthMethod, CipherAlgorithm, CipherEngine, CipherInput, CipherUsage, Clock,
+    CoreError, Effect, InvalidationEvent, KeySpec, KeyState, KeyUsageFlags, KeyVersion,
+    KeyVersionMetadata, Namespace, Page, Pagination, Policy, PolicyBinding, PolicyRule, Principal,
+    RekeyStatus, RotationPolicy, Seal, SealInitConfig, SealMetadata, SealState, SecretBytes,
+    ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType, UnsealProgress,
+    VersionState,
 };
 use strongbox_crypto::{
-    derive_namespace_kek, derive_token_hash_key, hash_token, unwrap_dek, wrap_dek, AuditKeypair,
-    CipherRegistry, DEK_LEN,
+    derive_namespace_kek, derive_token_hash_key, encode_hex_32, hash_token, unwrap_dek, wrap_dek,
+    AuditKeypair, CipherRegistry, DEK_LEN,
 };
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -29,6 +31,7 @@ use zeroize::Zeroizing;
 use crate::audit_chain::{sha256_hex, AuditChainCoordinator, AuditEventDraft};
 use crate::cache::KeyCache;
 use crate::config::ServiceConfig;
+use crate::metrics::VaultMetrics;
 use crate::scheduler::RotationScheduler;
 
 const MAX_MANUAL_ROTATE_RETRIES: usize = 5;
@@ -36,6 +39,8 @@ const INVALIDATION_RECONNECT_DELAY_SECS: u64 = 1;
 const DEFAULT_AUDIT_QUERY_LIMIT: u64 = 100;
 const MAX_AUDIT_QUERY_LIMIT: u64 = 1_000;
 const DATA_KEY_LEN: usize = 32;
+const REKEY_SHARE_LEN: usize = 33;
+const REKEY_NONCE_LEN: usize = 32;
 
 const ALL_ACTIONS: &[Action] = &[
     Action::Encrypt,
@@ -80,6 +85,46 @@ pub struct SealStatusResponse {
     pub seal_type: String,
     pub threshold: Option<u8>,
     pub shares: Option<u8>,
+    pub progress: u8,
+    pub generation: u32,
+}
+
+/// Parameters for starting a quorum-authorized Shamir seal rekey session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RekeyInitRequest {
+    pub new_shares: u8,
+    pub new_threshold: u8,
+}
+
+/// Response returned when a rekey session is initialized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RekeyInitResponse {
+    pub nonce: String,
+    pub status: RekeyStatus,
+}
+
+/// Submission of a single existing Shamir share toward an active rekey session.
+#[derive(Clone)]
+pub struct RekeyUpdateRequest {
+    pub nonce: String,
+    pub share: SecretBytes,
+}
+
+impl std::fmt::Debug for RekeyUpdateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RekeyUpdateRequest")
+            .field("nonce", &"[REDACTED]")
+            .field("share", &self.share)
+            .finish()
+    }
+}
+
+/// Result of submitting a share toward an active rekey session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RekeyUpdateResponse {
+    pub complete: bool,
+    pub status: RekeyStatus,
+    pub shares: Option<Vec<SecretBytes>>,
 }
 
 /// Parameters for one-time cluster initialization.
@@ -529,6 +574,56 @@ fn base_ctx_draft(
     }
 }
 
+fn paginate_vec<T>(items: Vec<T>, pagination: Pagination) -> Page<T> {
+    let p = pagination.normalized();
+    let total = items.len() as u64;
+    let offset = usize::try_from(p.offset).unwrap_or(usize::MAX);
+    let limit = usize::try_from(p.limit).unwrap_or(usize::MAX);
+    let page_items: Vec<T> = items.into_iter().skip(offset).take(limit).collect();
+    let end = p.offset.saturating_add(page_items.len() as u64);
+    let next_offset = (end < total).then_some(end);
+    Page {
+        items: page_items,
+        total,
+        next_offset,
+    }
+}
+
+fn is_auditable_crypto_error(err: &CoreError) -> Option<AuditOutcome> {
+    match err {
+        CoreError::KeyDisabled
+        | CoreError::KeyPendingDeletion
+        | CoreError::KeyVersionTooOld { .. } => Some(AuditOutcome::Denied),
+        CoreError::CryptoError(_)
+        | CoreError::AadRequired
+        | CoreError::PayloadTooLarge { .. }
+        | CoreError::InvalidInput(_) => Some(AuditOutcome::Error),
+        _ => None,
+    }
+}
+
+struct RekeySession {
+    nonce: SecretBytes,
+    new_shares: u8,
+    new_threshold: u8,
+    required_threshold: u8,
+    expected_generation: u32,
+    pending_shares: BTreeMap<u8, SecretBytes>,
+}
+
+impl RekeySession {
+    fn clear_and_zeroize(&mut self) {
+        self.pending_shares.clear();
+    }
+}
+
+fn clear_rekey_session(slot: &mut Option<RekeySession>) {
+    if let Some(mut session) = slot.take() {
+        session.clear_and_zeroize();
+        drop(session);
+    }
+}
+
 /// Core orchestration service coordinating seal, storage, ciphers, RBAC, cache, and audit.
 pub struct VaultService {
     config: ServiceConfig,
@@ -537,9 +632,10 @@ pub struct VaultService {
     ciphers: Arc<CipherRegistry>,
     audit_sink: Arc<dyn AuditSink>,
     clock: Arc<dyn Clock>,
+    metrics: Arc<VaultMetrics>,
     cache: Arc<KeyCache>,
     audit_chain: Arc<AuditChainCoordinator>,
-    lifecycle_lock: Mutex<()>,
+    lifecycle_lock: Mutex<Option<RekeySession>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -553,10 +649,12 @@ impl VaultService {
         audit_sink: Arc<dyn AuditSink>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let cache = Arc::new(KeyCache::new(
+        let metrics = Arc::new(VaultMetrics::new());
+        let cache = Arc::new(KeyCache::with_metrics(
             config.cache_ttl_secs,
             config.cache_max_entries,
             clock.clone(),
+            metrics.clone(),
         ));
         let boot_id = Uuid::now_v7().to_string();
         let audit_chain = Arc::new(AuditChainCoordinator::new(
@@ -574,9 +672,10 @@ impl VaultService {
             ciphers,
             audit_sink,
             clock,
+            metrics,
             cache,
             audit_chain,
-            lifecycle_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(None),
             shutdown_tx,
         }
     }
@@ -584,6 +683,49 @@ impl VaultService {
     /// Returns a reference to the service configuration.
     pub fn config(&self) -> &ServiceConfig {
         &self.config
+    }
+
+    /// Returns a shared handle to the Prometheus metrics registry.
+    pub fn metrics(&self) -> Arc<VaultMetrics> {
+        self.metrics.clone()
+    }
+
+    /// Reopens underlying audit sink handles/transports (e.g. after `SIGHUP` log rotation).
+    pub async fn reopen_audit_sinks(&self) -> Result<(), CoreError> {
+        self.audit_chain.reopen_sinks().await
+    }
+
+    /// Records a failed authentication attempt in both audit log and metrics without raw secrets.
+    pub async fn record_auth_failure(
+        &self,
+        method_hint: Option<AuthMethod>,
+        request_id: String,
+        client_addr: Option<String>,
+        error_code: &str,
+    ) -> Result<(), CoreError> {
+        let method_label = match method_hint {
+            Some(AuthMethod::ScopedToken) => "token",
+            Some(AuthMethod::OidcJwt) => "oidc",
+            Some(AuthMethod::Mtls) => "mtls",
+            None => "unknown",
+        };
+        self.metrics.record_auth_failure(method_label);
+        self.audit_chain
+            .record(AuditEventDraft {
+                request_id,
+                namespace_id: None,
+                principal_id: None,
+                auth_method: method_hint,
+                action: "auth.failed".into(),
+                resource_key_spec: None,
+                resource_key_version: None,
+                outcome: AuditOutcome::Denied,
+                error_code: Some(error_code.to_string()),
+                aad_sha256: None,
+                client_addr,
+            })
+            .await?;
+        Ok(())
     }
 
     /// Returns a reference to the bounded metadata and key cache.
@@ -596,7 +738,7 @@ impl VaultService {
         &self.audit_chain
     }
 
-    /// Builds a [`RotationScheduler`] bound to this service's ports and cache.
+    /// Builds a [`RotationScheduler`] bound to this service's ports, cache, and metrics.
     pub fn scheduler(&self) -> RotationScheduler {
         RotationScheduler::new(
             self.storage.clone(),
@@ -606,6 +748,7 @@ impl VaultService {
             self.clock.clone(),
             self.config.scheduler_poll_secs,
         )
+        .with_metrics(self.metrics.clone())
     }
 
     /// Signals background invalidation and scheduler tasks to stop.
@@ -712,10 +855,13 @@ impl VaultService {
         }
     }
 
-    /// Returns seal type, lifecycle state, and Shamir parameters when initialized.
+    /// Returns seal type, lifecycle state, progress, generation, and Shamir parameters when initialized.
     pub async fn seal_status(&self) -> SealStatusResponse {
         let state = self.seal.state().await;
-        let meta = self.storage.get_seal_metadata().await.ok().flatten();
+        let meta = match self.seal.metadata() {
+            Some(m) => Some(m),
+            None => self.storage.get_seal_metadata().await.ok().flatten(),
+        };
         SealStatusResponse {
             state,
             seal_type: meta
@@ -723,6 +869,8 @@ impl VaultService {
                 .map_or_else(|| self.seal.seal_type().to_string(), |m| m.seal_type.clone()),
             threshold: meta.as_ref().map(|m| m.threshold),
             shares: meta.as_ref().map(|m| m.shares),
+            progress: self.seal.progress(),
+            generation: meta.as_ref().map_or(0, |m| m.generation),
         }
     }
 
@@ -974,13 +1122,14 @@ impl VaultService {
     async fn perform_fail_safe_seal(
         &self,
         principal_id: Option<String>,
-        auth_method: Option<strongbox_core::AuthMethod>,
+        auth_method: Option<AuthMethod>,
         request_id: String,
         client_addr: Option<String>,
         action: &str,
     ) -> SealResponse {
         let detached_kp = {
-            let _lifecycle = self.lifecycle_lock.lock().await;
+            let mut rekey_session = self.lifecycle_lock.lock().await;
+            clear_rekey_session(&mut rekey_session);
             if let Err(err) = self.seal.seal().await {
                 tracing::error!(error = %err, "seal transition returned error during fail-safe seal");
             }
@@ -1025,6 +1174,333 @@ impl VaultService {
     }
 
     // -----------------------------------------------------------------------
+    // System Plane: Quorum Shamir Rekey
+    // -----------------------------------------------------------------------
+
+    /// Starts a zero-downtime quorum-authorized Shamir seal rekey session.
+    pub async fn rekey_init(
+        &self,
+        ctx: &RequestContext,
+        req: RekeyInitRequest,
+    ) -> Result<RekeyInitResponse, CoreError> {
+        self.ensure_unsealed().await?;
+        self.authorize_system(ctx, Action::SystemAdmin).await?;
+
+        if req.new_threshold == 0 || req.new_shares == 0 || req.new_threshold > req.new_shares {
+            return Err(CoreError::InvalidInput(
+                "new_threshold and new_shares must satisfy 1 <= new_threshold <= new_shares".into(),
+            ));
+        }
+
+        let (nonce, status) = {
+            let mut session_slot = self.lifecycle_lock.lock().await;
+            match self.seal.state().await {
+                SealState::Uninitialized => return Err(CoreError::Uninitialized),
+                SealState::Sealed => return Err(CoreError::Sealed),
+                SealState::Unsealed => {}
+            }
+            if session_slot.is_some() {
+                return Err(CoreError::Conflict("a rekey session is already active".into()));
+            }
+            let current_meta = self.current_seal_metadata().await?;
+
+            let mut raw_nonce = Zeroizing::new([0u8; REKEY_NONCE_LEN]);
+            OsRng.fill_bytes(raw_nonce.as_mut());
+            let nonce_str = encode_hex_32(&raw_nonce);
+            let status = RekeyStatus {
+                active: true,
+                progress: 0,
+                required_threshold: current_meta.threshold,
+                new_shares: req.new_shares,
+                new_threshold: req.new_threshold,
+                generation: current_meta.generation,
+            };
+            *session_slot = Some(RekeySession {
+                nonce: SecretBytes::from_slice(nonce_str.as_bytes()),
+                new_shares: req.new_shares,
+                new_threshold: req.new_threshold,
+                required_threshold: current_meta.threshold,
+                expected_generation: current_meta.generation,
+                pending_shares: BTreeMap::new(),
+            });
+            (nonce_str, status)
+        };
+
+        let details = serde_json::json!({
+            "generation": status.generation,
+            "new_shares": status.new_shares,
+            "new_threshold": status.new_threshold,
+        });
+        let draft = base_ctx_draft(ctx, None, "sys.rekey_init", AuditOutcome::Success);
+        if let Err(err) = self.audit_chain.record_with_details(draft, Some(details)).await {
+            let mut session_slot = self.lifecycle_lock.lock().await;
+            clear_rekey_session(&mut session_slot);
+            return Err(err);
+        }
+
+        Ok(RekeyInitResponse {
+            nonce,
+            status,
+        })
+    }
+
+    /// Returns progress metadata for the active rekey session (if any).
+    pub async fn rekey_status(&self) -> RekeyStatus {
+        let session_slot = self.lifecycle_lock.lock().await;
+        if let Some(session) = session_slot.as_ref() {
+            return RekeyStatus {
+                active: true,
+                progress: session.pending_shares.len() as u8,
+                required_threshold: session.required_threshold,
+                new_shares: session.new_shares,
+                new_threshold: session.new_threshold,
+                generation: session.expected_generation,
+            };
+        }
+        self.inactive_rekey_status().await
+    }
+
+    /// Cancels any active rekey session and zeroizes all pending shares.
+    pub async fn rekey_cancel(&self, ctx: &RequestContext) -> Result<RekeyStatus, CoreError> {
+        self.ensure_unsealed().await?;
+        self.authorize_system(ctx, Action::SystemAdmin).await?;
+
+        let status = {
+            let mut session_slot = self.lifecycle_lock.lock().await;
+            clear_rekey_session(&mut session_slot);
+            self.inactive_rekey_status().await
+        };
+
+        self.audit_ok(ctx, None, "sys.rekey_cancel", None, None, None)
+            .await?;
+        Ok(status)
+    }
+
+    /// Submits one existing Shamir share toward an active rekey session.
+    ///
+    /// Once `required_threshold` distinct valid shares are collected, a fresh seal key
+    /// generation is prepared, persisted with optimistic generation CAS, and committed
+    /// in memory ONLY after persistence succeeds.
+    pub async fn rekey_update(
+        &self,
+        req: RekeyUpdateRequest,
+    ) -> Result<RekeyUpdateResponse, CoreError> {
+        let mut session_slot = self.lifecycle_lock.lock().await;
+        match self.seal.state().await {
+            SealState::Uninitialized => {
+                clear_rekey_session(&mut session_slot);
+                return Err(CoreError::Uninitialized);
+            }
+            SealState::Sealed => {
+                clear_rekey_session(&mut session_slot);
+                return Err(CoreError::Sealed);
+            }
+            SealState::Unsealed => {}
+        }
+
+        let current_meta = self.current_seal_metadata().await?;
+        let Some(session) = session_slot.as_mut() else {
+            drop(session_slot);
+            let err = CoreError::InvalidInput("no active rekey session".into());
+            self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
+            return Err(err);
+        };
+
+        if !ct_eq(session.nonce.as_bytes(), req.nonce.as_bytes()) {
+            drop(session_slot);
+            let err = CoreError::InvalidInput("invalid rekey nonce".into());
+            self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
+            return Err(err);
+        }
+
+        let share_bytes = req.share.as_bytes();
+        if share_bytes.len() != REKEY_SHARE_LEN
+            || share_bytes[0] == 0
+            || share_bytes[0] > current_meta.shares
+        {
+            drop(session_slot);
+            let err = CoreError::InvalidShare;
+            self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
+            return Err(err);
+        }
+
+        let share_id = share_bytes[0];
+        session.pending_shares.entry(share_id).or_insert(req.share);
+
+        let progress = session.pending_shares.len() as u8;
+        if progress < session.required_threshold {
+            let status = RekeyStatus {
+                active: true,
+                progress,
+                required_threshold: session.required_threshold,
+                new_shares: session.new_shares,
+                new_threshold: session.new_threshold,
+                generation: session.expected_generation,
+            };
+            drop(session_slot);
+            self.audit_chain
+                .record(AuditEventDraft {
+                    request_id: Uuid::now_v7().to_string(),
+                    namespace_id: None,
+                    principal_id: None,
+                    auth_method: None,
+                    action: "sys.rekey_update".into(),
+                    resource_key_spec: None,
+                    resource_key_version: None,
+                    outcome: AuditOutcome::Success,
+                    error_code: None,
+                    aad_sha256: None,
+                    client_addr: None,
+                })
+                .await?;
+            return Ok(RekeyUpdateResponse {
+                complete: false,
+                status,
+                shares: None,
+            });
+        }
+
+        let collected: Vec<SecretBytes> = session.pending_shares.values().cloned().collect();
+        let expected_gen = session.expected_generation;
+        let new_config = SealInitConfig {
+            threshold: session.new_threshold,
+            shares: session.new_shares,
+        };
+
+        let mut prepared = match self.seal.prepare_rekey(&collected, new_config).await {
+            Ok(out) => out,
+            Err(err) => {
+                drop(collected);
+                clear_rekey_session(&mut session_slot);
+                drop(session_slot);
+                let outcome = match err {
+                    CoreError::InvalidShare | CoreError::CanaryMismatch => AuditOutcome::Denied,
+                    _ => AuditOutcome::Error,
+                };
+                self.audit_rekey_error(outcome, &err).await?;
+                return Err(err);
+            }
+        };
+        drop(collected);
+
+        if let Err(err) = self
+            .storage
+            .update_seal_metadata(expected_gen, &prepared.metadata)
+            .await
+        {
+            drop(prepared);
+            clear_rekey_session(&mut session_slot);
+            drop(session_slot);
+            self.audit_rekey_error(AuditOutcome::Error, &err).await?;
+            return Err(err);
+        }
+
+        if let Err(err) = self
+            .seal
+            .commit_rekey_metadata(prepared.metadata.clone())
+            .await
+        {
+            drop(prepared);
+            clear_rekey_session(&mut session_slot);
+            drop(session_slot);
+            self.audit_rekey_error(AuditOutcome::Error, &err).await?;
+            return Err(err);
+        }
+
+        // Zeroize session and transient bootstrap root key immediately after commit.
+        clear_rekey_session(&mut session_slot);
+        drop(session_slot);
+        let new_shares = std::mem::take(&mut prepared.shares);
+        let new_meta = prepared.metadata;
+        drop(prepared.bootstrap_root_key);
+
+        let details = serde_json::json!({
+            "generation": new_meta.generation,
+            "shares": new_meta.shares,
+            "threshold": new_meta.threshold,
+        });
+        self.audit_chain
+            .record_with_details(
+                AuditEventDraft {
+                    request_id: Uuid::now_v7().to_string(),
+                    namespace_id: None,
+                    principal_id: None,
+                    auth_method: None,
+                    action: "sys.rekey_complete".into(),
+                    resource_key_spec: None,
+                    resource_key_version: None,
+                    outcome: AuditOutcome::Success,
+                    error_code: None,
+                    aad_sha256: None,
+                    client_addr: None,
+                },
+                Some(details),
+            )
+            .await?;
+
+        Ok(RekeyUpdateResponse {
+            complete: true,
+            status: RekeyStatus {
+                active: false,
+                progress: 0,
+                required_threshold: new_meta.threshold,
+                new_shares: 0,
+                new_threshold: 0,
+                generation: new_meta.generation,
+            },
+            shares: Some(new_shares),
+        })
+    }
+
+    async fn current_seal_metadata(&self) -> Result<SealMetadata, CoreError> {
+        if let Some(meta) = self.seal.metadata() {
+            return Ok(meta);
+        }
+        self.storage
+            .get_seal_metadata()
+            .await?
+            .ok_or(CoreError::Uninitialized)
+    }
+
+    async fn inactive_rekey_status(&self) -> RekeyStatus {
+        let meta = match self.seal.metadata() {
+            Some(m) => Some(m),
+            None => self.storage.get_seal_metadata().await.ok().flatten(),
+        };
+        RekeyStatus {
+            active: false,
+            progress: 0,
+            required_threshold: meta.as_ref().map_or(0, |m| m.threshold),
+            new_shares: 0,
+            new_threshold: 0,
+            generation: meta.as_ref().map_or(0, |m| m.generation),
+        }
+    }
+
+    async fn audit_rekey_error(
+        &self,
+        outcome: AuditOutcome,
+        err: &CoreError,
+    ) -> Result<(), CoreError> {
+        self.audit_chain
+            .record(AuditEventDraft {
+                request_id: Uuid::now_v7().to_string(),
+                namespace_id: None,
+                principal_id: None,
+                auth_method: None,
+                action: "sys.rekey_update".into(),
+                resource_key_spec: None,
+                resource_key_version: None,
+                outcome,
+                error_code: Some(error_code(err).to_string()),
+                aad_sha256: None,
+                client_addr: None,
+            })
+            .await?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // Control Plane: Namespaces
     // -----------------------------------------------------------------------
 
@@ -1059,6 +1535,16 @@ impl VaultService {
         self.audit_ok(ctx, None, "namespace.list", None, None, None)
             .await?;
         Ok(namespaces)
+    }
+
+    /// Lists namespaces with normalized offset/limit pagination.
+    pub async fn list_namespaces_paged(
+        &self,
+        ctx: &RequestContext,
+        pagination: Pagination,
+    ) -> Result<Page<Namespace>, CoreError> {
+        let namespaces = self.list_namespaces(ctx).await?;
+        Ok(paginate_vec(namespaces, pagination))
     }
 
     /// Fetches a namespace by name.
@@ -1187,6 +1673,51 @@ impl VaultService {
         self.audit_ok(ctx, Some(ns.id), "key.list", None, None, None)
             .await?;
         Ok(specs)
+    }
+
+    /// Lists key specs in a namespace with normalized offset/limit pagination.
+    pub async fn list_key_specs_paged(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        pagination: Pagination,
+    ) -> Result<Page<KeySpec>, CoreError> {
+        let specs = self.list_key_specs(ctx, namespace).await?;
+        Ok(paginate_vec(specs, pagination))
+    }
+
+    /// Lists non-secret version metadata for a key spec (never exposes wrapped DEKs or nonces).
+    pub async fn list_key_versions(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        name: String,
+    ) -> Result<Vec<KeyVersionMetadata>, CoreError> {
+        self.ensure_unsealed().await?;
+        let ns = self.resolve_namespace(&namespace).await?;
+        self.authorize_namespace(ctx, &ns, &name, Action::KeyRead)
+            .await?;
+
+        let spec = self.get_key_spec_fresh(ns.id, &name).await?;
+        let versions = self.storage.list_key_versions(spec.id).await?;
+        let metadata: Vec<KeyVersionMetadata> = versions
+            .into_iter()
+            .map(|v| KeyVersionMetadata {
+                version: v.version,
+                state: v.state,
+                created_at: v.created_at,
+            })
+            .collect();
+        self.audit_ok(
+            ctx,
+            Some(ns.id),
+            "key.list_versions",
+            Some(&spec.name),
+            None,
+            None,
+        )
+        .await?;
+        Ok(metadata)
     }
 
     /// Updates mutable policy attributes of a [`KeySpec`].
@@ -1473,14 +2004,8 @@ impl VaultService {
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, "*", Action::PolicyAdmin)
             .await?;
-        if req
-            .rules
-            .iter()
-            .any(|r| r.actions.contains(&Action::SystemAdmin))
-        {
-            self.authorize_namespace(ctx, &ns, "*", Action::SystemAdmin)
-                .await?;
-        }
+        self.enforce_system_admin_escalation_guard(ctx, &ns, &req.rules)
+            .await?;
 
         if req.name.trim().is_empty() {
             return Err(CoreError::InvalidInput(
@@ -1508,6 +2033,48 @@ impl VaultService {
         Ok(policy)
     }
 
+    /// Updates a policy's rules in place while preserving its bindings.
+    pub async fn update_policy(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        name: String,
+        rules: Vec<PolicyRule>,
+    ) -> Result<Policy, CoreError> {
+        self.ensure_unsealed().await?;
+        let ns = self.resolve_namespace(&namespace).await?;
+        self.authorize_namespace(ctx, &ns, "*", Action::PolicyAdmin)
+            .await?;
+
+        let existing = self
+            .storage
+            .get_policy_by_name(ns.id, &name)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("policy {name}")))?;
+
+        // Guard both adding SystemAdmin and mutating an existing SystemAdmin policy.
+        self.enforce_system_admin_escalation_guard(ctx, &ns, &rules)
+            .await?;
+        self.enforce_system_admin_escalation_guard(ctx, &ns, &existing.rules)
+            .await?;
+
+        for rule in &rules {
+            validate_rule_pattern(&rule.key_spec_pattern)?;
+        }
+
+        let updated = Policy {
+            rules,
+            updated_at: self.clock.now(),
+            ..existing
+        };
+        self.storage.update_policy(&updated).await?;
+        self.cache.invalidate_namespace_policies(ns.id);
+
+        self.audit_ok(ctx, Some(ns.id), "policy.update", None, None, None)
+            .await?;
+        Ok(updated)
+    }
+
     /// Reads a namespace-scoped RBAC policy by name.
     pub async fn get_policy(
         &self,
@@ -1530,6 +2097,29 @@ impl VaultService {
         Ok(policy)
     }
 
+    /// Lists all bindings attached to a named policy within a namespace.
+    pub async fn list_policy_bindings(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        name: String,
+    ) -> Result<Vec<PolicyBinding>, CoreError> {
+        self.ensure_unsealed().await?;
+        let ns = self.resolve_namespace(&namespace).await?;
+        self.authorize_namespace(ctx, &ns, "*", Action::PolicyAdmin)
+            .await?;
+
+        let policy = self
+            .storage
+            .get_policy_by_name(ns.id, &name)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("policy {name}")))?;
+        let bindings = self.storage.list_bindings_for_policy(policy.id).await?;
+        self.audit_ok(ctx, Some(ns.id), "policy.list_bindings", None, None, None)
+            .await?;
+        Ok(bindings)
+    }
+
     /// Lists all RBAC policies in a namespace.
     pub async fn list_policies(
         &self,
@@ -1545,6 +2135,17 @@ impl VaultService {
         self.audit_ok(ctx, Some(ns.id), "policy.list", None, None, None)
             .await?;
         Ok(policies)
+    }
+
+    /// Lists RBAC policies in a namespace with normalized offset/limit pagination.
+    pub async fn list_policies_paged(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        pagination: Pagination,
+    ) -> Result<Page<Policy>, CoreError> {
+        let policies = self.list_policies(ctx, namespace).await?;
+        Ok(paginate_vec(policies, pagination))
     }
 
     /// Deletes a namespace-scoped RBAC policy and its bindings.
@@ -1702,7 +2303,14 @@ impl VaultService {
         };
         self.storage.create_token(&record).await?;
 
-        self.audit_ok(ctx, Some(ns.id), "token.create", None, None, None)
+        let details = serde_json::json!({
+            "target_token_id": record.id,
+            "policy_ids": record.policy_ids,
+            "ttl_secs": req.ttl_secs,
+        });
+        let draft = base_ctx_draft(ctx, Some(ns.id), "token.create", AuditOutcome::Success);
+        self.audit_chain
+            .record_with_details(draft, Some(details))
             .await?;
         Ok(CreateTokenResponse {
             token: raw_token,
@@ -1746,6 +2354,17 @@ impl VaultService {
         self.audit_ok(ctx, Some(ns.id), "token.list", None, None, None)
             .await?;
         Ok(tokens)
+    }
+
+    /// Lists service token metadata in a namespace with normalized offset/limit pagination.
+    pub async fn list_tokens_paged(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        pagination: Pagination,
+    ) -> Result<Page<ServiceTokenMetadata>, CoreError> {
+        let tokens = self.list_tokens(ctx, namespace).await?;
+        Ok(paginate_vec(tokens, pagination))
     }
 
     /// Queries audit events scoped to a namespace or cluster-wide (`SystemAdmin` only).
@@ -1806,25 +2425,46 @@ impl VaultService {
                 .await?;
             return Err(CoreError::PermissionDenied);
         }
-        check_key_state_for_encrypt(&spec)?;
-        check_aad_requirement(&spec, req.aad.as_deref())?;
-        self.check_payload_size(&spec, req.plaintext.len())?;
+        let result = async {
+            check_key_state_for_encrypt(&spec)?;
+            check_aad_requirement(&spec, req.aad.as_deref())?;
+            self.check_payload_size(&spec, req.plaintext.len())?;
 
-        let engine = self.ciphers.get(spec.algorithm)?;
-        let dek = self
-            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
-            .await?;
-        let out = engine.encrypt(&CipherInput {
-            namespace_id: ns.id,
-            key_spec_id: spec.id,
-            version: spec.current_version,
-            dek: &dek,
-            payload: req.plaintext.as_bytes(),
-            aad_or_tweak: req.aad.as_deref(),
-            usage: CipherUsage::Direct,
-            explicit_version: None,
-            params: &spec.algorithm_params,
-        })?;
+            let engine = self.ciphers.get(spec.algorithm)?;
+            let dek = self
+                .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
+                .await?;
+            let out = engine.encrypt(&CipherInput {
+                namespace_id: ns.id,
+                key_spec_id: spec.id,
+                version: spec.current_version,
+                dek: &dek,
+                payload: req.plaintext.as_bytes(),
+                aad_or_tweak: req.aad.as_deref(),
+                usage: CipherUsage::Direct,
+                explicit_version: None,
+                params: &spec.algorithm_params,
+            })?;
+            Ok::<_, CoreError>(out)
+        }
+        .await;
+
+        let out = match result {
+            Ok(out) => out,
+            Err(err) => {
+                self.audit_crypto_error(
+                    ctx,
+                    Some(ns.id),
+                    "data.encrypt",
+                    Some(&spec.name),
+                    Some(spec.current_version),
+                    req.aad.as_deref(),
+                    &err,
+                )
+                .await?;
+                return Err(err);
+            }
+        };
 
         self.audit_ok(
             ctx,
@@ -1854,47 +2494,70 @@ impl VaultService {
             .await?;
 
         let mut spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
-        let engine = self.ciphers.get(spec.algorithm)?;
-        let (target_version, inspected_usage) =
-            resolve_version_for_ciphertext(engine.as_ref(), &req.ciphertext, req.key_version)?;
+        let mut target_ver = req.key_version;
+        let result = async {
+            let engine = self.ciphers.get(spec.algorithm)?;
+            let (resolved_version, inspected_usage) =
+                resolve_version_for_ciphertext(engine.as_ref(), &req.ciphertext, req.key_version)?;
+            target_ver = Some(resolved_version);
 
-        if inspected_usage == Some(CipherUsage::DataKey) {
-            return Err(CoreError::InvalidInput(
-                "cannot decrypt DataKey envelope with decrypt; use decrypt_data_key".into(),
-            ));
-        }
+            if inspected_usage == Some(CipherUsage::DataKey) {
+                return Err(CoreError::InvalidInput(
+                    "cannot decrypt DataKey envelope with decrypt; use decrypt_data_key".into(),
+                ));
+            }
 
-        if target_version > spec.current_version {
-            spec = self.get_key_spec_fresh(ns.id, &req.key_spec).await?;
-        }
-        if !spec.allowed_ops.contains(KeyUsageFlags::DECRYPT) {
-            self.audit_denied(
-                ctx,
-                Some(ns.id),
-                "data.decrypt",
-                Some(&spec.name),
-                Some(target_version),
-            )
-            .await?;
-            return Err(CoreError::PermissionDenied);
-        }
-        check_key_state_for_decrypt(&spec)?;
-        check_aad_requirement(&spec, req.aad.as_deref())?;
+            if resolved_version > spec.current_version {
+                spec = self.get_key_spec_fresh(ns.id, &req.key_spec).await?;
+            }
+            if !spec.allowed_ops.contains(KeyUsageFlags::DECRYPT) {
+                self.audit_denied(
+                    ctx,
+                    Some(ns.id),
+                    "data.decrypt",
+                    Some(&spec.name),
+                    Some(resolved_version),
+                )
+                .await?;
+                return Err(CoreError::PermissionDenied);
+            }
+            check_key_state_for_decrypt(&spec)?;
+            check_aad_requirement(&spec, req.aad.as_deref())?;
 
-        let dek = self
-            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, target_version)
-            .await?;
-        let plaintext = engine.decrypt(&CipherInput {
-            namespace_id: ns.id,
-            key_spec_id: spec.id,
-            version: target_version,
-            dek: &dek,
-            payload: &req.ciphertext,
-            aad_or_tweak: req.aad.as_deref(),
-            usage: CipherUsage::Direct,
-            explicit_version: req.key_version,
-            params: &spec.algorithm_params,
-        })?;
+            let dek = self
+                .get_or_unwrap_dek(&root_key, cache_epoch, &spec, resolved_version)
+                .await?;
+            let plaintext = engine.decrypt(&CipherInput {
+                namespace_id: ns.id,
+                key_spec_id: spec.id,
+                version: resolved_version,
+                dek: &dek,
+                payload: &req.ciphertext,
+                aad_or_tweak: req.aad.as_deref(),
+                usage: CipherUsage::Direct,
+                explicit_version: req.key_version,
+                params: &spec.algorithm_params,
+            })?;
+            Ok::<_, CoreError>((plaintext, resolved_version))
+        }
+        .await;
+
+        let (plaintext, target_version) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.audit_crypto_error(
+                    ctx,
+                    Some(ns.id),
+                    "data.decrypt",
+                    Some(&spec.name),
+                    target_ver,
+                    req.aad.as_deref(),
+                    &err,
+                )
+                .await?;
+                return Err(err);
+            }
+        };
 
         self.audit_ok(
             ctx,
@@ -1930,62 +2593,99 @@ impl VaultService {
         }
 
         let mut spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
-        let engine = self.ciphers.get(spec.algorithm)?;
-        let (src_version, inspected_usage) =
-            resolve_version_for_ciphertext(engine.as_ref(), &req.ciphertext, req.key_version)?;
-        let usage = inspected_usage.unwrap_or(CipherUsage::Direct);
+        let mut action_name = "data.rewrap";
+        let mut target_ver = req.key_version;
+        let result = async {
+            let engine = self.ciphers.get(spec.algorithm)?;
+            let (src_version, inspected_usage) =
+                resolve_version_for_ciphertext(engine.as_ref(), &req.ciphertext, req.key_version)?;
+            target_ver = Some(src_version);
+            let usage = inspected_usage.unwrap_or(CipherUsage::Direct);
 
-        let (allowed, action_name) = match usage {
-            CipherUsage::Direct => (can_direct, "data.rewrap"),
-            CipherUsage::DataKey => (can_datakey, "datakey.rewrap"),
+            let (allowed, resolved_action) = match usage {
+                CipherUsage::Direct => (can_direct, "data.rewrap"),
+                CipherUsage::DataKey => (can_datakey, "datakey.rewrap"),
+            };
+            action_name = resolved_action;
+            if !allowed {
+                self.audit_denied(
+                    ctx,
+                    Some(ns.id),
+                    action_name,
+                    Some(&spec.name),
+                    Some(src_version),
+                )
+                .await?;
+                return Err(CoreError::PermissionDenied);
+            }
+
+            if src_version > spec.current_version {
+                spec = self.get_key_spec_fresh(ns.id, &req.key_spec).await?;
+            }
+            if !spec.allowed_ops.contains(KeyUsageFlags::REWRAP) {
+                self.audit_denied(
+                    ctx,
+                    Some(ns.id),
+                    action_name,
+                    Some(&spec.name),
+                    Some(src_version),
+                )
+                .await?;
+                return Err(CoreError::PermissionDenied);
+            }
+            check_key_state_for_encrypt(&spec)?;
+            check_aad_requirement(&spec, req.aad.as_deref())?;
+
+            let src_dek = self
+                .get_or_unwrap_dek(&root_key, cache_epoch, &spec, src_version)
+                .await?;
+            let plaintext = engine.decrypt(&CipherInput {
+                namespace_id: ns.id,
+                key_spec_id: spec.id,
+                version: src_version,
+                dek: &src_dek,
+                payload: &req.ciphertext,
+                aad_or_tweak: req.aad.as_deref(),
+                usage,
+                explicit_version: req.key_version,
+                params: &spec.algorithm_params,
+            })?;
+
+            let dst_dek = self
+                .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
+                .await?;
+            let out = engine.encrypt(&CipherInput {
+                namespace_id: ns.id,
+                key_spec_id: spec.id,
+                version: spec.current_version,
+                dek: &dst_dek,
+                payload: plaintext.as_bytes(),
+                aad_or_tweak: req.aad.as_deref(),
+                usage,
+                explicit_version: None,
+                params: &spec.algorithm_params,
+            })?;
+            drop(plaintext);
+            Ok::<_, CoreError>(out)
+        }
+        .await;
+
+        let out = match result {
+            Ok(out) => out,
+            Err(err) => {
+                self.audit_crypto_error(
+                    ctx,
+                    Some(ns.id),
+                    action_name,
+                    Some(&spec.name),
+                    target_ver,
+                    req.aad.as_deref(),
+                    &err,
+                )
+                .await?;
+                return Err(err);
+            }
         };
-        if !allowed {
-            self.audit_denied(ctx, Some(ns.id), action_name, Some(&spec.name), Some(src_version))
-                .await?;
-            return Err(CoreError::PermissionDenied);
-        }
-
-        if src_version > spec.current_version {
-            spec = self.get_key_spec_fresh(ns.id, &req.key_spec).await?;
-        }
-        if !spec.allowed_ops.contains(KeyUsageFlags::REWRAP) {
-            self.audit_denied(ctx, Some(ns.id), action_name, Some(&spec.name), Some(src_version))
-                .await?;
-            return Err(CoreError::PermissionDenied);
-        }
-        check_key_state_for_encrypt(&spec)?;
-        check_aad_requirement(&spec, req.aad.as_deref())?;
-
-        let src_dek = self
-            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, src_version)
-            .await?;
-        let plaintext = engine.decrypt(&CipherInput {
-            namespace_id: ns.id,
-            key_spec_id: spec.id,
-            version: src_version,
-            dek: &src_dek,
-            payload: &req.ciphertext,
-            aad_or_tweak: req.aad.as_deref(),
-            usage,
-            explicit_version: req.key_version,
-            params: &spec.algorithm_params,
-        })?;
-
-        let dst_dek = self
-            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
-            .await?;
-        let out = engine.encrypt(&CipherInput {
-            namespace_id: ns.id,
-            key_spec_id: spec.id,
-            version: spec.current_version,
-            dek: &dst_dek,
-            payload: plaintext.as_bytes(),
-            aad_or_tweak: req.aad.as_deref(),
-            usage,
-            explicit_version: None,
-            params: &spec.algorithm_params,
-        })?;
-        drop(plaintext);
 
         self.audit_ok(
             ctx,
@@ -2023,7 +2723,19 @@ impl VaultService {
                 .await?;
             return Err(CoreError::PermissionDenied);
         }
-        check_key_state_for_encrypt(&spec)?;
+        if let Err(err) = check_key_state_for_encrypt(&spec) {
+            self.audit_crypto_error(
+                ctx,
+                Some(ns.id),
+                "data.batch_encrypt",
+                Some(&spec.name),
+                Some(spec.current_version),
+                None,
+                &err,
+            )
+            .await?;
+            return Err(err);
+        }
 
         let engine = self.ciphers.get(spec.algorithm)?;
         let dek = self
@@ -2095,7 +2807,19 @@ impl VaultService {
                 .await?;
             return Err(CoreError::PermissionDenied);
         }
-        check_key_state_for_decrypt(&spec)?;
+        if let Err(err) = check_key_state_for_decrypt(&spec) {
+            self.audit_crypto_error(
+                ctx,
+                Some(ns.id),
+                "data.batch_decrypt",
+                Some(&spec.name),
+                None,
+                None,
+                &err,
+            )
+            .await?;
+            return Err(err);
+        }
         let engine = self.ciphers.get(spec.algorithm)?;
 
         let mut results = Vec::with_capacity(items.len());
@@ -2189,7 +2913,19 @@ impl VaultService {
                 .await?;
             return Err(CoreError::PermissionDenied);
         }
-        check_key_state_for_encrypt(&spec)?;
+        if let Err(err) = check_key_state_for_encrypt(&spec) {
+            self.audit_crypto_error(
+                ctx,
+                Some(ns.id),
+                "data.batch_rewrap",
+                Some(&spec.name),
+                Some(spec.current_version),
+                None,
+                &err,
+            )
+            .await?;
+            return Err(err);
+        }
         let engine = self.ciphers.get(spec.algorithm)?;
 
         let mut results = Vec::with_capacity(items.len());
@@ -2293,29 +3029,50 @@ impl VaultService {
                 .await?;
             return Err(CoreError::PermissionDenied);
         }
-        check_key_state_for_encrypt(&spec)?;
-        check_aad_requirement(&spec, req.aad.as_deref())?;
+        let result = async {
+            check_key_state_for_encrypt(&spec)?;
+            check_aad_requirement(&spec, req.aad.as_deref())?;
 
-        let engine = self.ciphers.get(spec.algorithm)?;
-        let dek = self
-            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
-            .await?;
+            let engine = self.ciphers.get(spec.algorithm)?;
+            let dek = self
+                .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
+                .await?;
 
-        let mut raw_data_key = Zeroizing::new([0u8; DATA_KEY_LEN]);
-        OsRng.fill_bytes(raw_data_key.as_mut());
-        let data_key = SecretBytes::from_slice(raw_data_key.as_slice());
+            let mut raw_data_key = Zeroizing::new([0u8; DATA_KEY_LEN]);
+            OsRng.fill_bytes(raw_data_key.as_mut());
+            let data_key = SecretBytes::from_slice(raw_data_key.as_slice());
 
-        let out = engine.encrypt(&CipherInput {
-            namespace_id: ns.id,
-            key_spec_id: spec.id,
-            version: spec.current_version,
-            dek: &dek,
-            payload: data_key.as_bytes(),
-            aad_or_tweak: req.aad.as_deref(),
-            usage: CipherUsage::DataKey,
-            explicit_version: None,
-            params: &spec.algorithm_params,
-        })?;
+            let out = engine.encrypt(&CipherInput {
+                namespace_id: ns.id,
+                key_spec_id: spec.id,
+                version: spec.current_version,
+                dek: &dek,
+                payload: data_key.as_bytes(),
+                aad_or_tweak: req.aad.as_deref(),
+                usage: CipherUsage::DataKey,
+                explicit_version: None,
+                params: &spec.algorithm_params,
+            })?;
+            Ok::<_, CoreError>((data_key, out))
+        }
+        .await;
+
+        let (data_key, out) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.audit_crypto_error(
+                    ctx,
+                    Some(ns.id),
+                    "datakey.generate",
+                    Some(&spec.name),
+                    Some(spec.current_version),
+                    req.aad.as_deref(),
+                    &err,
+                )
+                .await?;
+                return Err(err);
+            }
+        };
 
         self.audit_ok(
             ctx,
@@ -2346,47 +3103,70 @@ impl VaultService {
             .await?;
 
         let mut spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
-        let engine = self.ciphers.get(spec.algorithm)?;
-        let (target_version, inspected_usage) =
-            resolve_version_for_ciphertext(engine.as_ref(), &req.wrapped_key, req.key_version)?;
+        let mut target_ver = req.key_version;
+        let result = async {
+            let engine = self.ciphers.get(spec.algorithm)?;
+            let (resolved_version, inspected_usage) =
+                resolve_version_for_ciphertext(engine.as_ref(), &req.wrapped_key, req.key_version)?;
+            target_ver = Some(resolved_version);
 
-        if inspected_usage == Some(CipherUsage::Direct) {
-            return Err(CoreError::InvalidInput(
-                "cannot unwrap Direct ciphertext with decrypt_data_key; use decrypt".into(),
-            ));
-        }
+            if inspected_usage == Some(CipherUsage::Direct) {
+                return Err(CoreError::InvalidInput(
+                    "cannot unwrap Direct ciphertext with decrypt_data_key; use decrypt".into(),
+                ));
+            }
 
-        if target_version > spec.current_version {
-            spec = self.get_key_spec_fresh(ns.id, &req.key_spec).await?;
-        }
-        if !spec.allowed_ops.contains(KeyUsageFlags::ENVELOPE) {
-            self.audit_denied(
-                ctx,
-                Some(ns.id),
-                "datakey.decrypt",
-                Some(&spec.name),
-                Some(target_version),
-            )
-            .await?;
-            return Err(CoreError::PermissionDenied);
-        }
-        check_key_state_for_decrypt(&spec)?;
-        check_aad_requirement(&spec, req.aad.as_deref())?;
+            if resolved_version > spec.current_version {
+                spec = self.get_key_spec_fresh(ns.id, &req.key_spec).await?;
+            }
+            if !spec.allowed_ops.contains(KeyUsageFlags::ENVELOPE) {
+                self.audit_denied(
+                    ctx,
+                    Some(ns.id),
+                    "datakey.decrypt",
+                    Some(&spec.name),
+                    Some(resolved_version),
+                )
+                .await?;
+                return Err(CoreError::PermissionDenied);
+            }
+            check_key_state_for_decrypt(&spec)?;
+            check_aad_requirement(&spec, req.aad.as_deref())?;
 
-        let dek = self
-            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, target_version)
-            .await?;
-        let plaintext = engine.decrypt(&CipherInput {
-            namespace_id: ns.id,
-            key_spec_id: spec.id,
-            version: target_version,
-            dek: &dek,
-            payload: &req.wrapped_key,
-            aad_or_tweak: req.aad.as_deref(),
-            usage: CipherUsage::DataKey,
-            explicit_version: req.key_version,
-            params: &spec.algorithm_params,
-        })?;
+            let dek = self
+                .get_or_unwrap_dek(&root_key, cache_epoch, &spec, resolved_version)
+                .await?;
+            let plaintext = engine.decrypt(&CipherInput {
+                namespace_id: ns.id,
+                key_spec_id: spec.id,
+                version: resolved_version,
+                dek: &dek,
+                payload: &req.wrapped_key,
+                aad_or_tweak: req.aad.as_deref(),
+                usage: CipherUsage::DataKey,
+                explicit_version: req.key_version,
+                params: &spec.algorithm_params,
+            })?;
+            Ok::<_, CoreError>((plaintext, resolved_version))
+        }
+        .await;
+
+        let (plaintext, target_version) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.audit_crypto_error(
+                    ctx,
+                    Some(ns.id),
+                    "datakey.decrypt",
+                    Some(&spec.name),
+                    target_ver,
+                    req.aad.as_deref(),
+                    &err,
+                )
+                .await?;
+                return Err(err);
+            }
+        };
 
         self.audit_ok(
             ctx,
@@ -2775,6 +3555,45 @@ impl VaultService {
             }
         }
         Ok((can_direct, can_datakey))
+    }
+
+    async fn enforce_system_admin_escalation_guard(
+        &self,
+        ctx: &RequestContext,
+        ns: &Namespace,
+        rules: &[PolicyRule],
+    ) -> Result<(), CoreError> {
+        if rules
+            .iter()
+            .any(|r| r.actions.contains(&Action::SystemAdmin))
+        {
+            self.authorize_namespace(ctx, ns, "*", Action::SystemAdmin)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_crypto_error(
+        &self,
+        ctx: &RequestContext,
+        namespace_id: Option<Uuid>,
+        action: &str,
+        key_spec: Option<&str>,
+        key_version: Option<u32>,
+        aad: Option<&[u8]>,
+        err: &CoreError,
+    ) -> Result<(), CoreError> {
+        let Some(outcome) = is_auditable_crypto_error(err) else {
+            return Ok(());
+        };
+        let mut draft = base_ctx_draft(ctx, namespace_id, action, outcome);
+        draft.resource_key_spec = key_spec.map(str::to_string);
+        draft.resource_key_version = key_version;
+        draft.error_code = Some(error_code(err).to_string());
+        draft.aad_sha256 = aad_digest(aad);
+        self.audit_chain.record(draft).await?;
+        Ok(())
     }
 
     async fn audit_ok(

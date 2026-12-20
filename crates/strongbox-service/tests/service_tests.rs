@@ -8,8 +8,10 @@ use strongbox_audit::verify_events;
 use strongbox_auth::TokenAuthenticator;
 use strongbox_core::{
     Action, AuditEvent, AuditOutcome, AuditPage, AuditQuery, AuditSink, AuthMethod, AuthRequest,
-    Authenticator, ChainStatus, CipherAlgorithm, Clock, CoreError, Effect, KeyState, KeyUsageFlags,
-    PolicyRule, Principal, RotationPolicy, Seal, SealState, SecretBytes, StorageBackend,
+    Authenticator, BoxStream, ChainStatus, CipherAlgorithm, Clock, CoreError, Effect,
+    InvalidationEvent, KeySpec, KeyState, KeyUsageFlags, KeyVersion, Namespace, Pagination, Policy,
+    PolicyBinding, PolicyRule, Principal, PurgeCandidate, RotationCandidate, RotationPolicy, Seal,
+    SealMetadata, SealState, SecretBytes, ServiceTokenMetadata, ServiceTokenRecord, StorageBackend,
     SubjectType, VersionState,
 };
 use strongbox_crypto::{
@@ -18,8 +20,9 @@ use strongbox_crypto::{
 use strongbox_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
-    GenerateDataKeyRequest, InitRequest, KeyCache, RequestContext, RewrapRequest, ServiceConfig,
-    UpdateKeySpecPolicyRequest, VaultService,
+    GenerateDataKeyRequest, InitRequest, KeyCache, RekeyInitRequest, RekeyUpdateRequest,
+    RequestContext, RewrapRequest, ServiceConfig, UpdateKeySpecPolicyRequest, VaultMetrics,
+    VaultService,
 };
 use strongbox_storage::InMemoryStorage;
 use uuid::Uuid;
@@ -2384,4 +2387,1120 @@ async fn extreme_rotation_interval_and_bootstrap_ttl_return_invalid_input_withou
         CoreError::InvalidInput(_)
     ));
     assert_eq!(seal.state().await, SealState::Uninitialized);
+}
+
+struct ConflictRekeyStorage {
+    inner: Arc<InMemoryStorage>,
+    fail_rekey_update: AtomicBool,
+}
+
+#[async_trait]
+impl StorageBackend for ConflictRekeyStorage {
+    async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
+        self.inner.get_seal_metadata().await
+    }
+    async fn save_seal_metadata(&self, metadata: &SealMetadata) -> Result<(), CoreError> {
+        self.inner.save_seal_metadata(metadata).await
+    }
+    async fn update_seal_metadata(
+        &self,
+        expected_generation: u32,
+        metadata: &SealMetadata,
+    ) -> Result<(), CoreError> {
+        if self.fail_rekey_update.load(Ordering::SeqCst) {
+            return Err(CoreError::Conflict("stale generation CAS".into()));
+        }
+        self.inner
+            .update_seal_metadata(expected_generation, metadata)
+            .await
+    }
+    async fn create_namespace(&self, ns: &Namespace) -> Result<(), CoreError> {
+        self.inner.create_namespace(ns).await
+    }
+    async fn get_namespace_by_name(&self, name: &str) -> Result<Option<Namespace>, CoreError> {
+        self.inner.get_namespace_by_name(name).await
+    }
+    async fn get_namespace_by_id(&self, id: Uuid) -> Result<Option<Namespace>, CoreError> {
+        self.inner.get_namespace_by_id(id).await
+    }
+    async fn list_namespaces(&self) -> Result<Vec<Namespace>, CoreError> {
+        self.inner.list_namespaces().await
+    }
+    async fn create_key_spec(
+        &self,
+        spec: &KeySpec,
+        initial_version: &KeyVersion,
+    ) -> Result<(), CoreError> {
+        self.inner.create_key_spec(spec, initial_version).await
+    }
+    async fn get_key_spec_by_name(
+        &self,
+        namespace_id: Uuid,
+        name: &str,
+    ) -> Result<Option<KeySpec>, CoreError> {
+        self.inner.get_key_spec_by_name(namespace_id, name).await
+    }
+    async fn get_key_spec_by_id(&self, id: Uuid) -> Result<Option<KeySpec>, CoreError> {
+        self.inner.get_key_spec_by_id(id).await
+    }
+    async fn list_key_specs(&self, namespace_id: Uuid) -> Result<Vec<KeySpec>, CoreError> {
+        self.inner.list_key_specs(namespace_id).await
+    }
+    async fn update_key_spec(&self, spec: &KeySpec) -> Result<(), CoreError> {
+        self.inner.update_key_spec(spec).await
+    }
+    async fn get_key_version(
+        &self,
+        key_spec_id: Uuid,
+        version: u32,
+    ) -> Result<Option<KeyVersion>, CoreError> {
+        self.inner.get_key_version(key_spec_id, version).await
+    }
+    async fn list_key_versions(&self, key_spec_id: Uuid) -> Result<Vec<KeyVersion>, CoreError> {
+        self.inner.list_key_versions(key_spec_id).await
+    }
+    async fn list_due_rotations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<RotationCandidate>, CoreError> {
+        self.inner.list_due_rotations(now).await
+    }
+    async fn try_rotate_key_spec(
+        &self,
+        key_spec_id: Uuid,
+        expected_current_version: u32,
+        require_due_at: Option<DateTime<Utc>>,
+        new_version: KeyVersion,
+        next_rotation_at: Option<DateTime<Utc>>,
+    ) -> Result<Option<KeySpec>, CoreError> {
+        self.inner
+            .try_rotate_key_spec(
+                key_spec_id,
+                expected_current_version,
+                require_due_at,
+                new_version,
+                next_rotation_at,
+            )
+            .await
+    }
+    async fn list_due_purges(&self, now: DateTime<Utc>) -> Result<Vec<PurgeCandidate>, CoreError> {
+        self.inner.list_due_purges(now).await
+    }
+    async fn purge_key_spec(&self, key_spec_id: Uuid, now: DateTime<Utc>) -> Result<bool, CoreError> {
+        self.inner.purge_key_spec(key_spec_id, now).await
+    }
+    async fn purge_old_versions(
+        &self,
+        key_spec_id: Uuid,
+        below_version: u32,
+    ) -> Result<u64, CoreError> {
+        self.inner
+            .purge_old_versions(key_spec_id, below_version)
+            .await
+    }
+    async fn create_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        self.inner.create_policy(policy).await
+    }
+    async fn update_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        self.inner.update_policy(policy).await
+    }
+    async fn get_policy_by_name(
+        &self,
+        namespace_id: Uuid,
+        name: &str,
+    ) -> Result<Option<Policy>, CoreError> {
+        self.inner.get_policy_by_name(namespace_id, name).await
+    }
+    async fn get_policy_by_id(&self, id: Uuid) -> Result<Option<Policy>, CoreError> {
+        self.inner.get_policy_by_id(id).await
+    }
+    async fn list_policies(&self, namespace_id: Uuid) -> Result<Vec<Policy>, CoreError> {
+        self.inner.list_policies(namespace_id).await
+    }
+    async fn delete_policy(&self, namespace_id: Uuid, name: &str) -> Result<(), CoreError> {
+        self.inner.delete_policy(namespace_id, name).await
+    }
+    async fn create_policy_binding(&self, binding: &PolicyBinding) -> Result<(), CoreError> {
+        self.inner.create_policy_binding(binding).await
+    }
+    async fn delete_policy_binding(
+        &self,
+        namespace_id: Uuid,
+        binding_id: Uuid,
+    ) -> Result<(), CoreError> {
+        self.inner
+            .delete_policy_binding(namespace_id, binding_id)
+            .await
+    }
+    async fn list_bindings_for_policy(
+        &self,
+        policy_id: Uuid,
+    ) -> Result<Vec<PolicyBinding>, CoreError> {
+        self.inner.list_bindings_for_policy(policy_id).await
+    }
+    async fn list_policies_for_principal(
+        &self,
+        namespace_id: Uuid,
+        subject_ids: &[String],
+    ) -> Result<Vec<Policy>, CoreError> {
+        self.inner
+            .list_policies_for_principal(namespace_id, subject_ids)
+            .await
+    }
+    async fn create_token(&self, token: &ServiceTokenRecord) -> Result<(), CoreError> {
+        self.inner.create_token(token).await
+    }
+    async fn get_token_by_hash(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<ServiceTokenRecord>, CoreError> {
+        self.inner.get_token_by_hash(hash).await
+    }
+    async fn get_token_by_id(
+        &self,
+        namespace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ServiceTokenRecord>, CoreError> {
+        self.inner.get_token_by_id(namespace_id, id).await
+    }
+    async fn revoke_token(
+        &self,
+        namespace_id: Uuid,
+        id: Uuid,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<bool, CoreError> {
+        self.inner.revoke_token(namespace_id, id, revoked_at).await
+    }
+    async fn list_tokens(&self, namespace_id: Uuid) -> Result<Vec<ServiceTokenMetadata>, CoreError> {
+        self.inner.list_tokens(namespace_id).await
+    }
+    async fn subscribe_invalidations(
+        &self,
+    ) -> Result<BoxStream<'static, InvalidationEvent>, CoreError> {
+        self.inner.subscribe_invalidations().await
+    }
+}
+
+#[tokio::test]
+async fn rekey_full_lifecycle_invalidates_old_shares_and_preserves_ciphertext() {
+    let h = make_harness();
+    let (old_shares, admin) = init_and_unseal(&h).await;
+    let pubkey = h.service.audit_pubkey().await.expect("audit pubkey");
+
+    let status0 = h.service.seal_status().await;
+    assert_eq!(status0.generation, 1);
+    assert_eq!(status0.progress, 2);
+
+    // Encrypt pre-rekey data.
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "r-ck"), default_key_req("default", "rk-key"))
+        .await
+        .unwrap();
+    let enc = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "r-enc"),
+            EncryptRequest {
+                namespace: "default".into(),
+                key_spec: "rk-key".into(),
+                plaintext: SecretBytes::from_slice(b"survives-rekey"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Init rekey (3 -> 2) -> (5 -> 3).
+    assert!(!h.service.rekey_status().await.active);
+    let init_r = h
+        .service
+        .rekey_init(
+            &ctx(admin.clone(), "r-rk-init"),
+            RekeyInitRequest {
+                new_shares: 5,
+                new_threshold: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(init_r.status.active);
+    assert_eq!(init_r.status.progress, 0);
+    assert_eq!(init_r.status.required_threshold, 2);
+    assert_eq!(init_r.status.new_shares, 5);
+    assert_eq!(init_r.status.new_threshold, 3);
+    assert_eq!(init_r.status.generation, 1);
+
+    // Duplicate init rejected while active.
+    assert!(matches!(
+        h.service
+            .rekey_init(
+                &ctx(admin.clone(), "r-rk-init2"),
+                RekeyInitRequest {
+                    new_shares: 4,
+                    new_threshold: 2,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+
+    // Partial share advances to 1.
+    let u1 = h
+        .service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce.clone(),
+            share: old_shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!u1.complete);
+    assert_eq!(u1.status.progress, 1);
+    assert!(u1.shares.is_none());
+
+    // Duplicate share does not advance progress.
+    let dup = h
+        .service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce.clone(),
+            share: old_shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!dup.complete);
+    assert_eq!(dup.status.progress, 1);
+
+    // Wrong nonce rejected.
+    assert!(matches!(
+        h.service
+            .rekey_update(RekeyUpdateRequest {
+                nonce: "wrong-nonce".into(),
+                share: old_shares[1].clone(),
+            })
+            .await
+            .unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+
+    // Cancel clears and zeroizes session.
+    let cancelled = h
+        .service
+        .rekey_cancel(&ctx(admin.clone(), "r-rk-cancel"))
+        .await
+        .unwrap();
+    assert!(!cancelled.active);
+    assert_eq!(cancelled.progress, 0);
+    assert!(matches!(
+        h.service
+            .rekey_update(RekeyUpdateRequest {
+                nonce: init_r.nonce.clone(),
+                share: old_shares[1].clone(),
+            })
+            .await
+            .unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+
+    // Bad share length rejected without crashing.
+    let init_r2 = h
+        .service
+        .rekey_init(
+            &ctx(admin.clone(), "r-rk-init3"),
+            RekeyInitRequest {
+                new_shares: 5,
+                new_threshold: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .rekey_update(RekeyUpdateRequest {
+                nonce: init_r2.nonce.clone(),
+                share: SecretBytes::from_slice(&[1, 2, 3]),
+            })
+            .await
+            .unwrap_err(),
+        CoreError::InvalidShare
+    );
+
+    // Out-of-range share ID rejected.
+    let mut bad_id = old_shares[0].as_bytes().to_vec();
+    bad_id[0] = 99;
+    assert_eq!(
+        h.service
+            .rekey_update(RekeyUpdateRequest {
+                nonce: init_r2.nonce.clone(),
+                share: SecretBytes::new(bad_id),
+            })
+            .await
+            .unwrap_err(),
+        CoreError::InvalidShare
+    );
+
+    // Complete rekey with two distinct old shares.
+    let u_a = h
+        .service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r2.nonce.clone(),
+            share: old_shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!u_a.complete);
+    let u_b = h
+        .service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r2.nonce.clone(),
+            share: old_shares[2].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(u_b.complete);
+    assert!(!u_b.status.active);
+    assert_eq!(u_b.status.generation, 2);
+    let new_shares = u_b.shares.expect("new shares returned once");
+    assert_eq!(new_shares.len(), 5);
+
+    // Seal status reflects generation 2.
+    assert_eq!(h.service.seal_status().await.generation, 2);
+    assert!(!h.service.rekey_status().await.active);
+
+    // Verify sys.rekey_complete audit details are safe and signed.
+    let events = h.audit.events();
+    let rekey_ev = events
+        .iter()
+        .find(|e| e.action == "sys.rekey_complete")
+        .expect("sys.rekey_complete event");
+    assert_eq!(rekey_ev.outcome, AuditOutcome::Success);
+    assert_eq!(
+        rekey_ev.details,
+        Some(serde_json::json!({
+            "generation": 2,
+            "shares": 5,
+            "threshold": 3,
+        }))
+    );
+    let signed: Vec<AuditEvent> = events
+        .into_iter()
+        .filter(|e| e.chain_status == ChainStatus::Signed)
+        .collect();
+    verify_events(&signed, &pubkey).expect("signed audit chain must verify");
+
+    // Re-seal: old shares MUST fail to unseal (new threshold is 3, so canary fails on 3rd share).
+    h.service.seal(&ctx(admin.clone(), "r-seal")).await.unwrap();
+    assert_eq!(h.service.seal_status().await.progress, 0);
+    assert!(h.service.unseal(old_shares[0].clone()).await.unwrap().sealed);
+    assert!(h.service.unseal(old_shares[1].clone()).await.unwrap().sealed);
+    assert_eq!(
+        h.service.unseal(old_shares[2].clone()).await.unwrap_err(),
+        CoreError::CanaryMismatch
+    );
+    assert_eq!(h.service.seal_status().await.state, SealState::Sealed);
+
+    // New shares unseal cleanly (3 of 5).
+    assert!(h.service.unseal(new_shares[0].clone()).await.unwrap().sealed);
+    assert!(h.service.unseal(new_shares[2].clone()).await.unwrap().sealed);
+    let done = h.service.unseal(new_shares[4].clone()).await.unwrap();
+    assert!(!done.sealed);
+    assert_eq!(h.service.seal_status().await.state, SealState::Unsealed);
+
+    // Pre-rekey ciphertext still decrypts cleanly.
+    let dec = h
+        .service
+        .decrypt(
+            &ctx(admin, "r-dec"),
+            DecryptRequest {
+                namespace: "default".into(),
+                key_spec: "rk-key".into(),
+                ciphertext: enc.ciphertext,
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec.plaintext.as_bytes(), b"survives-rekey");
+}
+
+#[tokio::test]
+async fn rekey_stale_generation_cas_conflict_leaves_seal_metadata_unchanged() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let storage = Arc::new(ConflictRekeyStorage {
+        inner,
+        fail_rekey_update: AtomicBool::new(true),
+    });
+    let seal = Arc::new(ShamirSeal::new_uninitialized());
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-cas".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit,
+        clock.clone(),
+    );
+    let auth = TokenAuthenticator::new(storage.clone(), seal.clone(), clock);
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    service.unseal(init.shares[0].clone()).await.unwrap();
+    service.unseal(init.shares[1].clone()).await.unwrap();
+    let admin = auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let meta_before = seal.metadata().unwrap();
+
+    let init_r = service
+        .rekey_init(
+            &ctx(admin.clone(), "r-cas-init"),
+            RekeyInitRequest {
+                new_shares: 4,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    let err = service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: init_r.nonce,
+            share: init.shares[1].clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+
+    // Session cleared, ShamirSeal metadata untouched, old shares still unseal.
+    assert!(!service.rekey_status().await.active);
+    assert_eq!(seal.metadata(), Some(meta_before));
+    service.seal(&ctx(admin, "r-cas-seal")).await.unwrap();
+    service.unseal(init.shares[0].clone()).await.unwrap();
+    let done = service.unseal(init.shares[2].clone()).await.unwrap();
+    assert!(!done.sealed);
+}
+
+#[tokio::test]
+async fn forensic_audit_emits_failed_crypto_ops_and_safe_token_create_details() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+    let pubkey = h.service.audit_pubkey().await.expect("audit pubkey");
+
+    let mut req = default_key_req("default", "forensic-key");
+    req.require_aad = true;
+    req.max_payload_bytes = 16;
+    let spec = h
+        .service
+        .create_key_spec(&ctx(admin.clone(), "r-fk"), req)
+        .await
+        .unwrap();
+
+    // Missing AAD on encrypt -> AuditOutcome::Error / AAD_REQUIRED.
+    assert_eq!(
+        h.service
+            .encrypt(
+                &ctx(admin.clone(), "r-enc-noaad"),
+                EncryptRequest {
+                    namespace: "default".into(),
+                    key_spec: "forensic-key".into(),
+                    plaintext: SecretBytes::from_slice(b"hi"),
+                    aad: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::AadRequired
+    );
+    // Payload too large -> AuditOutcome::Error / PAYLOAD_TOO_LARGE.
+    assert!(matches!(
+        h.service
+            .encrypt(
+                &ctx(admin.clone(), "r-enc-big"),
+                EncryptRequest {
+                    namespace: "default".into(),
+                    key_spec: "forensic-key".into(),
+                    plaintext: SecretBytes::from_slice(&[0u8; 32]),
+                    aad: Some(b"ctx".to_vec()),
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PayloadTooLarge { .. }
+    ));
+
+    // Valid encrypt then tampered decrypt with AAD -> CryptoError + aad_sha256.
+    let enc = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "r-enc-ok"),
+            EncryptRequest {
+                namespace: "default".into(),
+                key_spec: "forensic-key".into(),
+                plaintext: SecretBytes::from_slice(b"secret"),
+                aad: Some(b"tenant-a".to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+    let expected_aad_sha = encode_hex_32(&Sha256::digest(b"tenant-b").into());
+    assert!(matches!(
+        h.service
+            .decrypt(
+                &ctx(admin.clone(), "r-dec-badaad"),
+                DecryptRequest {
+                    namespace: "default".into(),
+                    key_spec: "forensic-key".into(),
+                    ciphertext: enc.ciphertext.clone(),
+                    aad: Some(b"tenant-b".to_vec()),
+                    key_version: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::CryptoError(_)
+    ));
+
+    // Wrong usage on decrypt_data_key -> InvalidInput.
+    assert!(matches!(
+        h.service
+            .decrypt_data_key(
+                &ctx(admin.clone(), "r-ddk-wrong"),
+                DecryptDataKeyRequest {
+                    namespace: "default".into(),
+                    key_spec: "forensic-key".into(),
+                    wrapped_key: enc.ciphertext.clone(),
+                    aad: Some(b"tenant-a".to_vec()),
+                    key_version: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+
+    // Disable key -> KeyDisabled audited as Denied.
+    h.service
+        .update_key_spec_policy(
+            &ctx(admin.clone(), "r-disable"),
+            UpdateKeySpecPolicyRequest {
+                namespace: "default".into(),
+                name: "forensic-key".into(),
+                allowed_ops: None,
+                min_decryption_version: None,
+                require_aad: None,
+                max_payload_bytes: None,
+                rotation_policy: None,
+                state: Some(KeyState::Disabled),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .generate_data_key(
+                &ctx(admin.clone(), "r-gdk-disabled"),
+                GenerateDataKeyRequest {
+                    namespace: "default".into(),
+                    key_spec: "forensic-key".into(),
+                    aad: Some(b"ctx".to_vec()),
+                    return_plaintext: true,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::KeyDisabled
+    );
+
+    // Fail-closed: if audit sink fails while recording a failed crypto op, return AuditUnavailable.
+    h.audit.set_fail(true);
+    assert!(matches!(
+        h.service
+            .rewrap(
+                &ctx(admin.clone(), "r-rw-auditfail"),
+                RewrapRequest {
+                    namespace: "default".into(),
+                    key_spec: "forensic-key".into(),
+                    ciphertext: enc.ciphertext,
+                    aad: Some(b"tenant-a".to_vec()),
+                    key_version: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::AuditUnavailable(_)
+    ));
+    h.audit.set_fail(false);
+
+    // Token creation emits safe details (no raw token).
+    let policy = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "r-pol"),
+            CreatePolicyRequest {
+                namespace: "default".into(),
+                name: "reader".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::KeyRead],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let tok = h
+        .service
+        .create_token(
+            &ctx(admin.clone(), "r-tok"),
+            CreateTokenRequest {
+                namespace: "default".into(),
+                name: "safe-tok".into(),
+                policy_ids: vec![policy.id],
+                ttl_secs: 7_200,
+            },
+        )
+        .await
+        .unwrap();
+    let raw_tok_str = std::str::from_utf8(tok.token.as_bytes()).unwrap();
+
+    // Auth failure helper emits auth.failed and increments metric.
+    h.service
+        .record_auth_failure(
+            Some(AuthMethod::ScopedToken),
+            "r-authfail".into(),
+            Some("10.0.0.5".into()),
+            "UNAUTHENTICATED",
+        )
+        .await
+        .unwrap();
+
+    let events = h.audit.events();
+    let by_req = |id: &str| events.iter().find(|e| e.request_id == id).unwrap();
+
+    let noaad = by_req("r-enc-noaad");
+    assert_eq!(noaad.outcome, AuditOutcome::Error);
+    assert_eq!(noaad.error_code.as_deref(), Some("AAD_REQUIRED"));
+    assert_eq!(noaad.namespace_id, Some(spec.namespace_id));
+    assert_eq!(noaad.resource_key_spec.as_deref(), Some("forensic-key"));
+
+    let big = by_req("r-enc-big");
+    assert_eq!(big.outcome, AuditOutcome::Error);
+    assert_eq!(big.error_code.as_deref(), Some("PAYLOAD_TOO_LARGE"));
+
+    let bad_aad = by_req("r-dec-badaad");
+    assert_eq!(bad_aad.outcome, AuditOutcome::Error);
+    assert_eq!(bad_aad.error_code.as_deref(), Some("CRYPTO_ERROR"));
+    assert_eq!(bad_aad.resource_key_version, Some(1));
+    assert_eq!(bad_aad.aad_sha256.as_deref(), Some(expected_aad_sha.as_str()));
+
+    let ddk_wrong = by_req("r-ddk-wrong");
+    assert_eq!(ddk_wrong.outcome, AuditOutcome::Error);
+    assert_eq!(ddk_wrong.error_code.as_deref(), Some("INVALID_INPUT"));
+
+    let gdk_dis = by_req("r-gdk-disabled");
+    assert_eq!(gdk_dis.outcome, AuditOutcome::Denied);
+    assert_eq!(gdk_dis.error_code.as_deref(), Some("KEY_DISABLED"));
+
+    let tok_ev = by_req("r-tok");
+    assert_eq!(tok_ev.action, "token.create");
+    assert_eq!(
+        tok_ev.details,
+        Some(serde_json::json!({
+            "target_token_id": tok.metadata.id,
+            "policy_ids": [policy.id],
+            "ttl_secs": 7_200u64,
+        }))
+    );
+    assert!(!serde_json::to_string(tok_ev).unwrap().contains(raw_tok_str));
+
+    let af = by_req("r-authfail");
+    assert_eq!(af.action, "auth.failed");
+    assert_eq!(af.outcome, AuditOutcome::Denied);
+    assert_eq!(af.error_code.as_deref(), Some("UNAUTHENTICATED"));
+    assert_eq!(af.auth_method, Some(AuthMethod::ScopedToken));
+
+    let signed: Vec<AuditEvent> = events
+        .into_iter()
+        .filter(|e| e.chain_status == ChainStatus::Signed)
+        .collect();
+    verify_events(&signed, &pubkey).expect("signed audit chain must verify");
+}
+
+#[tokio::test]
+async fn day2_update_policy_list_bindings_and_key_versions_enforce_rbac_and_hygiene() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+
+    // Create PolicyAdmin-only principal.
+    let pol_admin_pol = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "r-pa"),
+            CreatePolicyRequest {
+                namespace: "default".into(),
+                name: "pol-admin".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::PolicyAdmin],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let pa_tok = h
+        .service
+        .create_token(
+            &ctx(admin.clone(), "r-pa-tok"),
+            CreateTokenRequest {
+                namespace: "default".into(),
+                name: "pa-svc".into(),
+                policy_ids: vec![pol_admin_pol.id],
+                ttl_secs: 3_600,
+            },
+        )
+        .await
+        .unwrap();
+    let pol_admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(pa_tok.token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Create target policy & binding.
+    let app_pol = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "r-app-pol"),
+            CreatePolicyRequest {
+                namespace: "default".into(),
+                name: "app-rw".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "app-*".into(),
+                    actions: vec![Action::Encrypt],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let binding = h
+        .service
+        .bind_policy(
+            &ctx(admin.clone(), "r-bind"),
+            BindPolicyRequest {
+                namespace: "default".into(),
+                policy_name: "app-rw".into(),
+                subject_type: SubjectType::Principal,
+                subject_id: "principal:app-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // PolicyAdmin can update non-SystemAdmin policy in place while preserving bindings.
+    let updated = h
+        .service
+        .update_policy(
+            &ctx(pol_admin.clone(), "r-upd"),
+            "default".into(),
+            "app-rw".into(),
+            vec![PolicyRule {
+                effect: Effect::Allow,
+                key_spec_pattern: "app-*".into(),
+                actions: vec![Action::Encrypt, Action::Decrypt],
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.id, app_pol.id);
+    assert_eq!(updated.rules[0].actions.len(), 2);
+
+    let bindings = h
+        .service
+        .list_policy_bindings(&ctx(pol_admin.clone(), "r-lb"), "default".into(), "app-rw".into())
+        .await
+        .unwrap();
+    assert_eq!(bindings, vec![binding]);
+
+    // PolicyAdmin CANNOT escalate a policy to include Action::SystemAdmin.
+    assert_eq!(
+        h.service
+            .update_policy(
+                &ctx(pol_admin.clone(), "r-esc"),
+                "default".into(),
+                "app-rw".into(),
+                vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::SystemAdmin],
+                }],
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PermissionDenied
+    );
+    // PolicyAdmin CANNOT tamper with an existing SystemAdmin policy either.
+    assert_eq!(
+        h.service
+            .update_policy(
+                &ctx(pol_admin, "r-esc-sys"),
+                "default".into(),
+                "system-admin".into(),
+                vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::KeyRead],
+                }],
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PermissionDenied
+    );
+
+    // list_key_versions returns metadata only (no wrapped_dek / wrap_nonce).
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "r-kv-ck"), default_key_req("default", "ver-key"))
+        .await
+        .unwrap();
+    h.service
+        .rotate_key_spec(&ctx(admin.clone(), "r-kv-rot"), "default".into(), "ver-key".into())
+        .await
+        .unwrap();
+    let versions = h
+        .service
+        .list_key_versions(&ctx(admin, "r-kv-list"), "default".into(), "ver-key".into())
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].version, 1);
+    assert_eq!(versions[0].state, VersionState::DecryptOnly);
+    assert_eq!(versions[1].version, 2);
+    assert_eq!(versions[1].state, VersionState::Active);
+    let json = serde_json::to_string(&versions).unwrap();
+    assert!(!json.contains("wrapped_dek"));
+    assert!(!json.contains("wrap_nonce"));
+}
+
+#[tokio::test]
+async fn pagination_boundaries_across_list_apis() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+
+    for i in 0..4 {
+        h.service
+            .create_namespace(&ctx(admin.clone(), &format!("r-ns-{i}")), format!("ns-{i}"))
+            .await
+            .unwrap();
+        h.service
+            .create_key_spec(
+                &ctx(admin.clone(), &format!("r-k-{i}")),
+                default_key_req("default", &format!("key-{i}")),
+            )
+            .await
+            .unwrap();
+        let pol = h
+            .service
+            .create_policy(
+                &ctx(admin.clone(), &format!("r-p-{i}")),
+                CreatePolicyRequest {
+                    namespace: "default".into(),
+                    name: format!("pol-{i}"),
+                    rules: vec![PolicyRule {
+                        effect: Effect::Allow,
+                        key_spec_pattern: "*".into(),
+                        actions: vec![Action::KeyRead],
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        h.service
+            .create_token(
+                &ctx(admin.clone(), &format!("r-t-{i}")),
+                CreateTokenRequest {
+                    namespace: "default".into(),
+                    name: format!("tok-{i}"),
+                    policy_ids: vec![pol.id],
+                    ttl_secs: 3_600,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Namespaces: 1 default + 4 created = 5 total.
+    let ns_p1 = h
+        .service
+        .list_namespaces_paged(&ctx(admin.clone(), "r-np1"), Pagination { offset: 0, limit: 2 })
+        .await
+        .unwrap();
+    assert_eq!(ns_p1.total, 5);
+    assert_eq!(ns_p1.items.len(), 2);
+    assert_eq!(ns_p1.next_offset, Some(2));
+    let ns_p2 = h
+        .service
+        .list_namespaces_paged(&ctx(admin.clone(), "r-np2"), Pagination { offset: 4, limit: 2 })
+        .await
+        .unwrap();
+    assert_eq!(ns_p2.items.len(), 1);
+    assert_eq!(ns_p2.next_offset, None);
+    let ns_empty = h
+        .service
+        .list_namespaces_paged(&ctx(admin.clone(), "r-np3"), Pagination { offset: 10, limit: 0 })
+        .await
+        .unwrap();
+    assert!(ns_empty.items.is_empty());
+    assert_eq!(ns_empty.next_offset, None);
+
+    // Keys: 4 total, exact boundary with limit=2.
+    let k_p1 = h
+        .service
+        .list_key_specs_paged(
+            &ctx(admin.clone(), "r-kp1"),
+            "default".into(),
+            Pagination { offset: 0, limit: 2 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_p1.total, 4);
+    assert_eq!(k_p1.next_offset, Some(2));
+    let k_p2 = h
+        .service
+        .list_key_specs_paged(
+            &ctx(admin.clone(), "r-kp2"),
+            "default".into(),
+            Pagination { offset: 2, limit: 2 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(k_p2.items.len(), 2);
+    assert_eq!(k_p2.next_offset, None);
+
+    // Policies: 1 system-admin + 4 created = 5 total; limit > 500 clamped cleanly.
+    let p_all = h
+        .service
+        .list_policies_paged(
+            &ctx(admin.clone(), "r-pp"),
+            "default".into(),
+            Pagination { offset: 0, limit: 999 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_all.total, 5);
+    assert_eq!(p_all.items.len(), 5);
+    assert_eq!(p_all.next_offset, None);
+
+    // Tokens: 1 bootstrap + 4 created = 5 total.
+    let t_p1 = h
+        .service
+        .list_tokens_paged(
+            &ctx(admin, "r-tp"),
+            "default".into(),
+            Pagination { offset: 0, limit: 3 },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t_p1.total, 5);
+    assert_eq!(t_p1.items.len(), 3);
+    assert_eq!(t_p1.next_offset, Some(3));
+}
+
+#[tokio::test]
+async fn metrics_prometheus_render_and_service_hooks() {
+    let m = VaultMetrics::new();
+    m.record_request("encrypt", "ok", 0.002);
+    m.record_request("encrypt", "error", 0.25);
+    m.record_auth_failure("token");
+    m.record_cache_hit();
+    m.record_cache_miss();
+    m.record_cache_miss();
+    m.record_rotation(true);
+    m.record_rotation(false);
+    m.record_rate_limited("unseal");
+    m.record_tls_reload(true);
+
+    let out = m.render_prometheus(SealState::Unsealed);
+    assert!(out.contains("strongbox_seal_state{state=\"unsealed\"} 1"));
+    assert!(out.contains("strongbox_seal_state{state=\"sealed\"} 0"));
+    assert!(out.contains("strongbox_seal_state{state=\"uninitialized\"} 0"));
+    assert!(out.contains("strongbox_requests_total{op=\"encrypt\",outcome=\"ok\"} 1"));
+    assert!(out.contains("strongbox_requests_total{op=\"encrypt\",outcome=\"error\"} 1"));
+    assert!(out.contains("strongbox_request_duration_seconds_bucket{op=\"encrypt\",le=\"0.0025\"} 1"));
+    assert!(out.contains("strongbox_request_duration_seconds_bucket{op=\"encrypt\",le=\"0.25\"} 2"));
+    assert!(out.contains("strongbox_request_duration_seconds_bucket{op=\"encrypt\",le=\"+Inf\"} 2"));
+    assert!(out.contains("strongbox_request_duration_seconds_count{op=\"encrypt\"} 2"));
+    assert!(out.contains("strongbox_auth_failures_total{method=\"token\"} 1"));
+    assert!(out.contains("strongbox_cache_hits_total 1"));
+    assert!(out.contains("strongbox_cache_misses_total 2"));
+    assert!(out.contains("strongbox_rotations_total{outcome=\"ok\"} 1"));
+    assert!(out.contains("strongbox_rotations_total{outcome=\"error\"} 1"));
+    assert!(out.contains("strongbox_rate_limited_total{tier=\"unseal\"} 1"));
+    assert!(out.contains("strongbox_tls_reloads_total{outcome=\"ok\"} 1"));
+
+    // Verify VaultService wires cache + scheduler + auth failure + reopen hooks.
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+    let mut req = default_key_req("default", "sched-m");
+    req.rotation_policy = RotationPolicy {
+        auto_rotate: true,
+        interval_secs: Some(3_600),
+        next_rotation_at: None,
+    };
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "r-sm"), req)
+        .await
+        .unwrap();
+    // Second call within cache TTL exercises cache hits for namespace, policies, and KEK.
+    h.service
+        .get_key_spec(&ctx(admin, "r-sm-get"), "default".into(), "sched-m".into())
+        .await
+        .unwrap();
+    h.clock.advance(Duration::seconds(3_601));
+    assert_eq!(h.service.scheduler().tick_once().await.unwrap(), 1);
+    h.service
+        .record_auth_failure(Some(AuthMethod::Mtls), "r-af".into(), None, "UNAUTHENTICATED")
+        .await
+        .unwrap();
+    h.service.reopen_audit_sinks().await.unwrap();
+
+    let svc_out = h
+        .service
+        .metrics()
+        .render_prometheus(h.service.seal_status().await.state);
+    assert!(svc_out.contains("strongbox_rotations_total{outcome=\"ok\"} 1"));
+    assert!(svc_out.contains("strongbox_auth_failures_total{method=\"mtls\"} 1"));
+    assert!(
+        svc_out.contains("strongbox_cache_hits_total ")
+            && !svc_out.contains("strongbox_cache_hits_total 0\n")
+    );
+    assert!(
+        svc_out.contains("strongbox_cache_misses_total ")
+            && !svc_out.contains("strongbox_cache_misses_total 0\n")
+    );
 }

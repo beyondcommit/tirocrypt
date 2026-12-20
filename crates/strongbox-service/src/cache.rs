@@ -7,6 +7,8 @@ use chrono::{DateTime, Duration, Utc};
 use strongbox_core::{Clock, KeySpec, Namespace, Policy, SecretBytes};
 use uuid::Uuid;
 
+use crate::metrics::VaultMetrics;
+
 #[derive(Clone)]
 struct CacheEntry<T> {
     value: T,
@@ -215,22 +217,56 @@ pub struct KeyCache {
     ttl: Duration,
     max_entries: usize,
     clock: Arc<dyn Clock>,
+    metrics: Option<Arc<VaultMetrics>>,
     state: RwLock<CacheState>,
 }
 
 impl KeyCache {
     /// Creates a new bounded TTL cache driven by `clock`.
     pub fn new(ttl_secs: u64, max_entries: usize, clock: Arc<dyn Clock>) -> Self {
+        Self::new_inner(ttl_secs, max_entries, clock, None)
+    }
+
+    /// Creates a new bounded TTL cache wired to `metrics` for hit/miss counters.
+    pub fn with_metrics(
+        ttl_secs: u64,
+        max_entries: usize,
+        clock: Arc<dyn Clock>,
+        metrics: Arc<VaultMetrics>,
+    ) -> Self {
+        Self::new_inner(ttl_secs, max_entries, clock, Some(metrics))
+    }
+
+    fn new_inner(
+        ttl_secs: u64,
+        max_entries: usize,
+        clock: Arc<dyn Clock>,
+        metrics: Option<Arc<VaultMetrics>>,
+    ) -> Self {
         let max_ttl_secs = i64::from(i32::MAX);
         let clamped_secs = i64::try_from(ttl_secs)
             .unwrap_or(max_ttl_secs)
             .min(max_ttl_secs);
-        let ttl = chrono::TimeDelta::try_seconds(clamped_secs).unwrap_or_else(chrono::TimeDelta::zero);
+        let ttl =
+            chrono::TimeDelta::try_seconds(clamped_secs).unwrap_or_else(chrono::TimeDelta::zero);
         Self {
             ttl,
             max_entries,
             clock,
+            metrics,
             state: RwLock::new(CacheState::default()),
+        }
+    }
+
+    fn record_hit(&self) {
+        if let Some(m) = &self.metrics {
+            m.record_cache_hit();
+        }
+    }
+
+    fn record_miss(&self) {
+        if let Some(m) = &self.metrics {
+            m.record_cache_miss();
         }
     }
 
@@ -253,13 +289,18 @@ impl KeyCache {
         let now = self.clock.now();
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.namespaces_by_name.get(name)?;
+            let Some(entry) = guard.namespaces_by_name.get(name) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.namespaces_by_name.remove(name);
+        self.record_miss();
         None
     }
 
@@ -268,13 +309,18 @@ impl KeyCache {
         let now = self.clock.now();
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.namespaces_by_id.get(&id)?;
+            let Some(entry) = guard.namespaces_by_id.get(&id) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.namespaces_by_id.remove(&id);
+        self.record_miss();
         None
     }
 
@@ -313,13 +359,18 @@ impl KeyCache {
         let key = (namespace_id, name.to_string());
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.key_specs_by_name.get(&key)?;
+            let Some(entry) = guard.key_specs_by_name.get(&key) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.key_specs_by_name.remove(&key);
+        self.record_miss();
         None
     }
 
@@ -328,13 +379,18 @@ impl KeyCache {
         let now = self.clock.now();
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.key_specs_by_id.get(&id)?;
+            let Some(entry) = guard.key_specs_by_id.get(&id) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.key_specs_by_id.remove(&id);
+        self.record_miss();
         None
     }
 
@@ -373,13 +429,18 @@ impl KeyCache {
         let now = self.clock.now();
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.policies_by_id.get(&id)?;
+            let Some(entry) = guard.policies_by_id.get(&id) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.policies_by_id.remove(&id);
+        self.record_miss();
         None
     }
 
@@ -412,13 +473,18 @@ impl KeyCache {
         let key = (namespace_id, normalized_subjects.to_vec());
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.policies_for_subject.get(&key)?;
+            let Some(entry) = guard.policies_for_subject.get(&key) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.policies_for_subject.remove(&key);
+        self.record_miss();
         None
     }
 
@@ -452,13 +518,18 @@ impl KeyCache {
         let now = self.clock.now();
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.ns_keks.get(&namespace_id)?;
+            let Some(entry) = guard.ns_keks.get(&namespace_id) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.ns_keks.remove(&namespace_id);
+        self.record_miss();
         None
     }
 
@@ -510,13 +581,18 @@ impl KeyCache {
         let key = (key_spec_id, version);
         {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let entry = guard.deks.get(&key)?;
+            let Some(entry) = guard.deks.get(&key) else {
+                self.record_miss();
+                return None;
+            };
             if self.is_fresh(entry.inserted_at, now) {
+                self.record_hit();
                 return Some(entry.value.clone());
             }
         }
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.deks.remove(&key);
+        self.record_miss();
         None
     }
 
@@ -567,11 +643,18 @@ impl KeyCache {
 
     /// Returns the cached derived `TokenHashKey`, if present.
     pub fn get_token_hash_key(&self) -> Option<SecretBytes> {
-        self.state
+        let value = self
+            .state
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .token_hash_key
-            .clone()
+            .clone();
+        if value.is_some() {
+            self.record_hit();
+        } else {
+            self.record_miss();
+        }
+        value
     }
 
     /// Stores the derived `TokenHashKey` until [`Self::clear_and_zeroize`].
