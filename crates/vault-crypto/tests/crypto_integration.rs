@@ -1075,7 +1075,6 @@ fn shamir_seal_commit_rekey_metadata_validates_invariants() {
 fn shamir_seal_legacy_wrapped_rk_none_unseals_and_rekeys_to_gen2() {
     use aes_gcm::aead::{Aead, KeyInit};
     use aes_gcm::{Aes256Gcm, Nonce};
-    use chrono::Utc;
     use vault_core::SealMetadata;
     use vault_crypto::{kdf, shamir};
 
@@ -1095,7 +1094,7 @@ fn shamir_seal_legacy_wrapped_rk_none_unseals_and_rekeys_to_gen2() {
         "shares": 3,
         "canary_ciphertext": canary_ciphertext,
         "canary_nonce": nonce.to_vec(),
-        "created_at": Utc::now(),
+        "created_at": "2026-12-20T00:00:00Z",
     });
     let legacy_meta: SealMetadata = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(legacy_meta.generation, 1);

@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use chrono::{DateTime, TimeZone, Utc};
+use time::OffsetDateTime;
 use prost_types::Timestamp;
 use vault_core::types::DEFAULT_MAX_PAYLOAD_BYTES;
 use vault_core::{
@@ -234,19 +234,19 @@ fn extract_request_id<T>(req: &Request<T>) -> String {
         .map_or_else(|| Uuid::now_v7().to_string(), str::to_owned)
 }
 
-fn to_proto_ts(dt: DateTime<Utc>) -> Timestamp {
+fn to_proto_ts(dt: OffsetDateTime) -> Timestamp {
     Timestamp {
-        seconds: dt.timestamp(),
-        nanos: dt.timestamp_subsec_nanos() as i32,
+        seconds: dt.unix_timestamp(),
+        nanos: dt.nanosecond() as i32,
     }
 }
 
-fn from_proto_ts(ts: Timestamp, field: &str) -> Result<DateTime<Utc>, CoreError> {
+fn from_proto_ts(ts: Timestamp, field: &str) -> Result<OffsetDateTime, CoreError> {
     let nanos = u32::try_from(ts.nanos)
         .map_err(|_| CoreError::InvalidInput(format!("invalid nanos in {field}")))?;
-    Utc.timestamp_opt(ts.seconds, nanos)
-        .single()
-        .ok_or_else(|| CoreError::InvalidInput(format!("invalid timestamp in {field}")))
+    OffsetDateTime::from_unix_timestamp(ts.seconds)
+        .and_then(|dt| dt.replace_nanosecond(nanos))
+        .map_err(|_| CoreError::InvalidInput(format!("invalid timestamp in {field}")))
 }
 
 fn parse_uuid_field(raw: &str, field: &str) -> Result<Uuid, CoreError> {

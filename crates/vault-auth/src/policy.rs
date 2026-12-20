@@ -101,14 +101,14 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use time::OffsetDateTime;
     use vault_core::{AuthMethod, PolicyRule};
 
     fn test_namespace(name: &str) -> Namespace {
         Namespace {
             id: Uuid::now_v7(),
             name: name.to_string(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             deleted_at: None,
         }
     }
@@ -125,7 +125,7 @@ mod tests {
     }
 
     fn make_policy(ns_id: Uuid, name: &str, rules: Vec<PolicyRule>) -> Policy {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Policy {
             id: Uuid::now_v7(),
             namespace_id: ns_id,

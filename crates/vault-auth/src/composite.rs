@@ -31,7 +31,7 @@ mod tests {
     use super::*;
     use crate::mtls::{MtlsAuthenticator, MtlsMatchType, MtlsRule};
     use crate::token::{generate_token_string, TokenAuthenticator};
-    use chrono::{Duration, Utc};
+    use time::{Duration, OffsetDateTime};
     use vault_core::{
         AuthMethod, Namespace, Seal, SealInitConfig, ServiceTokenRecord, StorageBackend,
         SystemClock,
@@ -55,7 +55,7 @@ mod tests {
         seal.submit_unseal_share(init.shares[0].clone()).await.unwrap();
         seal.submit_unseal_share(init.shares[1].clone()).await.unwrap();
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let ns_id = Uuid::now_v7();
         storage
             .create_namespace(&Namespace {

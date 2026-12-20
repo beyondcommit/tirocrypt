@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use time::{Duration, OffsetDateTime};
 use futures_util::StreamExt;
 use rand_core::{OsRng, RngCore};
 use vault_auth::{generate_token_string, PolicyEngine};
@@ -472,10 +472,10 @@ fn error_code(err: &CoreError) -> &'static str {
     }
 }
 
-fn duration_from_secs(secs: u64, field: &str) -> Result<TimeDelta, CoreError> {
+fn duration_from_secs(secs: u64, field: &str) -> Result<Duration, CoreError> {
     let signed = i64::try_from(secs)
         .map_err(|_| CoreError::InvalidInput(format!("{field} exceeds signed 64-bit range")))?;
-    TimeDelta::try_seconds(signed).ok_or_else(|| {
+    signed.checked_mul(1_000).map(Duration::milliseconds).ok_or_else(|| {
         CoreError::InvalidInput(format!("{field} exceeds representable duration range"))
     })
 }
@@ -899,7 +899,7 @@ impl VaultService {
             "bootstrap_token_ttl_secs",
         )?;
         let expires_at = now
-            .checked_add_signed(ttl)
+            .checked_add(ttl)
             .ok_or_else(|| CoreError::InvalidInput("bootstrap token expiry overflow".into()))?;
 
         let init_out = self
@@ -1863,7 +1863,7 @@ impl VaultService {
                     CoreError::InvalidInput("auto_rotate requires interval_secs".into())
                 })?;
                 Some(
-                    now.checked_add_signed(duration_from_secs(secs, "interval_secs")?)
+                    now.checked_add(duration_from_secs(secs, "interval_secs")?)
                         .ok_or_else(|| {
                             CoreError::InvalidInput("next_rotation_at overflow".into())
                         })?,
@@ -1946,7 +1946,7 @@ impl VaultService {
 
         let now = self.clock.now();
         let delete_after = now
-            .checked_add_signed(duration_from_secs(grace_secs, "grace_period_secs")?)
+            .checked_add(duration_from_secs(grace_secs, "grace_period_secs")?)
             .ok_or_else(|| CoreError::InvalidInput("delete_after timestamp overflow".into()))?;
         spec.state = KeyState::PendingDeletion { delete_after };
         spec.updated_at = now;
@@ -2330,7 +2330,7 @@ impl VaultService {
 
         let now = self.clock.now();
         let expires_at = now
-            .checked_add_signed(duration_from_secs(req.ttl_secs, "ttl_secs")?)
+            .checked_add(duration_from_secs(req.ttl_secs, "ttl_secs")?)
             .ok_or_else(|| CoreError::InvalidInput("token expiry overflow".into()))?;
         let record = ServiceTokenRecord {
             id: Uuid::now_v7(),
@@ -3314,12 +3314,12 @@ impl VaultService {
     fn validate_rotation_policy(
         &self,
         policy: &RotationPolicy,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<RotationPolicy, CoreError> {
         if !policy.auto_rotate {
             if let Some(interval_secs) = policy.interval_secs {
                 let delta = duration_from_secs(interval_secs, "interval_secs")?;
-                now.checked_add_signed(delta).ok_or_else(|| {
+                now.checked_add(delta).ok_or_else(|| {
                     CoreError::InvalidInput("interval_secs exceeds representable date range".into())
                 })?;
             }
@@ -3341,7 +3341,7 @@ impl VaultService {
             )));
         }
         let next_rotation_at = now
-            .checked_add_signed(duration_from_secs(interval_secs, "interval_secs")?)
+            .checked_add(duration_from_secs(interval_secs, "interval_secs")?)
             .ok_or_else(|| CoreError::InvalidInput("next_rotation_at overflow".into()))?;
         Ok(RotationPolicy {
             auto_rotate: true,

@@ -4,6 +4,7 @@ pub mod brand;
 pub mod error;
 pub mod ports;
 pub mod secret;
+pub mod timestamp;
 pub mod types;
 
 pub use error::CoreError;

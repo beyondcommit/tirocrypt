@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Timelike, Utc};
+use time::OffsetDateTime;
 use sha2::{Digest, Sha256};
 use vault_core::{
     AuditEvent, AuditOutcome, AuditSink, AuthMethod, ChainStatus, Clock, CoreError,
@@ -36,8 +36,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Truncates a UTC timestamp to microsecond precision so PostgreSQL `TIMESTAMPTZ`
 /// values round-trip identically across platforms without altering audit hashes.
-pub fn truncate_to_micros(ts: DateTime<Utc>) -> DateTime<Utc> {
-    ts.with_nanosecond((ts.nanosecond() / 1_000) * 1_000)
+pub fn truncate_to_micros(ts: OffsetDateTime) -> OffsetDateTime {
+    ts.replace_nanosecond((ts.nanosecond() / 1_000) * 1_000)
         .unwrap_or(ts)
 }
 
@@ -55,7 +55,7 @@ fn build_event_base(
     node_id: &str,
     boot_id: &str,
     seq: u64,
-    timestamp: DateTime<Utc>,
+    timestamp: OffsetDateTime,
     draft: AuditEventDraft,
     details: Option<serde_json::Value>,
     chain_status: ChainStatus,

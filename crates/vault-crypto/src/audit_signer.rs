@@ -4,7 +4,7 @@ use std::fmt;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -74,7 +74,8 @@ struct CanonicalAuditEvent<'a> {
     node_id: &'a str,
     boot_id: &'a str,
     seq: u64,
-    timestamp: DateTime<Utc>,
+    #[serde(with = "vault_core::timestamp")]
+    timestamp: OffsetDateTime,
     request_id: &'a str,
     namespace_id: Option<Uuid>,
     principal_id: Option<&'a str>,
@@ -220,7 +221,7 @@ impl AuditKeypair {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
 
     fn make_signed_event(
         kp: &AuditKeypair,
@@ -233,9 +234,7 @@ mod tests {
             node_id: "node-1".into(),
             boot_id: "boot-1".into(),
             seq,
-            timestamp: Utc
-                .with_ymd_and_hms(2026, 12, 19, 12, 0, seq as u32)
-                .unwrap(),
+            timestamp: time::macros::datetime!(2026-12-19 12:00 UTC) + time::Duration::seconds(seq as i64),
             request_id: format!("req-{seq}"),
             namespace_id: Some(Uuid::from_u128(1)),
             principal_id: Some("tok:ci".into()),

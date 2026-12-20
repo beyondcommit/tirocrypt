@@ -1,7 +1,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use futures_core::Stream;
 use uuid::Uuid;
 
@@ -133,7 +133,7 @@ pub trait StorageBackend: Send + Sync {
 
     async fn list_due_rotations(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<RotationCandidate>, CoreError>;
 
     /// Atomically rotates `key_spec_id` if its version matches `expected_current_version`
@@ -142,19 +142,19 @@ pub trait StorageBackend: Send + Sync {
         &self,
         key_spec_id: Uuid,
         expected_current_version: u32,
-        require_due_at: Option<DateTime<Utc>>,
+        require_due_at: Option<OffsetDateTime>,
         new_version: KeyVersion,
-        next_rotation_at: Option<DateTime<Utc>>,
+        next_rotation_at: Option<OffsetDateTime>,
     ) -> Result<Option<KeySpec>, CoreError>;
 
-    async fn list_due_purges(&self, now: DateTime<Utc>) -> Result<Vec<PurgeCandidate>, CoreError>;
+    async fn list_due_purges(&self, now: OffsetDateTime) -> Result<Vec<PurgeCandidate>, CoreError>;
 
     /// Permanently erases wrapped key bytes and marks versions destroyed for `PendingDeletion`
     /// specs whose `delete_after <= now`.
     async fn purge_key_spec(
         &self,
         key_spec_id: Uuid,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<bool, CoreError>;
 
     async fn purge_old_versions(
@@ -205,7 +205,7 @@ pub trait StorageBackend: Send + Sync {
         &self,
         namespace_id: Uuid,
         id: Uuid,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<bool, CoreError>;
     async fn list_tokens(&self, namespace_id: Uuid) -> Result<Vec<ServiceTokenMetadata>, CoreError>;
 
@@ -235,15 +235,15 @@ pub trait AuditSink: Send + Sync {
 
 /// Time source abstraction enabling deterministic tests for rotation, TTLs, and purge sweeps.
 pub trait Clock: Send + Sync {
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> OffsetDateTime;
 }
 
-/// Production wall-clock implementation using [`Utc::now`].
+/// Production wall-clock implementation using [`OffsetDateTime::now_utc`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> OffsetDateTime {
+        OffsetDateTime::now_utc()
     }
 }

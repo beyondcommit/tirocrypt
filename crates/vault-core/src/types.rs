@@ -1,6 +1,6 @@
 use std::ops::{BitAnd, BitOr};
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -25,8 +25,10 @@ pub const MAX_PAGE_LIMIT: u64 = 500;
 pub struct Namespace {
     pub id: Uuid,
     pub name: String,
-    pub created_at: DateTime<Utc>,
-    pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub deleted_at: Option<OffsetDateTime>,
 }
 
 /// Validates a namespace slug against `[a-z0-9][a-z0-9-]{0,62}`.
@@ -205,7 +207,10 @@ pub enum KeyState {
     Active,
     DecryptOnly,
     Disabled,
-    PendingDeletion { delete_after: DateTime<Utc> },
+    PendingDeletion {
+        #[serde(with = "crate::timestamp")]
+        delete_after: OffsetDateTime,
+    },
 }
 
 /// Lifecycle state of an individual [`KeyVersion`].
@@ -221,7 +226,8 @@ pub enum VersionState {
 pub struct RotationPolicy {
     pub auto_rotate: bool,
     pub interval_secs: Option<u64>,
-    pub next_rotation_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub next_rotation_at: Option<OffsetDateTime>,
 }
 
 /// Logical named key specification within a namespace.
@@ -239,8 +245,10 @@ pub struct KeySpec {
     pub max_payload_bytes: u32,
     pub rotation_policy: RotationPolicy,
     pub state: KeyState,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Wrapped DEK material for a single version of a [`KeySpec`].
@@ -251,7 +259,8 @@ pub struct KeyVersion {
     pub wrapped_dek: Vec<u8>,
     pub wrap_nonce: Vec<u8>,
     pub state: VersionState,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Public metadata view of a single [`KeyVersion`] (excludes wrapped DEK material).
@@ -259,7 +268,8 @@ pub struct KeyVersion {
 pub struct KeyVersionMetadata {
     pub version: u32,
     pub state: VersionState,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Offset/limit pagination parameters.
@@ -366,7 +376,8 @@ pub struct SealMetadata {
     pub wrapped_rk: Option<Vec<u8>>,
     #[serde(default)]
     pub wrapped_rk_nonce: Option<Vec<u8>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Progress status for an in-flight seal rekey operation.
@@ -477,8 +488,10 @@ pub struct Policy {
     pub namespace_id: Uuid,
     pub name: String,
     pub rules: Vec<PolicyRule>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp")]
+    pub updated_at: OffsetDateTime,
 }
 
 /// Subject kind referenced by a [`PolicyBinding`].
@@ -496,7 +509,8 @@ pub struct PolicyBinding {
     pub policy_id: Uuid,
     pub subject_type: SubjectType,
     pub subject_id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
 }
 
 /// Persisted service token record storing only the HMAC-SHA-256 hash.
@@ -511,9 +525,9 @@ pub struct ServiceTokenRecord {
     pub token_hash: [u8; 32],
     pub policy_ids: Vec<Uuid>,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 /// Public metadata view of a service token (excludes `token_hash` and raw token).
@@ -524,9 +538,12 @@ pub struct ServiceTokenMetadata {
     pub name: String,
     pub policy_ids: Vec<Uuid>,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::timestamp")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "crate::timestamp")]
+    pub expires_at: OffsetDateTime,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub revoked_at: Option<OffsetDateTime>,
 }
 
 impl From<&ServiceTokenRecord> for ServiceTokenMetadata {
@@ -566,7 +583,8 @@ pub struct AuditEvent {
     pub node_id: String,
     pub boot_id: String,
     pub seq: u64,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub timestamp: OffsetDateTime,
     pub request_id: String,
     pub namespace_id: Option<Uuid>,
     pub principal_id: Option<String>,
@@ -592,8 +610,10 @@ pub struct AuditQuery {
     pub namespace_id: Option<Uuid>,
     pub action: Option<String>,
     pub key_spec: Option<String>,
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub from: Option<OffsetDateTime>,
+    #[serde(default, with = "crate::timestamp::option")]
+    pub to: Option<OffsetDateTime>,
     pub offset: u64,
     pub limit: u64,
 }
@@ -629,7 +649,8 @@ pub struct RotationCandidate {
     pub key_spec_id: Uuid,
     pub namespace_id: Uuid,
     pub expected_version: u32,
-    pub next_rotation_at: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub next_rotation_at: OffsetDateTime,
 }
 
 /// State update for an existing [`KeyVersion`].
@@ -646,5 +667,6 @@ pub struct PurgeCandidate {
     pub key_spec_id: Uuid,
     pub namespace_id: Uuid,
     pub name: String,
-    pub delete_after: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub delete_after: OffsetDateTime,
 }

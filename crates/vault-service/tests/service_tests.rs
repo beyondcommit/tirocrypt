@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Timelike, Utc};
+use time::{Duration, OffsetDateTime};
 use sha2::{Digest, Sha256};
 use vault_audit::verify_events;
 use vault_auth::TokenAuthenticator;
@@ -29,11 +29,11 @@ use vault_storage::InMemoryStorage;
 use uuid::Uuid;
 
 struct MockClock {
-    now: RwLock<DateTime<Utc>>,
+    now: RwLock<OffsetDateTime>,
 }
 
 impl MockClock {
-    fn new(now: DateTime<Utc>) -> Self {
+    fn new(now: OffsetDateTime) -> Self {
         Self {
             now: RwLock::new(now),
         }
@@ -46,7 +46,7 @@ impl MockClock {
 }
 
 impl Clock for MockClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> OffsetDateTime {
         *self.now.read().unwrap()
     }
 }
@@ -137,10 +137,8 @@ struct Harness {
     auth: TokenAuthenticator,
 }
 
-fn start_time() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-12-20T00:00:00.123456789Z")
-        .unwrap()
-        .with_timezone(&Utc)
+fn start_time() -> OffsetDateTime {
+    time::macros::datetime!(2026-12-20 00:00:00.123456789 UTC)
 }
 
 fn make_harness() -> Harness {
@@ -2376,9 +2374,7 @@ async fn extreme_rotation_interval_and_bootstrap_ttl_return_invalid_input_withou
     let seal = Arc::new(ShamirSeal::new_uninitialized());
     let audit = Arc::new(FaultableAuditSink::new());
     let clock = Arc::new(MockClock::new(
-        DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc),
+        time::macros::datetime!(2026-12-20 00:00:00 UTC),
     ));
     let cfg = ServiceConfig {
         bootstrap_token_ttl_secs: u64::MAX,
@@ -2476,7 +2472,7 @@ impl StorageBackend for ConflictRekeyStorage {
     }
     async fn list_due_rotations(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<RotationCandidate>, CoreError> {
         self.inner.list_due_rotations(now).await
     }
@@ -2484,9 +2480,9 @@ impl StorageBackend for ConflictRekeyStorage {
         &self,
         key_spec_id: Uuid,
         expected_current_version: u32,
-        require_due_at: Option<DateTime<Utc>>,
+        require_due_at: Option<OffsetDateTime>,
         new_version: KeyVersion,
-        next_rotation_at: Option<DateTime<Utc>>,
+        next_rotation_at: Option<OffsetDateTime>,
     ) -> Result<Option<KeySpec>, CoreError> {
         self.inner
             .try_rotate_key_spec(
@@ -2498,10 +2494,10 @@ impl StorageBackend for ConflictRekeyStorage {
             )
             .await
     }
-    async fn list_due_purges(&self, now: DateTime<Utc>) -> Result<Vec<PurgeCandidate>, CoreError> {
+    async fn list_due_purges(&self, now: OffsetDateTime) -> Result<Vec<PurgeCandidate>, CoreError> {
         self.inner.list_due_purges(now).await
     }
-    async fn purge_key_spec(&self, key_spec_id: Uuid, now: DateTime<Utc>) -> Result<bool, CoreError> {
+    async fn purge_key_spec(&self, key_spec_id: Uuid, now: OffsetDateTime) -> Result<bool, CoreError> {
         self.inner.purge_key_spec(key_spec_id, now).await
     }
     async fn purge_old_versions(
@@ -2582,7 +2578,7 @@ impl StorageBackend for ConflictRekeyStorage {
         &self,
         namespace_id: Uuid,
         id: Uuid,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         self.inner.revoke_token(namespace_id, id, revoked_at).await
     }

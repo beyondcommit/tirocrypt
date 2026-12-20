@@ -2,7 +2,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use futures_util::stream;
 use sqlx::error::ErrorKind;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
@@ -78,7 +78,7 @@ fn map_sqlite_err(err: sqlx::Error) -> CoreError {
     CoreError::StorageError(err.to_string())
 }
 
-fn parse_opt_ts(raw: Option<String>) -> Result<Option<DateTime<Utc>>, CoreError> {
+fn parse_opt_ts(raw: Option<String>) -> Result<Option<OffsetDateTime>, CoreError> {
     raw.as_deref().map(parse_ts).transpose()
 }
 
@@ -592,7 +592,7 @@ impl StorageBackend for SqliteStorage {
 
     async fn list_due_rotations(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<RotationCandidate>, CoreError> {
         let rows = sqlx::query(
             "SELECT id, namespace_id, current_version, next_rotation_at \
@@ -631,9 +631,9 @@ impl StorageBackend for SqliteStorage {
         &self,
         key_spec_id: Uuid,
         expected_current_version: u32,
-        require_due_at: Option<DateTime<Utc>>,
+        require_due_at: Option<OffsetDateTime>,
         new_version: KeyVersion,
-        next_rotation_at: Option<DateTime<Utc>>,
+        next_rotation_at: Option<OffsetDateTime>,
     ) -> Result<Option<KeySpec>, CoreError> {
         validate_rotate_version(key_spec_id, expected_current_version, &new_version)?;
         let due_str = require_due_at.map(format_ts);
@@ -708,7 +708,7 @@ impl StorageBackend for SqliteStorage {
         Ok(Some(spec))
     }
 
-    async fn list_due_purges(&self, now: DateTime<Utc>) -> Result<Vec<PurgeCandidate>, CoreError> {
+    async fn list_due_purges(&self, now: OffsetDateTime) -> Result<Vec<PurgeCandidate>, CoreError> {
         let rows = sqlx::query(
             "SELECT ks.id, ks.namespace_id, ks.name, ks.delete_after \
              FROM key_specs ks \
@@ -746,7 +746,7 @@ impl StorageBackend for SqliteStorage {
     async fn purge_key_spec(
         &self,
         key_spec_id: Uuid,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         let id_str = key_spec_id.to_string();
         let now_str = format_ts(now);
@@ -1068,7 +1068,7 @@ impl StorageBackend for SqliteStorage {
         &self,
         namespace_id: Uuid,
         id: Uuid,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         let res = sqlx::query(
             "UPDATE service_tokens SET revoked_at = ? \

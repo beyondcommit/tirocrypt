@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{DateTime, TimeDelta, Utc};
+use time::{Duration, OffsetDateTime};
 use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
@@ -16,17 +16,16 @@ use crate::token::TOKEN_PREFIX;
 
 const FORCED_REFRESH_COOLDOWN_SECS: i64 = 30;
 
-fn jwks_refresh_ttl(secs: u64) -> Result<TimeDelta, CoreError> {
+fn jwks_refresh_ttl(secs: u64) -> Result<Duration, CoreError> {
     let signed = i64::try_from(secs)
         .map_err(|_| CoreError::InvalidInput("jwks_refresh_secs exceeds signed 64-bit range".into()))?;
-    TimeDelta::try_seconds(signed)
+    signed.checked_mul(1_000).map(Duration::milliseconds)
         .ok_or_else(|| CoreError::InvalidInput("jwks_refresh_secs exceeds representable duration range".into()))
 }
 
-fn can_force_refresh(fetched_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    let cooldown =
-        TimeDelta::try_seconds(FORCED_REFRESH_COOLDOWN_SECS).unwrap_or(TimeDelta::MAX);
-    now.signed_duration_since(fetched_at) >= cooldown
+fn can_force_refresh(fetched_at: OffsetDateTime, now: OffsetDateTime) -> bool {
+    let cooldown = Duration::seconds(FORCED_REFRESH_COOLDOWN_SECS);
+    now - fetched_at >= cooldown
 }
 
 /// Configuration for a trusted OIDC/JWT issuer.
@@ -44,7 +43,7 @@ pub struct OidcIssuerConfig {
 #[derive(Clone)]
 struct CachedJwks {
     jwks: JwkSet,
-    fetched_at: DateTime<Utc>,
+    fetched_at: OffsetDateTime,
     is_static: bool,
 }
 
@@ -119,7 +118,7 @@ impl OidcAuthenticator {
                     if !can_force_refresh(entry.fetched_at, now) {
                         return Err(CoreError::Unauthenticated);
                     }
-                } else if now.signed_duration_since(entry.fetched_at) < refresh_ttl {
+                } else if now - entry.fetched_at < refresh_ttl {
                     return Ok((entry.jwks.clone(), false));
                 }
             }
@@ -346,7 +345,7 @@ impl Authenticator for OidcAuthenticator {
                 .map_err(|_| CoreError::Unauthenticated)?;
         let claims = token_data.claims;
 
-        let now_ts = self.clock.now().timestamp();
+        let now_ts = self.clock.now().unix_timestamp();
         let exp = claims.exp.ok_or(CoreError::Unauthenticated)?;
         if now_ts >= exp {
             return Err(CoreError::Unauthenticated);
@@ -380,7 +379,7 @@ impl Authenticator for OidcAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, TimeDelta, Utc};
+    use time::{Duration, OffsetDateTime};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
@@ -390,9 +389,9 @@ mod tests {
     use std::sync::RwLock as StdRwLock;
     use vault_core::SecretBytes;
 
-    struct FakeClock(StdRwLock<DateTime<Utc>>);
+    struct FakeClock(StdRwLock<OffsetDateTime>);
     impl Clock for FakeClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> OffsetDateTime {
             *self.0.read().unwrap()
         }
     }
@@ -409,9 +408,7 @@ mod tests {
 
     #[tokio::test]
     async fn oidc_auth_validates_eddsa_es256_rs256_rejects_bad_aud_expired_and_alg_none() {
-        let now = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = time::macros::datetime!(2026-12-20 00:00:00 UTC);
         let clock = Arc::new(FakeClock(StdRwLock::new(now)));
         let rng = SystemRandom::new();
 
@@ -493,8 +490,8 @@ mod tests {
             sub: "svc-payments".into(),
             iss: issuer.clone(),
             aud: audience.clone(),
-            exp: (now + TimeDelta::seconds(120)).timestamp(),
-            nbf: (now - TimeDelta::seconds(10)).timestamp(),
+            exp: (now + Duration::seconds(120)).unix_timestamp(),
+            nbf: (now - Duration::seconds(10)).unix_timestamp(),
             roles: vec!["payments-encrypt".into()],
         };
 
@@ -524,8 +521,8 @@ mod tests {
             sub: "svc".into(),
             iss: issuer.clone(),
             aud: "wrong-aud".into(),
-            exp: (now + TimeDelta::seconds(120)).timestamp(),
-            nbf: (now - TimeDelta::seconds(10)).timestamp(),
+            exp: (now + Duration::seconds(120)).unix_timestamp(),
+            nbf: (now - Duration::seconds(10)).unix_timestamp(),
             roles: vec![],
         };
         let mut hdr = Header::new(Algorithm::EdDSA);
@@ -545,8 +542,8 @@ mod tests {
             sub: "svc".into(),
             iss: issuer.clone(),
             aud: audience.clone(),
-            exp: (now - TimeDelta::seconds(1)).timestamp(),
-            nbf: (now - TimeDelta::seconds(60)).timestamp(),
+            exp: (now - Duration::seconds(1)).unix_timestamp(),
+            nbf: (now - Duration::seconds(60)).unix_timestamp(),
             roles: vec![],
         };
         let expired_jwt = encode(&hdr, &expired_claims, &ed_enc).unwrap();
@@ -564,8 +561,8 @@ mod tests {
             sub: "svc".into(),
             iss: issuer.clone(),
             aud: audience.clone(),
-            exp: (now + TimeDelta::seconds(300)).timestamp(),
-            nbf: (now + TimeDelta::seconds(30)).timestamp(),
+            exp: (now + Duration::seconds(300)).unix_timestamp(),
+            nbf: (now + Duration::seconds(30)).unix_timestamp(),
             roles: vec![],
         };
         let future_nbf_jwt = encode(&hdr, &future_nbf_claims, &ed_enc).unwrap();
@@ -623,14 +620,12 @@ mod tests {
 
     #[tokio::test]
     async fn forced_jwks_refresh_respects_cooldown_and_validates_ttl() {
-        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = time::macros::datetime!(2026-01-01 00:00:00 UTC);
         assert!(!can_force_refresh(now, now));
-        assert!(!can_force_refresh(now, now + TimeDelta::seconds(29)));
-        assert!(!can_force_refresh(now, now - TimeDelta::seconds(5)));
-        assert!(can_force_refresh(now, now + TimeDelta::seconds(30)));
-        assert!(can_force_refresh(now, now + TimeDelta::seconds(60)));
+        assert!(!can_force_refresh(now, now + Duration::seconds(29)));
+        assert!(!can_force_refresh(now, now - Duration::seconds(5)));
+        assert!(can_force_refresh(now, now + Duration::seconds(30)));
+        assert!(can_force_refresh(now, now + Duration::seconds(60)));
 
         assert!(matches!(
             jwks_refresh_ttl(u64::MAX),
@@ -640,7 +635,7 @@ mod tests {
             jwks_refresh_ttl(i64::MAX as u64),
             Err(CoreError::InvalidInput(_))
         ));
-        assert_eq!(jwks_refresh_ttl(300).unwrap(), TimeDelta::seconds(300));
+        assert_eq!(jwks_refresh_ttl(300).unwrap(), Duration::seconds(300));
 
         let clock = Arc::new(FakeClock(StdRwLock::new(now)));
         let cfg = OidcIssuerConfig {

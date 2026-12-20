@@ -6,19 +6,18 @@ pub use memory::InMemoryStorage;
 pub use postgres::PostgresStorage;
 pub use sqlite::SqliteStorage;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use time::OffsetDateTime;
 use vault_core::{CoreError, KeySpec, KeyState, KeyVersion, SubjectType, VersionState};
 use uuid::Uuid;
 
 pub(crate) const INVALIDATION_CHANNEL: &str = vault_core::brand::INVALIDATION_CHANNEL;
 
-pub(crate) fn format_ts(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
+pub(crate) fn format_ts(ts: OffsetDateTime) -> String {
+    vault_core::timestamp::format_nanos(ts)
 }
 
-pub(crate) fn parse_ts(raw: &str) -> Result<DateTime<Utc>, CoreError> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
+pub(crate) fn parse_ts(raw: &str) -> Result<OffsetDateTime, CoreError> {
+    vault_core::timestamp::parse(raw)
         .map_err(|e| CoreError::StorageError(format!("invalid stored timestamp '{raw}': {e}")))
 }
 
@@ -27,7 +26,7 @@ pub(crate) fn parse_uuid(raw: &str) -> Result<Uuid, CoreError> {
         .map_err(|e| CoreError::StorageError(format!("invalid stored uuid '{raw}': {e}")))
 }
 
-pub(crate) fn key_state_to_parts(state: &KeyState) -> (&'static str, Option<DateTime<Utc>>) {
+pub(crate) fn key_state_to_parts(state: &KeyState) -> (&'static str, Option<OffsetDateTime>) {
     match state {
         KeyState::Active => ("Active", None),
         KeyState::DecryptOnly => ("DecryptOnly", None),
@@ -38,7 +37,7 @@ pub(crate) fn key_state_to_parts(state: &KeyState) -> (&'static str, Option<Date
 
 pub(crate) fn key_state_from_parts(
     state: &str,
-    delete_after: Option<DateTime<Utc>>,
+    delete_after: Option<OffsetDateTime>,
 ) -> Result<KeyState, CoreError> {
     match (state, delete_after) {
         ("Active", None) => Ok(KeyState::Active),

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use chrono::TimeDelta;
+use time::Duration;
 use rand_core::{OsRng, RngCore};
 use vault_core::{
     AuditOutcome, Clock, CoreError, KeyState, KeyVersion, Seal, SealState, SecretBytes,
@@ -109,13 +109,13 @@ impl RotationScheduler {
             let interval_i64 = i64::try_from(interval_secs).map_err(|_| {
                 CoreError::InvalidInput("rotation interval exceeds signed 64-bit range".into())
             })?;
-            let interval_delta = TimeDelta::try_seconds(interval_i64).ok_or_else(|| {
+            let interval_delta = interval_i64.checked_mul(1_000).map(Duration::milliseconds).ok_or_else(|| {
                 CoreError::InvalidInput(
                     "rotation interval exceeds representable duration range".into(),
                 )
             })?;
             let next_rotation_at = Some(
-                now.checked_add_signed(interval_delta)
+                now.checked_add(interval_delta)
                     .ok_or_else(|| CoreError::InvalidInput("next_rotation_at overflow".into()))?,
             );
             let Some(new_version_num) = candidate.expected_version.checked_add(1) else {

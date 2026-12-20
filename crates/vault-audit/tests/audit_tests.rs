@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{DateTime, SubsecRound};
+use time::OffsetDateTime;
 use sqlx::postgres::PgPoolOptions;
 use vault_audit::{
     verify_events, verify_jsonl_file, CompositeAuditSink, CompositeMode, JsonFileAuditSink,
@@ -71,9 +71,10 @@ fn make_signed_event_scoped(
         node_id: node_id.to_string(),
         boot_id: boot_id.to_string(),
         seq,
-        timestamp: DateTime::from_timestamp(1_766_200_000 + seq as i64, 123_456_000)
-            .expect("timestamp")
-            .trunc_subsecs(6),
+        timestamp: OffsetDateTime::from_unix_timestamp(1_766_200_000 + seq as i64)
+            .unwrap()
+            .replace_nanosecond(123_456_000)
+            .unwrap(),
         request_id: format!("req-{node_id}-{boot_id}-{seq}"),
         namespace_id,
         principal_id: Some("tok:ci".to_string()),
@@ -98,9 +99,7 @@ fn make_signed_event_scoped(
 }
 
 fn make_unsealed_pending_event(node_id: &str, boot_id: &str, seq: u64, action: &str) -> AuditEvent {
-    let ts = DateTime::from_timestamp(1_766_200_000 + seq as i64, 0)
-        .expect("timestamp")
-        .trunc_subsecs(6);
+    let ts = OffsetDateTime::from_unix_timestamp(1_766_200_000 + seq as i64).unwrap();
     AuditEvent {
         event_id: Uuid::now_v7(),
         node_id: node_id.to_string(),

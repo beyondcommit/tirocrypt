@@ -87,7 +87,7 @@ impl Authenticator for TokenAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Duration, Utc};
+    use time::{Duration, OffsetDateTime};
     use std::sync::RwLock;
     use vault_core::{Namespace, SealInitConfig, ServiceTokenRecord};
     use vault_crypto::seal::ShamirSeal;
@@ -95,11 +95,11 @@ mod tests {
     use uuid::Uuid;
 
     struct FakeClock {
-        now: RwLock<DateTime<Utc>>,
+        now: RwLock<OffsetDateTime>,
     }
 
     impl FakeClock {
-        fn new(now: DateTime<Utc>) -> Self {
+        fn new(now: OffsetDateTime) -> Self {
             Self {
                 now: RwLock::new(now),
             }
@@ -112,7 +112,7 @@ mod tests {
     }
 
     impl Clock for FakeClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> OffsetDateTime {
             *self.now.read().unwrap()
         }
     }
@@ -122,9 +122,7 @@ mod tests {
         let storage = Arc::new(InMemoryStorage::new());
         let seal = Arc::new(ShamirSeal::new_uninitialized());
 
-        let start = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let start = time::macros::datetime!(2026-12-20 00:00:00 UTC);
         let clock = Arc::new(FakeClock::new(start));
 
         let raw_token = generate_token_string();

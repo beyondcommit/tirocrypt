@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use time::{Duration, OffsetDateTime};
 use vault_core::{
     Action, AlgorithmParams, CipherAlgorithm, CoreError, Effect, KeySpec, KeyState, KeyUsageFlags,
     KeyVersion, Namespace, Policy, PolicyBinding, PolicyRule, RotationPolicy, SealMetadata,
@@ -33,11 +33,11 @@ impl Drop for TempDbDir {
     }
 }
 
-fn ts(secs: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+fn ts(secs: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(secs).expect("valid timestamp")
 }
 
-fn make_ns(name: &str, created_at: DateTime<Utc>) -> Namespace {
+fn make_ns(name: &str, created_at: OffsetDateTime) -> Namespace {
     Namespace {
         id: Uuid::now_v7(),
         name: name.to_string(),
@@ -49,7 +49,7 @@ fn make_ns(name: &str, created_at: DateTime<Utc>) -> Namespace {
 fn make_key_spec(
     namespace_id: Uuid,
     name: &str,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     rotation_policy: RotationPolicy,
     state: KeyState,
 ) -> (KeySpec, KeyVersion) {
@@ -873,7 +873,7 @@ async fn sqlite_migrates_v01_rows_with_defaults() {
     v1_migrator.run(&pool).await.expect("run v1 migration");
 
     let t0 = ts(1_766_200_000);
-    let t0_str = t0.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let t0_str = "2025-12-20T03:06:40.000000000Z".to_string();
     sqlx::query(
         "INSERT INTO seal_metadata \
          (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, created_at) \

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use sqlx::error::ErrorKind;
 use sqlx::postgres::{PgListener, PgPoolOptions, PgRow};
 use sqlx::types::Json;
@@ -113,7 +113,7 @@ fn decode_key_spec(row: PgRow) -> Result<KeySpec, CoreError> {
         .map(|v| from_i64_u64(v, "rotation_interval_secs"))
         .transpose()?;
     let state_str: String = row.try_get("state").map_err(map_pg_err)?;
-    let delete_after: Option<DateTime<Utc>> = row.try_get("delete_after").map_err(map_pg_err)?;
+    let delete_after: Option<OffsetDateTime> = row.try_get("delete_after").map_err(map_pg_err)?;
 
     Ok(KeySpec {
         id: row.try_get("id").map_err(map_pg_err)?,
@@ -683,7 +683,7 @@ impl StorageBackend for PostgresStorage {
 
     async fn list_due_rotations(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<RotationCandidate>, CoreError> {
         let rows = sqlx::query(
             "SELECT id, namespace_id, current_version, next_rotation_at \
@@ -716,9 +716,9 @@ impl StorageBackend for PostgresStorage {
         &self,
         key_spec_id: Uuid,
         expected_current_version: u32,
-        require_due_at: Option<DateTime<Utc>>,
+        require_due_at: Option<OffsetDateTime>,
         new_version: KeyVersion,
-        next_rotation_at: Option<DateTime<Utc>>,
+        next_rotation_at: Option<OffsetDateTime>,
     ) -> Result<Option<KeySpec>, CoreError> {
         validate_rotate_version(key_spec_id, expected_current_version, &new_version)?;
 
@@ -798,7 +798,7 @@ impl StorageBackend for PostgresStorage {
         Ok(Some(spec))
     }
 
-    async fn list_due_purges(&self, now: DateTime<Utc>) -> Result<Vec<PurgeCandidate>, CoreError> {
+    async fn list_due_purges(&self, now: OffsetDateTime) -> Result<Vec<PurgeCandidate>, CoreError> {
         let rows = sqlx::query(
             "SELECT ks.id, ks.namespace_id, ks.name, ks.delete_after \
              FROM key_specs ks \
@@ -830,7 +830,7 @@ impl StorageBackend for PostgresStorage {
     async fn purge_key_spec(
         &self,
         key_spec_id: Uuid,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let row = sqlx::query(
@@ -1203,7 +1203,7 @@ impl StorageBackend for PostgresStorage {
         &self,
         namespace_id: Uuid,
         id: Uuid,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         let res = sqlx::query(
             "UPDATE service_tokens SET revoked_at = $1 \

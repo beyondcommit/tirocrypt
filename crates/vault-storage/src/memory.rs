@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use futures_util::stream;
 use vault_core::{
     BoxStream, CoreError, InvalidationEvent, KeySpec, KeyState, KeyVersion, Namespace, Policy,
@@ -209,7 +209,7 @@ impl StorageBackend for InMemoryStorage {
 
     async fn list_due_rotations(
         &self,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<Vec<RotationCandidate>, CoreError> {
         let guard = self.state.read().await;
         let mut due: Vec<RotationCandidate> = guard
@@ -240,9 +240,9 @@ impl StorageBackend for InMemoryStorage {
         &self,
         key_spec_id: Uuid,
         expected_current_version: u32,
-        require_due_at: Option<DateTime<Utc>>,
+        require_due_at: Option<OffsetDateTime>,
         new_version: KeyVersion,
-        next_rotation_at: Option<DateTime<Utc>>,
+        next_rotation_at: Option<OffsetDateTime>,
     ) -> Result<Option<KeySpec>, CoreError> {
         validate_rotate_version(key_spec_id, expected_current_version, &new_version)?;
         let mut guard = self.state.write().await;
@@ -297,7 +297,7 @@ impl StorageBackend for InMemoryStorage {
         Ok(Some(spec.clone()))
     }
 
-    async fn list_due_purges(&self, now: DateTime<Utc>) -> Result<Vec<PurgeCandidate>, CoreError> {
+    async fn list_due_purges(&self, now: OffsetDateTime) -> Result<Vec<PurgeCandidate>, CoreError> {
         let guard = self.state.read().await;
         let mut due: Vec<PurgeCandidate> = guard
             .key_specs
@@ -328,7 +328,7 @@ impl StorageBackend for InMemoryStorage {
     async fn purge_key_spec(
         &self,
         key_spec_id: Uuid,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         let mut guard = self.state.write().await;
         let eligible = matches!(
@@ -601,7 +601,7 @@ impl StorageBackend for InMemoryStorage {
         &self,
         namespace_id: Uuid,
         id: Uuid,
-        revoked_at: DateTime<Utc>,
+        revoked_at: OffsetDateTime,
     ) -> Result<bool, CoreError> {
         let mut guard = self.state.write().await;
         let Some(token) = guard

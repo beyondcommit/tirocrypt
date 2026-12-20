@@ -6,7 +6,7 @@ use std::sync::RwLock;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
-use chrono::Utc;
+use time::OffsetDateTime;
 use rand_core::{OsRng, RngCore};
 use vault_core::{
     CoreError, Seal, SealInitConfig, SealInitOutput, SealMetadata, SealState, SecretBytes,
@@ -237,7 +237,7 @@ impl Seal for ShamirSeal {
             generation: 1,
             wrapped_rk: Some(wrapped_rk),
             wrapped_rk_nonce: Some(wrapped_rk_nonce),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
 
         // Transition immediately to Sealed without retaining root_key in memory.
@@ -412,7 +412,7 @@ impl Seal for ShamirSeal {
             generation: next_gen,
             wrapped_rk: Some(wrapped_rk),
             wrapped_rk_nonce: Some(wrapped_rk_nonce),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
 
         Ok(SealInitOutput {

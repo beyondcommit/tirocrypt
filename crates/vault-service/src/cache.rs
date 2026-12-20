@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use chrono::{DateTime, Duration, Utc};
+use time::{Duration, OffsetDateTime};
 use vault_core::{Clock, KeySpec, Namespace, Policy, SecretBytes};
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ use crate::metrics::VaultMetrics;
 #[derive(Clone)]
 struct CacheEntry<T> {
     value: T,
-    inserted_at: DateTime<Utc>,
+    inserted_at: OffsetDateTime,
 }
 
 #[derive(Default)]
@@ -45,7 +45,7 @@ impl CacheState {
         self.total_entries() == 0 && self.token_hash_key.is_none()
     }
 
-    fn prune_expired(&mut self, now: DateTime<Utc>, ttl: Duration) {
+    fn prune_expired(&mut self, now: OffsetDateTime, ttl: Duration) {
         self.namespaces_by_name
             .retain(|_, e| now - e.inserted_at < ttl);
         self.namespaces_by_id
@@ -74,8 +74,8 @@ impl CacheState {
             Dek,
         }
 
-        let mut oldest: Option<(DateTime<Utc>, Bucket)> = None;
-        let mut consider = |ts: DateTime<Utc>, bucket: Bucket| {
+        let mut oldest: Option<(OffsetDateTime, Bucket)> = None;
+        let mut consider = |ts: OffsetDateTime, bucket: Bucket| {
             if oldest.is_none_or(|(best_ts, _)| ts < best_ts) {
                 oldest = Some((ts, bucket));
             }
@@ -197,7 +197,7 @@ impl CacheState {
         }
     }
 
-    fn ensure_capacity(&mut self, now: DateTime<Utc>, ttl: Duration, max_entries: usize) {
+    fn ensure_capacity(&mut self, now: OffsetDateTime, ttl: Duration, max_entries: usize) {
         if self.total_entries() < max_entries {
             return;
         }
@@ -247,8 +247,7 @@ impl KeyCache {
         let clamped_secs = i64::try_from(ttl_secs)
             .unwrap_or(max_ttl_secs)
             .min(max_ttl_secs);
-        let ttl =
-            chrono::TimeDelta::try_seconds(clamped_secs).unwrap_or_else(chrono::TimeDelta::zero);
+        let ttl = Duration::seconds(clamped_secs);
         Self {
             ttl,
             max_entries,
@@ -270,7 +269,7 @@ impl KeyCache {
         }
     }
 
-    fn is_fresh(&self, inserted_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    fn is_fresh(&self, inserted_at: OffsetDateTime, now: OffsetDateTime) -> bool {
         now - inserted_at < self.ttl
     }
 
@@ -326,7 +325,7 @@ impl KeyCache {
 
     /// Caches a [`Namespace`] indexed by both name and ID.
     pub fn insert_namespace(&self, ns: Namespace) {
-        if self.max_entries == 0 || self.ttl <= Duration::zero() {
+        if self.max_entries == 0 || self.ttl <= Duration::ZERO {
             return;
         }
         let now = self.clock.now();
@@ -396,7 +395,7 @@ impl KeyCache {
 
     /// Caches a [`KeySpec`] indexed by both `(namespace_id, name)` and ID.
     pub fn insert_key_spec(&self, spec: KeySpec) {
-        if self.max_entries == 0 || self.ttl <= Duration::zero() {
+        if self.max_entries == 0 || self.ttl <= Duration::ZERO {
             return;
         }
         let now = self.clock.now();
@@ -446,7 +445,7 @@ impl KeyCache {
 
     /// Caches a [`Policy`] by ID.
     pub fn insert_policy(&self, policy: Policy) {
-        if self.max_entries == 0 || self.ttl <= Duration::zero() {
+        if self.max_entries == 0 || self.ttl <= Duration::ZERO {
             return;
         }
         let now = self.clock.now();
@@ -495,7 +494,7 @@ impl KeyCache {
         normalized_subjects: Vec<String>,
         policies: Vec<Policy>,
     ) {
-        if self.max_entries == 0 || self.ttl <= Duration::zero() {
+        if self.max_entries == 0 || self.ttl <= Duration::ZERO {
             return;
         }
         let now = self.clock.now();
@@ -554,7 +553,7 @@ impl KeyCache {
         kek: SecretBytes,
         expected_epoch: Option<u64>,
     ) -> bool {
-        if self.max_entries == 0 || self.ttl <= Duration::zero() {
+        if self.max_entries == 0 || self.ttl <= Duration::ZERO {
             return false;
         }
         let now = self.clock.now();
@@ -619,7 +618,7 @@ impl KeyCache {
         dek: SecretBytes,
         expected_epoch: Option<u64>,
     ) -> bool {
-        if self.max_entries == 0 || self.ttl <= Duration::zero() {
+        if self.max_entries == 0 || self.ttl <= Duration::ZERO {
             return false;
         }
         let now = self.clock.now();

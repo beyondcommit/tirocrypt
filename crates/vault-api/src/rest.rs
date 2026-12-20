@@ -17,7 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
 use vault_core::types::DEFAULT_MAX_PAYLOAD_BYTES;
@@ -707,7 +707,8 @@ struct SealMetadataBody {
     threshold: u8,
     shares: u8,
     generation: u32,
-    created_at: DateTime<Utc>,
+    #[serde(with = "vault_core::timestamp")]
+    created_at: OffsetDateTime,
 }
 
 #[derive(Serialize)]
@@ -1831,12 +1832,12 @@ async fn revoke_token(
     finish(&state, "token_revoke", started, resp)
 }
 
-fn parse_optional_ts(params: &HashMap<String, String>, key: &str) -> Result<Option<DateTime<Utc>>, CoreError> {
+fn parse_optional_ts(params: &HashMap<String, String>, key: &str) -> Result<Option<OffsetDateTime>, CoreError> {
     let Some(raw) = params.get(key) else {
         return Ok(None);
     };
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| Some(dt.with_timezone(&Utc)))
+    vault_core::timestamp::parse(raw)
+        .map(Some)
         .map_err(|_| CoreError::InvalidInput(format!("invalid RFC3339 timestamp in {key}")))
 }
 
