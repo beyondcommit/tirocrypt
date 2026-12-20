@@ -1,7 +1,7 @@
 # TiroCrypt Auto-Unseal (PKCS#11 Helper, HTTP/KMS Wrapper & Shamir Recovery) — Design Specification
 
 **Date:** 2026-12-20
-**Status:** Draft (pending builder check & user approval)
+**Status:** Ready for Approval (builder-reviewed)
 **Approach:** Approach A — Isolated PKCS#11 helper process (`tirocrypt-pkcs11`) + pure-safe core
 **Baseline:** `main` @ `6b1a048`
 
@@ -100,11 +100,15 @@ pub trait RootKeyWrapper: Send + Sync {
     ) -> Result<SecretBytes, CoreError>;
 }
 ```
-Extend `Seal` trait with default methods (preserving backward compatibility for existing implementations/mocks):
-- `fn auto_unseal_enabled(&self) -> bool { false }`
-- `async fn auto_unseal(&self) -> Result<(), CoreError>` (default returns `CoreError::InvalidInput("auto-unseal is not configured")`)
-- `async fn prepare_seal_migration(&self, _current_shares: &[SecretBytes], _target: SealMigrationTarget) -> Result<SealMetadata, CoreError>` (default returns `InvalidInput`)
-- `async fn commit_seal_migration(&self, _metadata: SealMetadata) -> Result<(), CoreError>` (default returns `InvalidInput`)
+- `SealMigrationTarget` (defined in `vault-core::types`):
+  - `Shamir` — downgrade to manual Shamir threshold seal (clears `auto_seal_*` fields)
+  - `Auto` — migrate to (or re-wrap under) the daemon's configured `[seal]` wrapper (`http_kms` or `pkcs11_uds`)
+- Extend `Seal` trait with default methods (preserving backward compatibility for existing implementations/mocks):
+  - `fn auto_unseal_enabled(&self) -> bool { false }`
+  - `async fn auto_unseal(&self) -> Result<(), CoreError>` (default returns `CoreError::InvalidInput("auto-unseal is not configured")`)
+  - `async fn reload_metadata(&self, _metadata: SealMetadata) -> Result<(), CoreError> { Ok(()) }` *(called by `VaultService::auto_unseal` while `Sealed` so horizontally scaled nodes always unwrap the latest persisted `generation`/seal metadata from storage)*
+  - `async fn prepare_seal_migration(&self, _current_shares: &[SecretBytes], _target: SealMigrationTarget) -> Result<SealMetadata, CoreError>` (default returns `InvalidInput`)
+  - `async fn commit_seal_migration(&self, _metadata: SealMetadata) -> Result<(), CoreError>` (default returns `InvalidInput`)
 
 *(Redacted `Debug` hygiene: never print `auto_seal_ciphertext`, `wrapped_rk`, `canary_ciphertext`, `shares`, `plaintext`, or credentials in `Debug` or error strings.)*
 
@@ -166,7 +170,8 @@ Implemented purely on existing `reqwest` (`rustls-tls`), `rustls`, `base64`, `se
     - Request: `{"ciphertext":"vault:v1:...","context":"<aad_b64>"}`
     - Response: `{"data":{"plaintext":"<b64>"}}`
   - Auth header: `X-Vault-Token: <token>` (plus optional `X-Vault-Namespace` header when configured).
-  - *(Note: `mount` defaults to `"transit"`.)*
+  - *(Note: `mount` defaults to `"transit"`; both `key_id` and `mount` are validated against `^[a-zA-Z0-9._-]+$` before URL interpolation.)*
+- **Key Rotation Allowlist *(Engineering Call)*:** Both `http_kms` and `pkcs11_uds` accept optional `previous_key_ids: []`. During `unwrap`, `blob.key_id` **must** match either the active `key_id` or an entry in `previous_key_ids` — allowing zero-downtime wrap-key rotation before running `migrate` without permitting arbitrary key decryption from a tampered DB row.
 
 ### 4.5 Isolated PKCS#11 Helper (`crates/vault-pkcs11` → binary `tirocrypt-pkcs11`)
 
@@ -183,6 +188,7 @@ Implemented purely on existing `reqwest` (`rustls-tls`), `rustls`, `base64`, `se
   - **`aes-gcm` (default, `CKM_AES_GCM`):** Generates a 12-byte random IV via HSM RNG (`generate_random`) or `OsRng`, encrypts with `aad` passed in `GcmParams` and 128-bit tag, stores envelope `0x01 || iv[12] || ct_with_tag`.
   - **`aes-key-wrap-pad` (optional fallback, `CKM_AES_KEY_WRAP_PAD` RFC 5649):** Because RFC 5649 has no native AAD parameter, wraps `SHA-256(aad)[32] || rk[32]` (64 bytes) and verifies `SHA-256(aad)` in constant time (`subtle::ConstantTimeEq`) after unwrapping — guaranteeing generation/seal-type AAD binding even on HSMs without `CKM_AES_GCM`! Stores envelope `0x02 || wrapped_bytes`.
 - **Client adapter (`crates/vault-server/src/seal_pkcs11_uds.rs`):** Thin `UnixStream` + `serde_json` client implementing `RootKeyWrapper` inside `tirocryptd` (**zero new crates**). Refuses to connect if the socket path is not owned by the current UID or is group/world-accessible (Unix permission check `mode & 0o077 == 0`).
+- **Helper Key Allowlist & Packaging *(Engineering Call)*:** `tirocrypt-pkcs11` accepts `--key-label` (active wrap key) plus repeatable `--previous-key-label` (unwrap-only during wrap-key rotation), failing closed if `unwrap` requests any unlisted key or if multiple HSM objects share a label. Package `tirocrypt-pkcs11` in a **separate** `Dockerfile.pkcs11` (and separate `tirocrypt-pkcs11-linux-{arch}.tar.gz` release archive in `release.yml`), leaving the main `Dockerfile` and core `tirocrypt` image completely free of `cryptoki`/PKCS#11 dependencies. Helm sidecar integration is documented as an example in this milestone; full Helm HA/sidecar templates stay in the HA milestone.
 
 ### 4.6 Lifecycle, State Machine & Seal Migration
 
@@ -190,12 +196,12 @@ Implemented purely on existing `reqwest` (`rustls-tls`), `rustls`, `base64`, `se
 |---|---|---|
 | **Boot (`Uninitialized`)** | Stays `Uninitialized` | Stays `Uninitialized` |
 | **Boot (`Sealed`, persisted metadata)** | Stays `Sealed` until `T` shares | Attempts `auto_unseal()` once on startup (with bounded retries). Success → `Unsealed` + `sys.auto_unseal_complete` audit event. Failure → logs sanitized error, **stays `Sealed` (fails closed, does not crash-loop)**; emits `sys.auto_unseal_failed` audit event. |
-| **`POST /v1/sys/init`** | Generates `RK`, `T`-of-`N` shares, stays `Sealed` | Generates `RK`, `T`-of-`N` **recovery shares**, wraps `RK` externally, persists metadata, **auto-unseals immediately**, returns `shares` + `bootstrap_token` + `metadata` (if external wrap fails during `init`, fails cleanly with zero metadata persisted!). |
+| **`POST /v1/sys/init`** | Generates `RK`, `T`-of-`N` shares, stays `Sealed` | Generates `RK`, `T`-of-`N` **recovery shares**, wraps `RK` externally **and immediately verifies `wrapper.unwrap()` round-trip** *(catches write-only KMS/HSM permissions before persisting anything!)*, persists metadata, emits `sys.init` (`UnsealedPending`), then attempts to attach the audit keypair & emit signed `sys.auto_unseal_complete`. **If post-persist attach/audit fails *(Engineering Call)*:** fails safe to `Sealed` **and still returns `200`** with `shares`, `bootstrap_token`, `metadata`, and `auto_unseal_warning` so the operator never loses their only copy of recovery shares or bootstrap token! |
 | **`POST /v1/sys/unseal` (share)** | Submits Shamir share | Submits Shamir **recovery** share (works identically even if HSM/KMS is down!). |
-| **`POST /v1/sys/unseal/auto`** | Returns `400 INVALID_INPUT` | Retries `auto_unseal()` while `Sealed` (unauthenticated on strict `RateTier::Unseal` bucket, matching `/v1/sys/unseal`!). Returns updated `SealStatusResponse`. |
+| **`POST /v1/sys/unseal/auto`** | Returns `400 INVALID_INPUT` | Reloads latest `SealMetadata` from storage *(Engineering Call — prevents stale metadata on sealed peer pods)* and retries `auto_unseal()` while `Sealed` (unauthenticated on strict `RateTier::Unseal` bucket, matching `/v1/sys/unseal`!). Returns updated `SealStatusResponse`. |
 | **`POST /v1/sys/seal`** | Zeroizes `RK`, stays `Sealed` | Zeroizes `RK`, stays `Sealed` (**does NOT auto-unseal again** until explicit `POST /v1/sys/unseal/auto`, Shamir recovery shares, or restart). |
-| **`rekey` (`init`/`update`/`cancel`)** | Rotates `SK_gen` shares (`generation + 1`) | Rotates `SK_gen` recovery shares **AND** re-wraps `RK` with `wrapper.wrap(&rk, auto_seal_aad(seal_type, generation + 1))`, persisting atomically via CAS `update_seal_metadata` before switching in-memory state. |
-| **`POST /v1/sys/seal/migrate`** | Migrates `shamir` → configured auto-seal | Migrates `auto-seal` → `shamir` (or new external wrapper key/mechanism). Requires `SystemAdmin` + `Unsealed` + valid quorum of current Shamir shares (`shares: [b64...]`). Increments `generation`, writes atomically via `update_seal_metadata` CAS, emits `sys.seal_migrate` audit event, **zero DEKs re-encrypted**. |
+| **`rekey` (`init`/`update`/`cancel`)** | Rotates `SK_gen` shares (`generation + 1`) | When `metadata.seal_type == configured [seal].type`, rotates `SK_gen` recovery shares **AND** re-wraps `RK` with `wrapper.wrap(&rk, auto_seal_aad(seal_type, generation + 1))`, persisting atomically via CAS `update_seal_metadata` before switching in-memory state. **When `metadata.seal_type != configured [seal].type` *(Engineering Call)*:** rejects `rekey` with `409 CONFLICT` directing the operator to run `POST /v1/sys/seal/migrate` first (zero silent metadata overwrite!). |
+| **`POST /v1/sys/seal/migrate`** | Migrates `shamir` → configured auto-seal (`target: "auto"`) | Migrates between `shamir` and configured auto-seal (or re-wraps under a rotated active `key_id`/mechanism) via explicit `target: "auto" \| "shamir"`. Requires `SystemAdmin` + `Unsealed` + valid quorum of current Shamir shares. **Re-wraps `RK` under the EXISTING `SK_gen` at `generation + 1` *(Engineering Call)*:** existing Shamir recovery shares remain valid (no risky share rotation during migration); operators wanting fresh shares run `rekey` afterward. Persists atomically via `update_seal_metadata` CAS, emits `sys.seal_migrate`, returns `SealStatusBody`, **zero DEKs re-encrypted**. |
 
 - **Config mismatch guard on boot:** If persisted `SealMetadata.seal_type` differs from configured `[seal].seal_type` (e.g. operator configured `pkcs11_uds` before migrating a `shamir` DB), `tirocryptd` logs a clear warning and allows Shamir recovery unseal + `POST /v1/sys/seal/migrate` rather than silently overwriting metadata!
 - **`--dev` mode:** Unaffected — remains pure in-memory `shamir` 1-of-1.
@@ -212,6 +218,7 @@ startup_retry_delay_secs = 2
 profile = "generic"            # "generic" | "transit"
 endpoint = "https://kms.internal:8443"
 key_id = "tirocrypt-root-wrap"
+previous_key_ids = []          # unwrap-only allowlist during wrap-key rotation
 mount = "transit"              # used by "transit" profile
 vault_namespace = ""           # optional X-Vault-Namespace for "transit"
 token_file = "/run/secrets/kms-token"
@@ -224,6 +231,7 @@ allow_insecure_http = false    # unsafe; dev/test only
 [seal.pkcs11_uds]
 socket_path = "/run/tirocrypt-pkcs11/pkcs11.sock"
 key_id = "tirocrypt-root-wrap"
+previous_key_ids = []          # unwrap-only allowlist during wrap-key rotation
 timeout_secs = 10
 ```
 Corresponding env overrides follow existing `TIROCRYPT_` convention (e.g. `TIROCRYPT_SEAL_TYPE`, `TIROCRYPT_SEAL_HTTP_ENDPOINT`, `TIROCRYPT_SEAL_HTTP_TOKEN_FILE`, `TIROCRYPT_SEAL_HTTP_TOKEN`, `TIROCRYPT_SEAL_PKCS11_SOCKET_PATH`, `TIROCRYPT_SEAL_PKCS11_KEY_ID`).
@@ -233,11 +241,11 @@ Corresponding env overrides follow existing `TIROCRYPT_` convention (e.g. `TIROC
 - **REST (`crates/vault-api/src/rest.rs`) & OpenAPI (`docs/openapi.yaml`):**
   - `SealStatusBody` adds `auto_unseal_enabled: bool`.
   - `POST /v1/sys/unseal/auto` (unauthenticated, `RateTier::Unseal` rate limit): triggers auto-unseal retry when `Sealed`; returns `SealStatusBody` (`200`), or `503`/`400` on wrapper failure / wrong seal type.
-  - `POST /v1/sys/seal/migrate` (authenticated `SystemAdmin`, `RateTier::Unseal`): body `{ "shares": ["<b64>", ...] }`, migrates persisted seal between `shamir` and configured auto-seal (or re-wraps under a rotated external `key_id`), returns updated `SealStatusBody`.
+  - `POST /v1/sys/seal/migrate` (authenticated `SystemAdmin`, `RateTier::Unseal`): body `{ "target": "auto" | "shamir", "shares": ["<b64>", ...] }`, migrates persisted seal between `shamir` and configured auto-seal (or re-wraps under a rotated active `key_id`/mechanism), returns updated `SealStatusBody`.
   - Matching gRPC RPCs in `proto/vault/v1/vault.proto` (`AutoUnseal`, `MigrateSeal`, `SealStatusResponse.auto_unseal_enabled` preserving existing field numbers!).
 - **CLI (`crates/vault-cli`):**
   - `tirocrypt-cli unseal --auto` (calls `POST /v1/sys/unseal/auto`)
-  - `tirocrypt-cli seal migrate --share <b64>...` (calls `POST /v1/sys/seal/migrate`)
+  - `tirocrypt-cli seal migrate --target <auto|shamir> --share <b64>...` (calls `POST /v1/sys/seal/migrate`)
 - **Admin Portal (`portal/`):**
   - `ClusterPage.tsx`:
     - When `sealStatus.auto_unseal_enabled === true` (or `seal_type !== 'shamir'`), clearly labels shares as **Shamir Recovery Shares** in Init/Unseal/Rekey UI.
