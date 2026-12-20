@@ -47,14 +47,44 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: dist/
           if-no-files-found: error
+  binaries-pkcs11:
+    needs: [prepare, verify, security]
+    strategy:
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {persist-credentials: false}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: {toolchain: stable}
+      - run: |
+          cargo build --locked --release -p vault-pkcs11 --bin tirocrypt-pkcs11
+          mkdir dist
+          tar -czf dist/tirocrypt-pkcs11-linux-${{ matrix.arch }}.tar.gz LICENSE README.md -C target/release tirocrypt-pkcs11
+      - uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          path: dist/tirocrypt-pkcs11-linux-${{ matrix.arch }}.tar.gz
+          format: spdx-json
+          output-file: dist/tirocrypt-pkcs11-linux-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-pkcs11-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
   images:
     needs: [prepare, verify, security]
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
-          - {context: '.', suffix: ''}
-          - {context: './portal', suffix: '-portal'}
+          - {context: '.', dockerfile: 'Dockerfile', suffix: ''}
+          - {context: '.', dockerfile: 'Dockerfile.pkcs11', suffix: '-pkcs11'}
+          - {context: './portal', dockerfile: 'portal/Dockerfile', suffix: '-portal'}
     env:
       IMAGE: ${{ needs.prepare.outputs.repository }}${{ matrix.suffix }}
     permissions:
@@ -76,6 +106,7 @@ jobs:
         id: build
         with:
           context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.IMAGE }}:${{ github.ref_name }}
@@ -89,7 +120,7 @@ jobs:
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
   publish:
-    needs: [binaries, images]
+    needs: [binaries, binaries-pkcs11, images]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -125,6 +156,14 @@ jobs:
         with:
           subject-path: assets/tirocrypt-linux-arm64.tar.gz
           sbom-path: assets/tirocrypt-linux-arm64.spdx.json
+      - uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2
+        with:
+          subject-path: assets/tirocrypt-pkcs11-linux-amd64.tar.gz
+          sbom-path: assets/tirocrypt-pkcs11-linux-amd64.spdx.json
+      - uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2
+        with:
+          subject-path: assets/tirocrypt-pkcs11-linux-arm64.tar.gz
+          sbom-path: assets/tirocrypt-pkcs11-linux-arm64.spdx.json
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes assets/*.tar.gz assets/*.tgz assets/*.spdx.json assets/SHA256SUMS*

@@ -42,6 +42,9 @@ jobs:
           }
 
           approved_dev = approved | {"ring", "rsa"}
+          per_manifest_approved = {
+              "crates/vault-pkcs11/Cargo.toml": {"cryptoki"},
+          }
 
           root = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
           ws_deps = set(root.get("workspace", {}).get("dependencies", {}).keys())
@@ -49,8 +52,9 @@ jobs:
           assert not extra, f"Unapproved workspace dependencies in Cargo.toml: {sorted(extra)}"
 
           def check_deps(table, manifest, prefix=""):
+              extra_allowed = per_manifest_approved.get(manifest, set())
               for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-                  allow = approved_dev if sec == "dev-dependencies" else approved
+                  allow = (approved_dev if sec == "dev-dependencies" else approved) | extra_allowed
                   for name, spec in table.get(sec, {}).items():
                       if isinstance(spec, dict) and "path" in spec:
                           continue
@@ -61,7 +65,7 @@ jobs:
               check_deps(doc, mf)
               for target_cfg, target_doc in doc.get("target", {}).items():
                   check_deps(target_doc, mf, f"target.{target_cfg}.")
-          print(f"Verified {len(ws_deps)} approved workspace dependencies.")
+          print(f"Verified {len(ws_deps)} approved workspace dependencies and per-manifest allowlist {per_manifest_approved}.")
           PY
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -132,6 +136,31 @@ jobs:
           /tmp/contracts/bin/python scripts/check-openapi.py
           helm lint deploy/helm/tirocrypt --set tlsSecret=test-tls
 
+  pkcs11-softhsm:
+    name: PKCS#11 SoftHSM2 Integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+          check-latest: true
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: {toolchain: stable}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install SoftHSM2 and OpenSC
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends softhsm2 opensc
+
+      - name: Build daemon and PKCS#11 helper
+        run: cargo build --locked -p vault-server -p vault-pkcs11 --bins
+
+      - name: Run SoftHSM2 auto-unseal smoke test (aes-gcm and aes-key-wrap-pad)
+        run: python3 scripts/check-pkcs11-softhsm.py
+
   docker:
     name: Docker Build
     runs-on: ubuntu-latest
@@ -140,6 +169,9 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t tirocrypt:ci .
+
+      - name: Build PKCS#11 helper Docker image
+        run: docker build -f Dockerfile.pkcs11 -t tirocrypt-pkcs11:ci .
 
   portal:
     name: Admin Portal (Tests, Build & Docker)

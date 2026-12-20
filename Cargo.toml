@@ -9,6 +9,7 @@ members = [
     "crates/vault-api",
     "crates/vault-server",
     "crates/vault-cli",
+    "crates/vault-pkcs11",
 ]
 resolver = "2"
 

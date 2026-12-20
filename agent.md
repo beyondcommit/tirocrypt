@@ -1,7 +1,7 @@
 # Working on TiroCrypt
 
 TiroCrypt is a Rust key management service with a React and TypeScript admin
-Portal. Older plans use Strongbox and `strongbox-*`. The nine workspace
+Portal. Older plans use Strongbox and `strongbox-*`. The ten workspace
 crates now live under `crates/vault-*`. Start with the [hardening progress
 log](docs/superpowers/plans/2026-12-20-pre-pilot-hardening.md) and the
 [operator guide](docs/guide.md). Check `git status -sb` before editing.
@@ -10,7 +10,8 @@ log](docs/superpowers/plans/2026-12-20-pre-pilot-hardening.md) and the
 
 1. `vault-server/src/main.rs` parses daemon options. `config.rs` and
    `server.rs` configure storage, authentication, auditing, listeners and
-   shutdown. The binaries are `tirocryptd`, `tirocrypt-cli` and `tirocrypt-kms`.
+   shutdown. The binaries are `tirocryptd`, `tirocrypt-cli`, `tirocrypt-kms`
+   and `tirocrypt-pkcs11` (from the isolated `vault-pkcs11` crate).
 2. `vault-api/src/rest.rs` and `grpc.rs` translate requests to service
    types. Keep authorization, seal checks, version selection, key policy
    and audit decisions in `vault-service/src/service.rs`. Check single
@@ -47,6 +48,14 @@ log](docs/superpowers/plans/2026-12-20-pre-pilot-hardening.md) and the
   serves [Kubernetes KMS v2](proto/kms/v2.proto) on a private Unix socket
   and calls the vault over TLS with a scoped token. It protects Kubernetes
   seeds. The vault still needs its own unseal procedure.
+- `crates/vault-pkcs11` (`tirocrypt-pkcs11`) isolates `cryptoki` and vendor
+  PKCS#11 `.so` drivers in a separate OS process (`Dockerfile.pkcs11` and
+  `tirocrypt-pkcs11-linux-{arch}.tar.gz`). It is the **only** workspace crate
+  permitted to depend on `cryptoki` — keep `cryptoki` out of root
+  `[workspace.dependencies]` and all nine core crates (enforced by CI's
+  per-manifest allowlist). Core `Dockerfile` must remain free of PKCS#11 deps.
+  The `pkcs11-softhsm` CI job runs `scripts/check-pkcs11-softhsm.py` against
+  live SoftHSM2 for both `aes-gcm` and `aes-key-wrap-pad`.
 
 ## Local checks
 

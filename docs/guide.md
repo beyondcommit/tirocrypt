@@ -15,6 +15,7 @@ Run the commands below from the repository root. For a temporary local vault, se
 | `vault-api` | Axum REST transport, Tonic gRPC transport (`vault.v1.VaultService` / `GrpcVaultService`), per-IP token-bucket rate limiting, Prometheus `/metrics`, K8s probes, and hot-reloadable `rustls` (`ring`) TLS 1.3 / mTLS helpers. |
 | `vault-server` | Vault daemon binary (`tirocryptd`) wiring storage, audit, auth, REST, gRPC, `SIGHUP` log/TLS reload, and `SIGINT`/`SIGTERM` shutdown sealing. |
 | `vault-cli` | CLI binary (`tirocrypt-cli`) for cluster lifecycle, Shamir rekey, namespace/key/policy/token administration, data-plane crypto, and offline audit verification. |
+| `vault-pkcs11` | Isolated PKCS#11 auto-unseal helper binary (`tirocrypt-pkcs11`, the only workspace crate permitted to depend on `cryptoki`) serving `aes-gcm` and `aes-key-wrap-pad` over a private `0600` Unix socket. |
 
 ## Building & Testing
 
@@ -47,6 +48,9 @@ See [config/tirocrypt.example.toml](../config/tirocrypt.example.toml) for all co
 - `TIROCRYPT_REST_LISTEN_ADDR` / `TIROCRYPT_GRPC_LISTEN_ADDR`
 - `TIROCRYPT_METRICS_ENABLED` / `TIROCRYPT_METRICS_LISTEN_ADDR`
 - `TIROCRYPT_TLS_CERT_PATH` / `TIROCRYPT_TLS_KEY_PATH` / `TIROCRYPT_TLS_CLIENT_CA_PATH` / `TIROCRYPT_TLS_REQUIRE_CLIENT_CERT` / `TIROCRYPT_TLS_RELOAD_INTERVAL_SECS`
+- `TIROCRYPT_SEAL_TYPE` / `TIROCRYPT_SEAL_STARTUP_RETRIES` / `TIROCRYPT_SEAL_STARTUP_RETRY_DELAY_SECS`
+- `TIROCRYPT_SEAL_HTTP_PROFILE` / `TIROCRYPT_SEAL_HTTP_ENDPOINT` / `TIROCRYPT_SEAL_HTTP_KEY_ID` / `TIROCRYPT_SEAL_HTTP_PREVIOUS_KEY_IDS` / `TIROCRYPT_SEAL_HTTP_MOUNT` / `TIROCRYPT_SEAL_HTTP_VAULT_NAMESPACE` / `TIROCRYPT_SEAL_HTTP_TOKEN_FILE` / `TIROCRYPT_SEAL_HTTP_TOKEN` / `TIROCRYPT_SEAL_HTTP_CA_CERT_PATH` / `TIROCRYPT_SEAL_HTTP_CLIENT_CERT_PATH` / `TIROCRYPT_SEAL_HTTP_CLIENT_KEY_PATH` / `TIROCRYPT_SEAL_HTTP_TIMEOUT_SECS` / `TIROCRYPT_SEAL_HTTP_ALLOW_INSECURE_HTTP`
+- `TIROCRYPT_SEAL_PKCS11_SOCKET_PATH` / `TIROCRYPT_SEAL_PKCS11_KEY_ID` / `TIROCRYPT_SEAL_PKCS11_PREVIOUS_KEY_IDS` / `TIROCRYPT_SEAL_PKCS11_TIMEOUT_SECS`
 - `TIROCRYPT_RATE_LIMIT_ENABLED` / `TIROCRYPT_RATE_LIMIT_REQUESTS_PER_SEC` / `TIROCRYPT_RATE_LIMIT_BURST` / `TIROCRYPT_RATE_LIMIT_UNSEAL_REQUESTS_PER_SEC` / `TIROCRYPT_RATE_LIMIT_UNSEAL_BURST` / `TIROCRYPT_RATE_LIMIT_MAX_TRACKED_IPS`
 - `TIROCRYPT_STORAGE_BACKEND` / `TIROCRYPT_DATABASE_URL` / `TIROCRYPT_STORAGE_MAX_CONNECTIONS`
 - `TIROCRYPT_AUDIT_MODE` / `TIROCRYPT_AUDIT_JSON_FILE_ENABLED` / `TIROCRYPT_AUDIT_JSON_FILE_PATH` / `TIROCRYPT_AUDIT_JSON_FILE_FSYNC` / `TIROCRYPT_AUDIT_STDOUT_ENABLED` / `TIROCRYPT_AUDIT_POSTGRES_ENABLED`
@@ -126,13 +130,97 @@ tirocrypt-cli seal
 
 ### CLI Subcommands
 
-- System: `init`, `unseal`, `seal`, `status`, `audit-pubkey`, `rekey {init, update, cancel, status}`
+- System: `init`, `unseal [--auto]`, `seal [migrate --target <auto|shamir> --share <b64>...]`, `status`, `audit-pubkey`, `rekey {init, update, cancel, status}`
 - Namespaces: `ns {create, list [--offset N --limit N], get}`
 - Keys: `key {create, get, list [--offset N --limit N], versions, rotate, update, delete, cancel-delete, purge-versions}`
 - Policies & bindings: `policy {create, update, get, list [--offset N --limit N], bindings, delete, bind, unbind}`
 - Tokens: `token {create, list [--offset N --limit N], revoke}`
 - Data plane: `encrypt`, `decrypt`, `rewrap`, `datakey {generate, decrypt}`
 - Audit: `audit {query, verify --pubkey <b64> <file>}`
+
+## Auto-Unseal (`http_kms`, `pkcs11_uds` & `tirocrypt-pkcs11`)
+
+TiroCrypt supports pluggable auto-unseal while **always retaining mandatory `T`-of-`N` Shamir recovery shares** alongside the external wrapper. The 32-byte root key (`RK`) is dual-wrapped under both the Shamir recovery key (`SK_gen`) and the external wrapper using generation- and seal-type-bound AAD (`"vault:v1:auto-seal-rk" || generation_be || seal_type`). `--dev` mode remains pure in-memory `shamir` (1-of-1) and rejects external seal configuration.
+
+### Option 1: HTTP/KMS Wrapper (`seal.type = "http_kms"`)
+
+Built directly into `tirocryptd` using `reqwest` + `rustls` (zero new crates). Enforces `https://` unless `allow_insecure_http = true` (dev/test only), supports custom CA bundles (`ca_cert_path`) and mTLS (`client_cert_path` / `client_key_path`), and reloads `token_file` on each call (falling back to `TIROCRYPT_SEAL_HTTP_TOKEN`). Set `previous_key_ids` as an unwrap-only allowlist during wrap-key rotation.
+
+- **`profile = "generic"`** — Calls `POST {endpoint}/wrap` and `POST {endpoint}/unwrap` with `Authorization: Bearer <token>`, JSON fields `plaintext_b64` / `ciphertext_b64`, `aad_b64`, and `key_id`.
+- **`profile = "transit"`** (HashiCorp Vault / OpenBao Transit) — Calls `POST {endpoint}/v1/{mount}/encrypt/{key_id}` and `POST {endpoint}/v1/{mount}/decrypt/{key_id}` with `X-Vault-Token` (and optional `X-Vault-Namespace`). Path segments (`mount`, `key_id`, `previous_key_ids`) are validated against `^[a-zA-Z0-9._-]+$`.
+  - **Mandatory Transit setting:** Create the Vault/OpenBao Transit key with **`derived=true`**. TiroCrypt always sends `"context": "<aad_b64>"` on every encrypt and decrypt request to bind the wrapped root key to `generation` and `seal_type`; non-derived Transit keys will reject requests containing `context`.
+
+```toml
+[seal]
+type = "http_kms"
+startup_retries = 3
+startup_retry_delay_secs = 2
+
+[seal.http_kms]
+profile = "transit"
+endpoint = "https://vault.internal:8200"
+mount = "transit"
+key_id = "tirocrypt-root-wrap"
+previous_key_ids = []
+token_file = "/run/secrets/vault-token"
+ca_cert_path = "/etc/tirocrypt/tls/kms-ca.crt"
+timeout_secs = 10
+```
+
+### Option 2: Isolated PKCS#11 Helper (`seal.type = "pkcs11_uds"` + `tirocrypt-pkcs11`)
+
+Vendor PKCS#11 C libraries (`.so`) never load into `tirocryptd`. Instead, the standalone `tirocrypt-pkcs11` binary (built from `crates/vault-pkcs11` and packaged separately in [Dockerfile.pkcs11](../Dockerfile.pkcs11) and `tirocrypt-pkcs11-linux-{arch}.tar.gz`) loads the PKCS#11 module in its own OS process and serves wrap/unwrap over a newline-delimited JSON Unix domain socket with a 64 KiB frame cap.
+
+- **Socket & UID requirements:** Both `tirocrypt-pkcs11` and `tirocryptd` must run as the **same non-root UID** (both container images default to `10001:10001`). The helper enforces a `0700` parent directory and `0600` socket file (refusing symlinks and regular files). Effective UID ownership checks read Linux `/proc/self/status`; symlink, socket-type, and strict `0700`/`0600` DAC permission checks apply on all Unix platforms.
+- **PIN hygiene:** Supply the token User PIN via `--pin-file <path>` (trims a single trailing `\r?\n`) or `TIROCRYPT_PKCS11_PIN` (zeroized in memory). There is intentionally no `--pin` CLI flag.
+- **Mechanisms:**
+  - `--mechanism aes-gcm` (default, `CKM_AES_GCM`): envelope `0x01 || iv[12] || ct_with_tag` with HSM-generated 12-byte IV, AAD in `GcmParams`, and 128-bit tag.
+  - `--mechanism aes-key-wrap-pad` (RFC 5649 fallback, `CKM_AES_KEY_WRAP_PAD`): envelope `0x02 || wrapped_bytes` wrapping `SHA-256(aad)[32] || rk[32]`, verifying `SHA-256(aad)` in constant time on unwrap.
+- **Key rotation allowlist:** Pass `--key-label <active>` (wrap and unwrap) plus repeatable `--previous-key-label <old>` (unwrap-only). Configure matching `key_id` and `previous_key_ids` under `[seal.pkcs11_uds]`.
+
+```sh
+tirocrypt-pkcs11 \
+  --socket /run/tirocrypt-pkcs11/pkcs11.sock \
+  --library /usr/lib/softhsm/libsofthsm2.so \
+  --token-label tirocrypt \
+  --pin-file /run/secrets/hsm-pin \
+  --key-label tirocrypt-root-wrap \
+  --mechanism aes-gcm
+```
+
+```toml
+[seal]
+type = "pkcs11_uds"
+startup_retries = 3
+startup_retry_delay_secs = 2
+
+[seal.pkcs11_uds]
+socket_path = "/run/tirocrypt-pkcs11/pkcs11.sock"
+key_id = "tirocrypt-root-wrap"
+previous_key_ids = []
+timeout_secs = 10
+```
+
+In Kubernetes, run `tirocrypt-pkcs11` as a sidecar container sharing an `emptyDir` mounted at `/run/tirocrypt-pkcs11`, with `securityContext.runAsUser: 10001`, `runAsGroup: 10001`, and the vendor `.so` library + PIN secret mounted read-only into the sidecar only. Run the disposable SoftHSM2 smoke test locally with:
+
+```sh
+python3 scripts/check-pkcs11-softhsm.py
+```
+
+### Lifecycle, Migration & Outage Runbook
+
+- **Initialization (`POST /v1/sys/init`):** Verifies a full `wrap()` + `unwrap()` round-trip before persisting metadata, writes `seal_metadata`, and immediately attempts to unseal and attach the audit signer. If post-persist attach/audit fails, `tirocryptd` fails safe to `Sealed` and still returns HTTP `200` with `shares`, `bootstrap_token`, and `auto_unseal_warning` so recovery credentials are never lost.
+- **Emergency `seal`:** `POST /v1/sys/seal` zeroizes `RK` and stays **`Sealed`**. It does **not** automatically re-unseal until an operator runs `POST /v1/sys/unseal/auto` (`tirocrypt-cli unseal --auto`), submits `T` Shamir recovery shares, or restarts `tirocryptd`.
+- **Migrating seals (`auto` ↔ `shamir`):** While `Unsealed` with a `SystemAdmin` token and a valid quorum of existing Shamir shares, migrate atomically without re-encrypting any namespace/key DEKs or rotating `SK_gen` (existing recovery shares remain valid at `generation + 1`):
+  ```sh
+  tirocrypt-cli seal migrate --target shamir --share "$SHARE_1" --share "$SHARE_2"
+  tirocrypt-cli seal migrate --target auto --share "$SHARE_1" --share "$SHARE_2"
+  ```
+- **Config / persisted `seal_type` mismatch:** If `[seal].type = "shamir"` while persisted `seal_metadata.seal_type != "shamir"`, the Admin Portal still shows **Retry Auto-Unseal** (reflecting persisted metadata), and clicking it returns HTTP `400`. Recover by unsealing with Shamir recovery shares and running `POST /v1/sys/seal/migrate` with `target: "shamir"` (or `tirocrypt-cli seal migrate --target shamir`). Likewise, `rekey` returns `409 CONFLICT` when persisted `seal_type != configured [seal].type` — migrate first before rekeying.
+- **Outage & failover runbook:**
+  1. If the external HSM/KMS or `tirocrypt-pkcs11` sidecar is unreachable at boot, `tirocryptd` logs a sanitized error, emits `sys.auto_unseal_failed`, and **stays `Sealed`** rather than crash-looping.
+  2. For urgent recovery while the external wrapper is offline, submit `T` Shamir recovery shares via `POST /v1/sys/unseal` (or `tirocrypt-cli unseal --stdin`).
+  3. Once the external wrapper/sidecar recovers, run `tirocrypt-cli unseal --auto` (`POST /v1/sys/unseal/auto`), which reloads the latest persisted `seal_metadata` from storage before unsealing. If migrating away permanently from a failed HSM/KMS, unseal via Shamir recovery shares and run `tirocrypt-cli seal migrate --target shamir`.
 
 ## Admin Portal
 

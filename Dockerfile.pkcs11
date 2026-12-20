@@ -1,0 +1,31 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.100.1-bookworm AS builder
+
+WORKDIR /usr/src/tirocrypt
+
+COPY Cargo.toml Cargo.lock ./
+COPY proto ./proto
+COPY crates ./crates
+
+RUN cargo build --locked --release -p vault-pkcs11 --bin tirocrypt-pkcs11
+
+FROM debian:bookworm-slim AS runtime
+
+# Mount your HSM vendor PKCS#11 shared library (.so) read-only at runtime
+# (or build a disposable test image installing softhsm2).
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 --system tirocrypt \
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin tirocrypt \
+    && mkdir -p /run/tirocrypt-pkcs11 \
+    && chown 10001:10001 /run/tirocrypt-pkcs11 \
+    && chmod 0700 /run/tirocrypt-pkcs11
+
+COPY --from=builder /usr/src/tirocrypt/target/release/tirocrypt-pkcs11 /usr/local/bin/tirocrypt-pkcs11
+
+USER 10001:10001
+
+ENTRYPOINT ["/usr/local/bin/tirocrypt-pkcs11"]

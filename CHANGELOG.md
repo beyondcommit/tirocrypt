@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added pluggable Auto-Unseal (`http_kms` supporting `generic` and Vault/OpenBao `transit` profiles, and `pkcs11_uds` backed by the isolated `tirocrypt-pkcs11` helper crate/binary and `Dockerfile.pkcs11`), additive `0003_auto_unseal.sql` migration, mandatory Shamir recovery shares, `POST /v1/sys/unseal/auto`, `POST /v1/sys/seal/migrate`, CLI commands, Admin Portal recovery UI, and a live SoftHSM2 CI smoke test (`scripts/check-pkcs11-softhsm.py`).
 - Replaced `chrono` with `time`. Rust callers now use `OffsetDateTime`. REST timestamps, stored data and signed audit logs retain their existing formats.
 
 - Added loopback-only ephemeral evaluator mode and an authenticated identity endpoint.
