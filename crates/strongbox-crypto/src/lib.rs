@@ -1,15 +1,26 @@
 #![forbid(unsafe_code)]
 
+pub mod aead;
 pub mod audit_signer;
+pub mod envelope;
 pub mod gf256;
 pub mod kdf;
+pub mod seal;
 pub mod shamir;
 pub mod wrap;
 
+pub use aead::{
+    Aes256GcmSivEngine, CipherRegistry, HkdfAes256GcmEngine, XChaCha20Poly1305Engine,
+};
 pub use audit_signer::{decode_hex_32, encode_hex_32, AuditKeypair};
+pub use envelope::{
+    decode_binary, decode_rest, encode_binary, encode_rest, ParsedEnvelope, COMMIT_TAG_LEN,
+    ENVELOPE_FORMAT_VERSION, REST_PREFIX,
+};
 pub use kdf::{
     derive_audit_sign_seed, derive_message_keys, derive_namespace_kek, derive_seal_canary_key,
     derive_token_hash_key, hash_token,
 };
+pub use seal::{ShamirSeal, SEAL_TYPE};
 pub use shamir::{reconstruct_secret, split_secret};
 pub use wrap::{unwrap_dek, wrap_dek, DEK_LEN, WRAP_NONCE_LEN};
