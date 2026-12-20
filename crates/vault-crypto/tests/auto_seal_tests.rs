@@ -1013,3 +1013,109 @@ fn sync_metadata_unsealed_rejects_foreign_canary_leaving_rk_and_metadata_unchang
     assert_eq!(block_on(s1.root_key()).unwrap(), s_rk);
     assert_eq!(s1.metadata(), Some(s_init.metadata));
 }
+
+#[test]
+fn sync_metadata_tolerates_microsecond_truncated_created_at_and_emits_micros() {
+    let wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x85));
+    let auto_origin = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let auto_init = block_on(auto_origin.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    assert_eq!(auto_init.metadata.created_at.nanosecond() % 1_000, 0);
+
+    let auto_rekey = block_on(auto_origin.prepare_rekey(
+        &auto_init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    assert_eq!(auto_rekey.metadata.created_at.nanosecond() % 1_000, 0);
+
+    let auto_migrated = block_on(
+        auto_origin.prepare_seal_migration(&auto_init.shares[..2], SealMigrationTarget::Shamir),
+    )
+    .unwrap();
+    assert_eq!(auto_migrated.created_at.nanosecond() % 1_000, 0);
+
+    let shamir_origin = ShamirSeal::new_uninitialized();
+    let shamir_init = block_on(shamir_origin.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    assert_eq!(shamir_init.metadata.created_at.nanosecond() % 1_000, 0);
+
+    let shamir_rekey = block_on(shamir_origin.prepare_rekey(
+        &shamir_init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    assert_eq!(shamir_rekey.metadata.created_at.nanosecond() % 1_000, 0);
+
+    // Simulate legacy/in-memory metadata carrying sub-microsecond precision that Postgres truncates.
+    let sub_micro_ts =
+        time::OffsetDateTime::from_unix_timestamp_nanos(1_766_200_000_123_456_789).unwrap();
+    let micro_ts =
+        time::OffsetDateTime::from_unix_timestamp_nanos(1_766_200_000_123_456_000).unwrap();
+    let next_micro_ts =
+        time::OffsetDateTime::from_unix_timestamp_nanos(1_766_200_000_123_457_000).unwrap();
+
+    let mut sub_micro_meta = auto_init.metadata.clone();
+    sub_micro_meta.created_at = sub_micro_ts;
+    let mut pg_roundtripped = sub_micro_meta.clone();
+    pg_roundtripped.created_at = micro_ts;
+
+    let seal = AutoSeal::new_sealed(sub_micro_meta.clone(), Some(wrapper));
+    block_on(seal.submit_unseal_share(auto_init.shares[0].clone())).unwrap();
+    assert_eq!(seal.progress(), 1);
+
+    // Sealed: microsecond-truncated created_at must NOT clear pending shares.
+    block_on(seal.reload_metadata(pg_roundtripped.clone())).unwrap();
+    assert_eq!(seal.progress(), 1);
+    assert_eq!(
+        block_on(seal.sync_metadata(pg_roundtripped.clone())).unwrap(),
+        SealState::Sealed
+    );
+    assert_eq!(seal.progress(), 1);
+
+    // Unsealed: microsecond-truncated created_at must stay idempotent without Conflict.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(
+        block_on(seal.sync_metadata(pg_roundtripped)).unwrap(),
+        SealState::Unsealed
+    );
+    assert_eq!(
+        block_on(seal.root_key()).unwrap(),
+        auto_init.bootstrap_root_key
+    );
+
+    // A full-microsecond difference at the same generation must still fail with Conflict.
+    let mut diff_micro = sub_micro_meta.clone();
+    diff_micro.created_at = next_micro_ts;
+    assert!(matches!(
+        block_on(seal.sync_metadata(diff_micro)).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+
+    // Invalid canary_nonce and wrapped_rk_nonce lengths are rejected by validate_metadata_invariants.
+    let mut bad_canary_nonce = sub_micro_meta.clone();
+    bad_canary_nonce.canary_nonce = vec![0xAA; 11];
+    assert!(matches!(
+        block_on(seal.sync_metadata(bad_canary_nonce)).unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+
+    let mut bad_wrap_nonce = sub_micro_meta;
+    bad_wrap_nonce.wrapped_rk_nonce = Some(vec![0xBB; 11]);
+    assert!(matches!(
+        block_on(seal.sync_metadata(bad_wrap_nonce)).unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+}

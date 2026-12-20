@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rand_core::{OsRng, RngCore};
-use time::OffsetDateTime;
 use vault_core::{
     CoreError, RootKeyWrapper, Seal, SealInitConfig, SealInitOutput, SealMetadata,
     SealMigrationTarget, SealState, SecretBytes, UnsealProgress, WrappedKeyBlob,
@@ -16,8 +15,8 @@ use vault_core::{
 use zeroize::Zeroizing;
 
 use crate::seal::{
-    encrypt_canary, recover_root_and_seal_key, recover_root_key, validate_init_config,
-    validate_share, ShamirSeal, ROOT_KEY_LEN, SEAL_TYPE,
+    encrypt_canary, now_utc_micros, recover_root_and_seal_key, recover_root_key,
+    validate_init_config, validate_share, ShamirSeal, ROOT_KEY_LEN, SEAL_TYPE,
 };
 use crate::{shamir, wrap};
 
@@ -152,7 +151,7 @@ impl Seal for AutoSeal {
                 auto_seal_ciphertext: Some(blob.ciphertext),
                 auto_seal_key_id: Some(blob.key_id),
                 auto_seal_mechanism: Some(blob.mechanism),
-                created_at: OffsetDateTime::now_utc(),
+                created_at: now_utc_micros(),
             }
         } else {
             SealMetadata {
@@ -167,7 +166,7 @@ impl Seal for AutoSeal {
                 auto_seal_ciphertext: None,
                 auto_seal_key_id: None,
                 auto_seal_mechanism: None,
-                created_at: OffsetDateTime::now_utc(),
+                created_at: now_utc_micros(),
             }
         };
 
@@ -315,7 +314,7 @@ impl Seal for AutoSeal {
             auto_seal_ciphertext,
             auto_seal_key_id,
             auto_seal_mechanism,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: now_utc_micros(),
         };
 
         Ok(SealInitOutput {
@@ -382,7 +381,7 @@ impl Seal for AutoSeal {
             auto_seal_ciphertext,
             auto_seal_key_id,
             auto_seal_mechanism,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: now_utc_micros(),
         })
     }
 

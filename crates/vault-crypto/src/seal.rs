@@ -46,6 +46,30 @@ pub(crate) fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn truncate_to_micros(ts: OffsetDateTime) -> OffsetDateTime {
+    ts.replace_nanosecond((ts.nanosecond() / 1_000) * 1_000)
+        .unwrap_or(ts)
+}
+
+pub(crate) fn now_utc_micros() -> OffsetDateTime {
+    truncate_to_micros(OffsetDateTime::now_utc())
+}
+
+fn metadata_eq_at_micros(a: &SealMetadata, b: &SealMetadata) -> bool {
+    a.seal_type == b.seal_type
+        && a.threshold == b.threshold
+        && a.shares == b.shares
+        && a.canary_ciphertext == b.canary_ciphertext
+        && a.canary_nonce == b.canary_nonce
+        && a.generation == b.generation
+        && a.wrapped_rk == b.wrapped_rk
+        && a.wrapped_rk_nonce == b.wrapped_rk_nonce
+        && a.auto_seal_ciphertext == b.auto_seal_ciphertext
+        && a.auto_seal_key_id == b.auto_seal_key_id
+        && a.auto_seal_mechanism == b.auto_seal_mechanism
+        && truncate_to_micros(a.created_at) == truncate_to_micros(b.created_at)
+}
+
 pub(crate) fn validate_metadata_invariants(
     metadata: &SealMetadata,
     allow_legacy_unwrapped: bool,
@@ -65,8 +89,19 @@ pub(crate) fn validate_metadata_invariants(
             "seal metadata threshold must satisfy 1 <= threshold <= shares".into(),
         ));
     }
+    if metadata.canary_nonce.len() != CANARY_NONCE_LEN {
+        return Err(CoreError::InvalidInput(
+            "seal canary nonce must be 12 bytes".into(),
+        ));
+    }
     match (&metadata.wrapped_rk, &metadata.wrapped_rk_nonce) {
-        (Some(_), Some(_)) => {}
+        (Some(_), Some(wrapped_rk_nonce)) => {
+            if wrapped_rk_nonce.len() != wrap::WRAP_NONCE_LEN {
+                return Err(CoreError::InvalidInput(
+                    "seal wrapped_rk_nonce must be 12 bytes".into(),
+                ));
+            }
+        }
         (None, None) if allow_legacy_unwrapped => {}
         (None, None) => {
             return Err(CoreError::InvalidInput(
@@ -339,7 +374,7 @@ impl ShamirSeal {
                         "cannot reload stale seal metadata generation".into(),
                     ));
                 }
-                if *current != metadata {
+                if !metadata_eq_at_micros(current, &metadata) {
                     pending_shares.clear();
                     *current = metadata;
                     guard.epoch = guard.epoch.wrapping_add(1);
@@ -373,7 +408,7 @@ impl ShamirSeal {
                         "cannot sync stale seal metadata generation".into(),
                     ));
                 }
-                if *current != metadata {
+                if !metadata_eq_at_micros(current, &metadata) {
                     pending_shares.clear();
                     *current = metadata;
                     guard.epoch = guard.epoch.wrapping_add(1);
@@ -390,7 +425,7 @@ impl ShamirSeal {
                     ));
                 }
                 if metadata.generation == current.generation {
-                    return if *current == metadata {
+                    return if metadata_eq_at_micros(current, &metadata) {
                         Ok(SealState::Unsealed)
                     } else {
                         Err(CoreError::Conflict(
@@ -504,7 +539,7 @@ impl Seal for ShamirSeal {
             auto_seal_ciphertext: None,
             auto_seal_key_id: None,
             auto_seal_mechanism: None,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: now_utc_micros(),
         };
 
         // Transition immediately to Sealed without retaining root_key in memory.
@@ -684,7 +719,7 @@ impl Seal for ShamirSeal {
             auto_seal_ciphertext: None,
             auto_seal_key_id: None,
             auto_seal_mechanism: None,
-            created_at: OffsetDateTime::now_utc(),
+            created_at: now_utc_micros(),
         };
 
         Ok(SealInitOutput {

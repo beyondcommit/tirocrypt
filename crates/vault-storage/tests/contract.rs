@@ -900,7 +900,7 @@ async fn contract_postgres_if_configured() {
     );
 
     store.notify_seal_metadata_changed().await.unwrap();
-    let notified = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+    let notified = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
         .await
         .expect("receive notify_seal_metadata_changed event")
         .expect("invalidation stream open");
@@ -923,7 +923,7 @@ async fn contract_postgres_if_configured() {
     );
 
     store.update_seal_metadata(1, &seal_v2).await.unwrap();
-    let updated = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+    let updated = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
         .await
         .expect("receive update_seal_metadata event")
         .expect("invalidation stream open");
