@@ -1,6 +1,8 @@
 //! Tonic gRPC transport adapter calling `strongbox_service::VaultService`.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, TimeZone, Utc};
 use prost_types::Timestamp;
@@ -8,21 +10,23 @@ use strongbox_core::types::DEFAULT_MAX_PAYLOAD_BYTES;
 use strongbox_core::{
     Action, AuditEvent, AuditOutcome, AuditPage, AuditQuery, AuthMethod, AuthRequest,
     Authenticator, ChainStatus, CipherAlgorithm, CoreError, Effect, KeySpec, KeyState,
-    KeyUsageFlags, Namespace, Policy, PolicyBinding, PolicyRule, RotationPolicy, SealState,
-    SecretBytes, ServiceTokenMetadata, SubjectType,
+    KeyUsageFlags, KeyVersionMetadata, Namespace, Pagination, Policy, PolicyBinding, PolicyRule,
+    RekeyStatus, RotationPolicy, SealState, SecretBytes, ServiceTokenMetadata, SubjectType,
+    VersionState,
 };
 use strongbox_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
-    GenerateDataKeyRequest, InitRequest, RequestContext, RewrapRequest, UpdateKeySpecPolicyRequest,
-    VaultService,
+    GenerateDataKeyRequest, InitRequest, RekeyInitRequest, RekeyUpdateRequest, RequestContext,
+    RewrapRequest, UpdateKeySpecPolicyRequest, VaultService,
 };
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
 
-use crate::error::{to_error_body, to_tonic_status};
+use crate::error::{error_code, to_error_body, to_tonic_status};
 use crate::proto::vault_service_server::VaultService as GrpcVaultService;
 use crate::proto::{self, batch_decrypt_result, batch_encrypt_result, batch_rewrap_result};
+use crate::rate_limit::{RateLimitConfig, RateLimiter, RateTier};
 use crate::tls::extract_peer_identities;
 
 const MAX_REQUEST_ID_LEN: usize = 128;
@@ -31,20 +35,108 @@ const MAX_REQUEST_ID_LEN: usize = 128;
 pub struct StrongboxGrpcService {
     service: Arc<VaultService>,
     authenticator: Arc<dyn Authenticator>,
+    rate_limiter: Arc<RateLimiter>,
 }
 
 impl StrongboxGrpcService {
-    /// Constructs a new gRPC adapter backed by `service` and `authenticator`.
+    /// Constructs a new gRPC adapter backed by `service` and `authenticator` with default rate limiting.
     pub fn new(service: Arc<VaultService>, authenticator: Arc<dyn Authenticator>) -> Self {
+        Self::with_rate_limiter(
+            service,
+            authenticator,
+            Arc::new(RateLimiter::new(RateLimitConfig::default())),
+        )
+    }
+
+    /// Constructs a new gRPC adapter with an explicit [`RateLimiter`].
+    pub fn with_rate_limiter(
+        service: Arc<VaultService>,
+        authenticator: Arc<dyn Authenticator>,
+        rate_limiter: Arc<RateLimiter>,
+    ) -> Self {
         Self {
             service,
             authenticator,
+            rate_limiter,
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn check_rate_limit(
+        &self,
+        remote_addr: Option<SocketAddr>,
+        tier: RateTier,
+    ) -> Result<(), Status> {
+        let ip = remote_addr
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        if let Err(retry_after_secs) = self.rate_limiter.check(ip, tier) {
+            self.service.metrics().record_rate_limited(tier.as_label());
+            return Err(to_tonic_status(CoreError::RateLimited { retry_after_secs }));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish<T>(
+        &self,
+        op: &'static str,
+        started: Instant,
+        res: Result<Response<T>, Status>,
+    ) -> Result<Response<T>, Status> {
+        let outcome = match &res {
+            Ok(_) => "ok",
+            Err(status)
+                if matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied) =>
+            {
+                "denied"
+            }
+            Err(_) => "error",
+        };
+        self.service
+            .metrics()
+            .record_request(op, outcome, started.elapsed().as_secs_f64());
+        res
+    }
+
+    async fn record_auth_failure_best_effort(
+        &self,
+        method_hint: Option<AuthMethod>,
+        request_id: String,
+        client_addr: Option<String>,
+        err: &CoreError,
+    ) {
+        if let Err(audit_err) = self
+            .service
+            .record_auth_failure(method_hint, request_id, client_addr, error_code(err))
+            .await
+        {
+            tracing::warn!(error = %audit_err, "failed to record auth failure audit event");
         }
     }
 
     #[allow(clippy::result_large_err)]
     async fn authenticate<T>(&self, req: &Request<T>) -> Result<RequestContext, Status> {
-        let bearer_token = extract_bearer_token(req).map_err(to_tonic_status)?;
+        let request_id = extract_request_id(req);
+        let client_addr = req.remote_addr().map(|a| a.to_string());
+        let has_auth_header = req.metadata().get("authorization").is_some();
+        let has_mtls = req.peer_certs().is_some_and(|certs| !certs.is_empty());
+
+        let bearer_token = match extract_bearer_token(req) {
+            Ok(tok) => tok,
+            Err(err) => {
+                let hint = infer_auth_method_hint(has_auth_header, has_mtls, None);
+                self.record_auth_failure_best_effort(hint, request_id, client_addr, &err)
+                    .await;
+                return Err(to_tonic_status(err));
+            }
+        };
+        let method_hint = infer_auth_method_hint(
+            has_auth_header,
+            has_mtls,
+            bearer_token.as_ref().map(SecretBytes::as_bytes),
+        );
+
         let mut auth_req = AuthRequest {
             bearer_token,
             ..Default::default()
@@ -53,18 +145,48 @@ impl StrongboxGrpcService {
             let identities = extract_peer_identities(certs.as_slice());
             identities.apply_to_auth_request(&mut auth_req);
         }
-        let principal = self
-            .authenticator
-            .authenticate(&auth_req)
-            .await
-            .map_err(to_tonic_status)?
-            .ok_or_else(|| to_tonic_status(CoreError::Unauthenticated))?;
+        let principal = match self.authenticator.authenticate(&auth_req).await {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                let err = CoreError::Unauthenticated;
+                self.record_auth_failure_best_effort(method_hint, request_id, client_addr, &err)
+                    .await;
+                return Err(to_tonic_status(err));
+            }
+            Err(err) => {
+                self.record_auth_failure_best_effort(method_hint, request_id, client_addr, &err)
+                    .await;
+                return Err(to_tonic_status(err));
+            }
+        };
 
         Ok(RequestContext {
             principal,
-            request_id: extract_request_id(req),
-            client_addr: req.remote_addr().map(|a| a.to_string()),
+            request_id,
+            client_addr,
         })
+    }
+}
+
+fn infer_auth_method_hint(
+    has_auth_header: bool,
+    has_mtls: bool,
+    bearer_bytes: Option<&[u8]>,
+) -> Option<AuthMethod> {
+    if let Some(bytes) = bearer_bytes {
+        if bytes.starts_with(b"sbx_") {
+            Some(AuthMethod::ScopedToken)
+        } else if bytes.iter().filter(|&&b| b == b'.').count() == 2 {
+            Some(AuthMethod::OidcJwt)
+        } else {
+            Some(AuthMethod::ScopedToken)
+        }
+    } else if has_auth_header {
+        None
+    } else if has_mtls {
+        Some(AuthMethod::Mtls)
+    } else {
+        None
     }
 }
 
@@ -406,6 +528,57 @@ fn to_proto_audit_page(page: AuditPage) -> proto::AuditPage {
     }
 }
 
+fn to_proto_rekey_status(status: RekeyStatus) -> proto::RekeyStatusResponse {
+    proto::RekeyStatusResponse {
+        active: status.active,
+        progress: u32::from(status.progress),
+        required_threshold: u32::from(status.required_threshold),
+        new_shares: u32::from(status.new_shares),
+        new_threshold: u32::from(status.new_threshold),
+        generation: status.generation,
+    }
+}
+
+fn to_proto_version_state(state: VersionState) -> i32 {
+    match state {
+        VersionState::Active => proto::VersionState::Active as i32,
+        VersionState::DecryptOnly => proto::VersionState::DecryptOnly as i32,
+        VersionState::Destroyed => proto::VersionState::Destroyed as i32,
+    }
+}
+
+fn to_proto_key_version_metadata(meta: KeyVersionMetadata) -> proto::KeyVersionMetadata {
+    proto::KeyVersionMetadata {
+        version: meta.version,
+        state: to_proto_version_state(meta.state),
+        created_at: Some(to_proto_ts(meta.created_at)),
+    }
+}
+
+fn build_pagination(offset: Option<u64>, limit: Option<u64>) -> Pagination {
+    Pagination {
+        offset: offset.unwrap_or(0),
+        limit: limit.unwrap_or(0),
+    }
+}
+
+fn parse_policy_rules(rules: Vec<proto::PolicyRule>) -> Result<Vec<PolicyRule>, CoreError> {
+    let mut parsed = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let effect = from_proto_effect(rule.effect)?;
+        let mut actions = Vec::with_capacity(rule.actions.len());
+        for act in rule.actions {
+            actions.push(from_proto_action(act)?);
+        }
+        parsed.push(PolicyRule {
+            effect,
+            key_spec_pattern: rule.key_spec_pattern,
+            actions,
+        });
+    }
+    Ok(parsed)
+}
+
 fn parse_allowed_ops(raw: u32) -> Result<KeyUsageFlags, CoreError> {
     let bits = to_u8_field(raw, "allowed_ops")?;
     KeyUsageFlags::from_bits(bits)
@@ -433,22 +606,36 @@ impl GrpcVaultService for StrongboxGrpcService {
 
     async fn seal_status(
         &self,
-        _request: Request<proto::SealStatusRequest>,
+        request: Request<proto::SealStatusRequest>,
     ) -> Result<Response<proto::SealStatusResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("seal_status", started, Err(status));
+        }
         let s = self.service.seal_status().await;
-        Ok(Response::new(proto::SealStatusResponse {
-            state: to_proto_seal_state(s.state),
-            seal_type: s.seal_type,
-            threshold: s.threshold.map(u32::from),
-            shares: s.shares.map(u32::from),
-        }))
+        self.finish(
+            "seal_status",
+            started,
+            Ok(Response::new(proto::SealStatusResponse {
+                state: to_proto_seal_state(s.state),
+                seal_type: s.seal_type,
+                threshold: s.threshold.map(u32::from),
+                shares: s.shares.map(u32::from),
+                progress: u32::from(s.progress),
+                generation: s.generation,
+            })),
+        )
     }
 
     async fn audit_pubkey(
         &self,
-        _request: Request<proto::AuditPubkeyRequest>,
+        request: Request<proto::AuditPubkeyRequest>,
     ) -> Result<Response<proto::AuditPubkeyResponse>, Status> {
-        match self.service.audit_pubkey().await {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("audit_pubkey", started, Err(status));
+        }
+        let res = match self.service.audit_pubkey().await {
             Some(pk) => Ok(Response::new(proto::AuditPubkeyResponse {
                 public_key: pk.to_vec(),
                 algorithm: "ed25519".into(),
@@ -462,65 +649,221 @@ impl GrpcVaultService for StrongboxGrpcService {
                 };
                 Err(to_tonic_status(err))
             }
-        }
+        };
+        self.finish("audit_pubkey", started, res)
     }
 
     async fn init(
         &self,
         request: Request<proto::InitRequest>,
     ) -> Result<Response<proto::InitResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::Unseal) {
+            return self.finish("init", started, Err(status));
+        }
         let req = request.into_inner();
-        let threshold = to_u8_field(req.threshold, "threshold").map_err(to_tonic_status)?;
-        let shares = to_u8_field(req.shares, "shares").map_err(to_tonic_status)?;
-        let resp = self
-            .service
-            .init(InitRequest { threshold, shares })
-            .await
-            .map_err(to_tonic_status)?;
-        let bootstrap_token = std::str::from_utf8(resp.bootstrap_token.as_bytes())
-            .map_err(|_| to_tonic_status(CoreError::Internal("invalid bootstrap token".into())))?
-            .to_owned();
-        Ok(Response::new(proto::InitResponse {
-            shares: resp.shares.iter().map(|s| s.as_bytes().to_vec()).collect(),
-            bootstrap_token,
-            default_namespace_id: resp.default_namespace_id.to_string(),
-            system_admin_policy_id: resp.system_admin_policy_id.to_string(),
-            metadata: Some(proto::SealMetadata {
-                seal_type: resp.metadata.seal_type,
-                threshold: u32::from(resp.metadata.threshold),
-                shares: u32::from(resp.metadata.shares),
-                created_at: Some(to_proto_ts(resp.metadata.created_at)),
-            }),
-        }))
+        let threshold = match to_u8_field(req.threshold, "threshold") {
+            Ok(v) => v,
+            Err(err) => return self.finish("init", started, Err(to_tonic_status(err))),
+        };
+        let shares = match to_u8_field(req.shares, "shares") {
+            Ok(v) => v,
+            Err(err) => return self.finish("init", started, Err(to_tonic_status(err))),
+        };
+        let resp = match self.service.init(InitRequest { threshold, shares }).await {
+            Ok(r) => r,
+            Err(err) => return self.finish("init", started, Err(to_tonic_status(err))),
+        };
+        let bootstrap_token = match std::str::from_utf8(resp.bootstrap_token.as_bytes()) {
+            Ok(t) => t.to_owned(),
+            Err(_) => {
+                return self.finish(
+                    "init",
+                    started,
+                    Err(to_tonic_status(CoreError::Internal(
+                        "invalid bootstrap token".into(),
+                    ))),
+                );
+            }
+        };
+        self.finish(
+            "init",
+            started,
+            Ok(Response::new(proto::InitResponse {
+                shares: resp.shares.iter().map(|s| s.as_bytes().to_vec()).collect(),
+                bootstrap_token,
+                default_namespace_id: resp.default_namespace_id.to_string(),
+                system_admin_policy_id: resp.system_admin_policy_id.to_string(),
+                metadata: Some(proto::SealMetadata {
+                    seal_type: resp.metadata.seal_type,
+                    threshold: u32::from(resp.metadata.threshold),
+                    shares: u32::from(resp.metadata.shares),
+                    created_at: Some(to_proto_ts(resp.metadata.created_at)),
+                    generation: resp.metadata.generation,
+                }),
+            })),
+        )
     }
 
     async fn unseal(
         &self,
         request: Request<proto::UnsealRequest>,
     ) -> Result<Response<proto::UnsealResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::Unseal) {
+            return self.finish("unseal", started, Err(status));
+        }
         let share = SecretBytes::new(request.into_inner().share);
-        let progress = self
+        let res = self
             .service
             .unseal(share)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::UnsealResponse {
-            sealed: progress.sealed,
-            threshold: u32::from(progress.threshold),
-            progress: u32::from(progress.progress),
-        }))
+            .map(|progress| {
+                Response::new(proto::UnsealResponse {
+                    sealed: progress.sealed,
+                    threshold: u32::from(progress.threshold),
+                    progress: u32::from(progress.progress),
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("unseal", started, res)
     }
 
     async fn seal(
         &self,
         request: Request<proto::SealRequest>,
     ) -> Result<Response<proto::SealResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let resp = self.service.seal(&ctx).await.map_err(to_tonic_status)?;
-        Ok(Response::new(proto::SealResponse {
-            sealed: resp.sealed,
-            audit_warning: resp.audit_warning,
-        }))
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("seal", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("seal", started, Err(status)),
+        };
+        let res = self
+            .service
+            .seal(&ctx)
+            .await
+            .map(|resp| {
+                Response::new(proto::SealResponse {
+                    sealed: resp.sealed,
+                    audit_warning: resp.audit_warning,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("seal", started, res)
+    }
+
+    async fn rekey_init(
+        &self,
+        request: Request<proto::RekeyInitRequest>,
+    ) -> Result<Response<proto::RekeyInitResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("rekey_init", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("rekey_init", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let new_shares = match to_u8_field(req.new_shares, "new_shares") {
+            Ok(v) => v,
+            Err(err) => return self.finish("rekey_init", started, Err(to_tonic_status(err))),
+        };
+        let new_threshold = match to_u8_field(req.new_threshold, "new_threshold") {
+            Ok(v) => v,
+            Err(err) => return self.finish("rekey_init", started, Err(to_tonic_status(err))),
+        };
+        let res = self
+            .service
+            .rekey_init(
+                &ctx,
+                RekeyInitRequest {
+                    new_shares,
+                    new_threshold,
+                },
+            )
+            .await
+            .map(|resp| {
+                Response::new(proto::RekeyInitResponse {
+                    nonce: resp.nonce,
+                    status: Some(to_proto_rekey_status(resp.status)),
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("rekey_init", started, res)
+    }
+
+    async fn rekey_status(
+        &self,
+        request: Request<proto::RekeyStatusRequest>,
+    ) -> Result<Response<proto::RekeyStatusResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("rekey_status", started, Err(status));
+        }
+        let status = self.service.rekey_status().await;
+        self.finish(
+            "rekey_status",
+            started,
+            Ok(Response::new(to_proto_rekey_status(status))),
+        )
+    }
+
+    async fn rekey_update(
+        &self,
+        request: Request<proto::RekeyUpdateRequest>,
+    ) -> Result<Response<proto::RekeyUpdateResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::Unseal) {
+            return self.finish("rekey_update", started, Err(status));
+        }
+        let req = request.into_inner();
+        let res = self
+            .service
+            .rekey_update(RekeyUpdateRequest {
+                nonce: req.nonce,
+                share: SecretBytes::new(req.share),
+            })
+            .await
+            .map(|resp| {
+                Response::new(proto::RekeyUpdateResponse {
+                    complete: resp.complete,
+                    status: Some(to_proto_rekey_status(resp.status)),
+                    shares: resp
+                        .shares
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|s| s.as_bytes().to_vec())
+                        .collect(),
+                    audit_warning: resp.audit_warning,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("rekey_update", started, res)
+    }
+
+    async fn rekey_cancel(
+        &self,
+        request: Request<proto::RekeyCancelRequest>,
+    ) -> Result<Response<proto::RekeyStatusResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("rekey_cancel", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("rekey_cancel", started, Err(status)),
+        };
+        let res = self
+            .service
+            .rekey_cancel(&ctx)
+            .await
+            .map(|status| Response::new(to_proto_rekey_status(status)))
+            .map_err(to_tonic_status);
+        self.finish("rekey_cancel", started, res)
     }
 
     // -----------------------------------------------------------------------
@@ -531,41 +874,71 @@ impl GrpcVaultService for StrongboxGrpcService {
         &self,
         request: Request<proto::CreateNamespaceRequest>,
     ) -> Result<Response<proto::Namespace>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let ns = self
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("namespace_create", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("namespace_create", started, Err(status)),
+        };
+        let res = self
             .service
             .create_namespace(&ctx, request.into_inner().name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_namespace(ns)))
+            .map(|ns| Response::new(to_proto_namespace(ns)))
+            .map_err(to_tonic_status);
+        self.finish("namespace_create", started, res)
     }
 
     async fn list_namespaces(
         &self,
         request: Request<proto::ListNamespacesRequest>,
     ) -> Result<Response<proto::ListNamespacesResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let namespaces = self
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("namespace_list", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("namespace_list", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let pagination = build_pagination(req.offset, req.limit);
+        let res = self
             .service
-            .list_namespaces(&ctx)
+            .list_namespaces_paged(&ctx, pagination)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::ListNamespacesResponse {
-            namespaces: namespaces.into_iter().map(to_proto_namespace).collect(),
-        }))
+            .map(|page| {
+                Response::new(proto::ListNamespacesResponse {
+                    namespaces: page.items.into_iter().map(to_proto_namespace).collect(),
+                    total: page.total,
+                    next_offset: page.next_offset,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("namespace_list", started, res)
     }
 
     async fn get_namespace(
         &self,
         request: Request<proto::GetNamespaceRequest>,
     ) -> Result<Response<proto::Namespace>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let ns = self
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("namespace_get", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("namespace_get", started, Err(status)),
+        };
+        let res = self
             .service
             .get_namespace(&ctx, request.into_inner().name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_namespace(ns)))
+            .map(|ns| Response::new(to_proto_namespace(ns)))
+            .map_err(to_tonic_status);
+        self.finish("namespace_get", started, res)
     }
 
     // -----------------------------------------------------------------------
@@ -576,17 +949,30 @@ impl GrpcVaultService for StrongboxGrpcService {
         &self,
         request: Request<proto::CreateKeySpecRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_create", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_create", started, Err(status)),
+        };
         let req = request.into_inner();
-        let algorithm = from_proto_algorithm(req.algorithm).map_err(to_tonic_status)?;
+        let algorithm = match from_proto_algorithm(req.algorithm) {
+            Ok(a) => a,
+            Err(err) => return self.finish("key_create", started, Err(to_tonic_status(err))),
+        };
         let allowed_ops = match req.allowed_ops {
-            Some(raw) => parse_allowed_ops(raw).map_err(to_tonic_status)?,
+            Some(raw) => match parse_allowed_ops(raw) {
+                Ok(flags) => flags,
+                Err(err) => return self.finish("key_create", started, Err(to_tonic_status(err))),
+            },
             None => KeyUsageFlags::ALL,
         };
         let max_payload_bytes = req
             .max_payload_bytes
             .unwrap_or_else(|| u32::try_from(DEFAULT_MAX_PAYLOAD_BYTES).unwrap_or(u32::MAX));
-        let spec = self
+        let res = self
             .service
             .create_key_spec(
                 &ctx,
@@ -601,56 +987,117 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_key_spec(spec)))
+            .map(|spec| Response::new(to_proto_key_spec(spec)))
+            .map_err(to_tonic_status);
+        self.finish("key_create", started, res)
     }
 
     async fn list_key_specs(
         &self,
         request: Request<proto::ListKeySpecsRequest>,
     ) -> Result<Response<proto::ListKeySpecsResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let specs = self
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_list", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_list", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let pagination = build_pagination(req.offset, req.limit);
+        let res = self
             .service
-            .list_key_specs(&ctx, request.into_inner().namespace)
+            .list_key_specs_paged(&ctx, req.namespace, pagination)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::ListKeySpecsResponse {
-            key_specs: specs.into_iter().map(to_proto_key_spec).collect(),
-        }))
+            .map(|page| {
+                Response::new(proto::ListKeySpecsResponse {
+                    key_specs: page.items.into_iter().map(to_proto_key_spec).collect(),
+                    total: page.total,
+                    next_offset: page.next_offset,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("key_list", started, res)
     }
 
     async fn get_key_spec(
         &self,
         request: Request<proto::GetKeySpecRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_get", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_get", started, Err(status)),
+        };
         let req = request.into_inner();
-        let spec = self
+        let res = self
             .service
             .get_key_spec(&ctx, req.namespace, req.name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_key_spec(spec)))
+            .map(|spec| Response::new(to_proto_key_spec(spec)))
+            .map_err(to_tonic_status);
+        self.finish("key_get", started, res)
+    }
+
+    async fn list_key_versions(
+        &self,
+        request: Request<proto::ListKeyVersionsRequest>,
+    ) -> Result<Response<proto::ListKeyVersionsResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_list_versions", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_list_versions", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let res = self
+            .service
+            .list_key_versions(&ctx, req.namespace, req.name)
+            .await
+            .map(|versions| {
+                Response::new(proto::ListKeyVersionsResponse {
+                    versions: versions
+                        .into_iter()
+                        .map(to_proto_key_version_metadata)
+                        .collect(),
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("key_list_versions", started, res)
     }
 
     async fn update_key_spec_policy(
         &self,
         request: Request<proto::UpdateKeySpecPolicyRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_update_policy", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_update_policy", started, Err(status)),
+        };
         let req = request.into_inner();
-        let allowed_ops = req
-            .allowed_ops
-            .map(parse_allowed_ops)
-            .transpose()
-            .map_err(to_tonic_status)?;
-        let state = req
-            .state
-            .map(from_proto_key_state)
-            .transpose()
-            .map_err(to_tonic_status)?;
-        let spec = self
+        let allowed_ops = match req.allowed_ops.map(parse_allowed_ops).transpose() {
+            Ok(v) => v,
+            Err(err) => {
+                return self.finish("key_update_policy", started, Err(to_tonic_status(err)));
+            }
+        };
+        let state = match req.state.map(from_proto_key_state).transpose() {
+            Ok(v) => v,
+            Err(err) => {
+                return self.finish("key_update_policy", started, Err(to_tonic_status(err)));
+            }
+        };
+        let res = self
             .service
             .update_key_spec_policy(
                 &ctx,
@@ -668,66 +1115,97 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_key_spec(spec)))
+            .map(|spec| Response::new(to_proto_key_spec(spec)))
+            .map_err(to_tonic_status);
+        self.finish("key_update_policy", started, res)
     }
 
     async fn rotate_key_spec(
         &self,
         request: Request<proto::RotateKeySpecRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_rotate", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_rotate", started, Err(status)),
+        };
         let req = request.into_inner();
-        let spec = self
+        let res = self
             .service
             .rotate_key_spec(&ctx, req.namespace, req.name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_key_spec(spec)))
+            .map(|spec| Response::new(to_proto_key_spec(spec)))
+            .map_err(to_tonic_status);
+        self.finish("key_rotate", started, res)
     }
 
     async fn schedule_key_deletion(
         &self,
         request: Request<proto::ScheduleKeyDeletionRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_schedule_delete", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_schedule_delete", started, Err(status)),
+        };
         let req = request.into_inner();
-        let spec = self
+        let res = self
             .service
             .schedule_key_deletion(&ctx, req.namespace, req.name, req.grace_period_secs)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_key_spec(spec)))
+            .map(|spec| Response::new(to_proto_key_spec(spec)))
+            .map_err(to_tonic_status);
+        self.finish("key_schedule_delete", started, res)
     }
 
     async fn cancel_key_deletion(
         &self,
         request: Request<proto::CancelKeyDeletionRequest>,
     ) -> Result<Response<proto::KeySpec>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_cancel_delete", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_cancel_delete", started, Err(status)),
+        };
         let req = request.into_inner();
-        let spec = self
+        let res = self
             .service
             .cancel_key_deletion(&ctx, req.namespace, req.name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_key_spec(spec)))
+            .map(|spec| Response::new(to_proto_key_spec(spec)))
+            .map_err(to_tonic_status);
+        self.finish("key_cancel_delete", started, res)
     }
 
     async fn purge_old_versions(
         &self,
         request: Request<proto::PurgeOldVersionsRequest>,
     ) -> Result<Response<proto::PurgeOldVersionsResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("key_purge_versions", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("key_purge_versions", started, Err(status)),
+        };
         let req = request.into_inner();
-        let purged_versions = self
+        let res = self
             .service
             .purge_old_versions(&ctx, req.namespace, req.name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::PurgeOldVersionsResponse {
-            purged_versions,
-        }))
+            .map(|purged_versions| Response::new(proto::PurgeOldVersionsResponse { purged_versions }))
+            .map_err(to_tonic_status);
+        self.finish("key_purge_versions", started, res)
     }
 
     // -----------------------------------------------------------------------
@@ -738,22 +1216,20 @@ impl GrpcVaultService for StrongboxGrpcService {
         &self,
         request: Request<proto::CreatePolicyRequest>,
     ) -> Result<Response<proto::Policy>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let req = request.into_inner();
-        let mut rules = Vec::with_capacity(req.rules.len());
-        for rule in req.rules {
-            let effect = from_proto_effect(rule.effect).map_err(to_tonic_status)?;
-            let mut actions = Vec::with_capacity(rule.actions.len());
-            for act in rule.actions {
-                actions.push(from_proto_action(act).map_err(to_tonic_status)?);
-            }
-            rules.push(PolicyRule {
-                effect,
-                key_spec_pattern: rule.key_spec_pattern,
-                actions,
-            });
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_create", started, Err(status));
         }
-        let policy = self
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_create", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let rules = match parse_policy_rules(req.rules) {
+            Ok(r) => r,
+            Err(err) => return self.finish("policy_create", started, Err(to_tonic_status(err))),
+        };
+        let res = self
             .service
             .create_policy(
                 &ctx,
@@ -764,60 +1240,128 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_policy(policy)))
+            .map(|policy| Response::new(to_proto_policy(policy)))
+            .map_err(to_tonic_status);
+        self.finish("policy_create", started, res)
+    }
+
+    async fn update_policy(
+        &self,
+        request: Request<proto::UpdatePolicyRequest>,
+    ) -> Result<Response<proto::Policy>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_update", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_update", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let rules = match parse_policy_rules(req.rules) {
+            Ok(r) => r,
+            Err(err) => return self.finish("policy_update", started, Err(to_tonic_status(err))),
+        };
+        let res = self
+            .service
+            .update_policy(&ctx, req.namespace, req.name, rules)
+            .await
+            .map(|policy| Response::new(to_proto_policy(policy)))
+            .map_err(to_tonic_status);
+        self.finish("policy_update", started, res)
     }
 
     async fn list_policies(
         &self,
         request: Request<proto::ListPoliciesRequest>,
     ) -> Result<Response<proto::ListPoliciesResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let policies = self
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_list", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_list", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let pagination = build_pagination(req.offset, req.limit);
+        let res = self
             .service
-            .list_policies(&ctx, request.into_inner().namespace)
+            .list_policies_paged(&ctx, req.namespace, pagination)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::ListPoliciesResponse {
-            policies: policies.into_iter().map(to_proto_policy).collect(),
-        }))
+            .map(|page| {
+                Response::new(proto::ListPoliciesResponse {
+                    policies: page.items.into_iter().map(to_proto_policy).collect(),
+                    total: page.total,
+                    next_offset: page.next_offset,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("policy_list", started, res)
     }
 
     async fn get_policy(
         &self,
         request: Request<proto::GetPolicyRequest>,
     ) -> Result<Response<proto::Policy>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_get", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_get", started, Err(status)),
+        };
         let req = request.into_inner();
-        let policy = self
+        let res = self
             .service
             .get_policy(&ctx, req.namespace, req.name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_policy(policy)))
+            .map(|policy| Response::new(to_proto_policy(policy)))
+            .map_err(to_tonic_status);
+        self.finish("policy_get", started, res)
     }
 
     async fn delete_policy(
         &self,
         request: Request<proto::DeletePolicyRequest>,
     ) -> Result<Response<proto::DeletePolicyResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_delete", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_delete", started, Err(status)),
+        };
         let req = request.into_inner();
-        self.service
+        let res = self
+            .service
             .delete_policy(&ctx, req.namespace, req.name)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::DeletePolicyResponse {}))
+            .map(|()| Response::new(proto::DeletePolicyResponse {}))
+            .map_err(to_tonic_status);
+        self.finish("policy_delete", started, res)
     }
 
     async fn bind_policy(
         &self,
         request: Request<proto::BindPolicyRequest>,
     ) -> Result<Response<proto::PolicyBinding>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_bind", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_bind", started, Err(status)),
+        };
         let req = request.into_inner();
-        let subject_type = from_proto_subject_type(req.subject_type).map_err(to_tonic_status)?;
-        let binding = self
+        let subject_type = match from_proto_subject_type(req.subject_type) {
+            Ok(v) => v,
+            Err(err) => return self.finish("policy_bind", started, Err(to_tonic_status(err))),
+        };
+        let res = self
             .service
             .bind_policy(
                 &ctx,
@@ -829,23 +1373,61 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_binding(binding)))
+            .map(|binding| Response::new(to_proto_binding(binding)))
+            .map_err(to_tonic_status);
+        self.finish("policy_bind", started, res)
+    }
+
+    async fn list_policy_bindings(
+        &self,
+        request: Request<proto::ListPolicyBindingsRequest>,
+    ) -> Result<Response<proto::ListPolicyBindingsResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_list_bindings", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_list_bindings", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let res = self
+            .service
+            .list_policy_bindings(&ctx, req.namespace, req.policy_name)
+            .await
+            .map(|bindings| {
+                Response::new(proto::ListPolicyBindingsResponse {
+                    bindings: bindings.into_iter().map(to_proto_binding).collect(),
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("policy_list_bindings", started, res)
     }
 
     async fn unbind_policy(
         &self,
         request: Request<proto::UnbindPolicyRequest>,
     ) -> Result<Response<proto::UnbindPolicyResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("policy_unbind", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_unbind", started, Err(status)),
+        };
         let req = request.into_inner();
-        let binding_id =
-            parse_uuid_field(&req.binding_id, "binding_id").map_err(to_tonic_status)?;
-        self.service
+        let binding_id = match parse_uuid_field(&req.binding_id, "binding_id") {
+            Ok(id) => id,
+            Err(err) => return self.finish("policy_unbind", started, Err(to_tonic_status(err))),
+        };
+        let res = self
+            .service
             .unbind_policy(&ctx, req.namespace, binding_id)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::UnbindPolicyResponse {}))
+            .map(|()| Response::new(proto::UnbindPolicyResponse {}))
+            .map_err(to_tonic_status);
+        self.finish("policy_unbind", started, res)
     }
 
     // -----------------------------------------------------------------------
@@ -856,13 +1438,23 @@ impl GrpcVaultService for StrongboxGrpcService {
         &self,
         request: Request<proto::CreateTokenRequest>,
     ) -> Result<Response<proto::CreateTokenResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("token_create", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("token_create", started, Err(status)),
+        };
         let req = request.into_inner();
         let mut policy_ids = Vec::with_capacity(req.policy_ids.len());
         for pid in &req.policy_ids {
-            policy_ids.push(parse_uuid_field(pid, "policy_ids").map_err(to_tonic_status)?);
+            match parse_uuid_field(pid, "policy_ids") {
+                Ok(id) => policy_ids.push(id),
+                Err(err) => return self.finish("token_create", started, Err(to_tonic_status(err))),
+            }
         }
-        let resp = self
+        let resp = match self
             .service
             .create_token(
                 &ctx,
@@ -874,63 +1466,109 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        let token = std::str::from_utf8(resp.token.as_bytes())
-            .map_err(|_| to_tonic_status(CoreError::Internal("invalid generated token".into())))?
-            .to_owned();
-        Ok(Response::new(proto::CreateTokenResponse {
-            token,
-            metadata: Some(to_proto_token_metadata(resp.metadata)),
-        }))
+        {
+            Ok(r) => r,
+            Err(err) => return self.finish("token_create", started, Err(to_tonic_status(err))),
+        };
+        let token = match std::str::from_utf8(resp.token.as_bytes()) {
+            Ok(t) => t.to_owned(),
+            Err(_) => {
+                return self.finish(
+                    "token_create",
+                    started,
+                    Err(to_tonic_status(CoreError::Internal(
+                        "invalid generated token".into(),
+                    ))),
+                );
+            }
+        };
+        self.finish(
+            "token_create",
+            started,
+            Ok(Response::new(proto::CreateTokenResponse {
+                token,
+                metadata: Some(to_proto_token_metadata(resp.metadata)),
+            })),
+        )
     }
 
     async fn list_tokens(
         &self,
         request: Request<proto::ListTokensRequest>,
     ) -> Result<Response<proto::ListTokensResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
-        let tokens = self
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("token_list", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("token_list", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let pagination = build_pagination(req.offset, req.limit);
+        let res = self
             .service
-            .list_tokens(&ctx, request.into_inner().namespace)
+            .list_tokens_paged(&ctx, req.namespace, pagination)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::ListTokensResponse {
-            tokens: tokens.into_iter().map(to_proto_token_metadata).collect(),
-        }))
+            .map(|page| {
+                Response::new(proto::ListTokensResponse {
+                    tokens: page.items.into_iter().map(to_proto_token_metadata).collect(),
+                    total: page.total,
+                    next_offset: page.next_offset,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("token_list", started, res)
     }
 
     async fn revoke_token(
         &self,
         request: Request<proto::RevokeTokenRequest>,
     ) -> Result<Response<proto::RevokeTokenResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("token_revoke", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("token_revoke", started, Err(status)),
+        };
         let req = request.into_inner();
-        let token_id = parse_uuid_field(&req.token_id, "token_id").map_err(to_tonic_status)?;
-        let revoked = self
+        let token_id = match parse_uuid_field(&req.token_id, "token_id") {
+            Ok(id) => id,
+            Err(err) => return self.finish("token_revoke", started, Err(to_tonic_status(err))),
+        };
+        let res = self
             .service
             .revoke_token(&ctx, req.namespace, token_id)
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::RevokeTokenResponse { revoked }))
+            .map(|revoked| Response::new(proto::RevokeTokenResponse { revoked }))
+            .map_err(to_tonic_status);
+        self.finish("token_revoke", started, res)
     }
 
     async fn query_audit(
         &self,
         request: Request<proto::QueryAuditRequest>,
     ) -> Result<Response<proto::AuditPage>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("audit_query", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("audit_query", started, Err(status)),
+        };
         let req = request.into_inner();
-        let from = req
-            .from
-            .map(|ts| from_proto_ts(ts, "from"))
-            .transpose()
-            .map_err(to_tonic_status)?;
-        let to = req
-            .to
-            .map(|ts| from_proto_ts(ts, "to"))
-            .transpose()
-            .map_err(to_tonic_status)?;
-        let page = self
+        let from = match req.from.map(|ts| from_proto_ts(ts, "from")).transpose() {
+            Ok(v) => v,
+            Err(err) => return self.finish("audit_query", started, Err(to_tonic_status(err))),
+        };
+        let to = match req.to.map(|ts| from_proto_ts(ts, "to")).transpose() {
+            Ok(v) => v,
+            Err(err) => return self.finish("audit_query", started, Err(to_tonic_status(err))),
+        };
+        let res = self
             .service
             .query_audit(
                 &ctx,
@@ -946,8 +1584,9 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(to_proto_audit_page(page)))
+            .map(|page| Response::new(to_proto_audit_page(page)))
+            .map_err(to_tonic_status);
+        self.finish("audit_query", started, res)
     }
 
     // -----------------------------------------------------------------------
@@ -958,9 +1597,16 @@ impl GrpcVaultService for StrongboxGrpcService {
         &self,
         request: Request<proto::EncryptRequest>,
     ) -> Result<Response<proto::EncryptResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("encrypt", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("encrypt", started, Err(status)),
+        };
         let req = request.into_inner();
-        let resp = self
+        let res = self
             .service
             .encrypt(
                 &ctx,
@@ -972,20 +1618,30 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::EncryptResponse {
-            ciphertext: resp.ciphertext,
-            key_version: resp.key_version,
-        }))
+            .map(|resp| {
+                Response::new(proto::EncryptResponse {
+                    ciphertext: resp.ciphertext,
+                    key_version: resp.key_version,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("encrypt", started, res)
     }
 
     async fn decrypt(
         &self,
         request: Request<proto::DecryptRequest>,
     ) -> Result<Response<proto::DecryptResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("decrypt", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("decrypt", started, Err(status)),
+        };
         let req = request.into_inner();
-        let resp = self
+        let res = self
             .service
             .decrypt(
                 &ctx,
@@ -998,20 +1654,30 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::DecryptResponse {
-            plaintext: resp.plaintext.as_bytes().to_vec(),
-            key_version: resp.key_version,
-        }))
+            .map(|resp| {
+                Response::new(proto::DecryptResponse {
+                    plaintext: resp.plaintext.as_bytes().to_vec(),
+                    key_version: resp.key_version,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("decrypt", started, res)
     }
 
     async fn rewrap(
         &self,
         request: Request<proto::RewrapRequest>,
     ) -> Result<Response<proto::RewrapResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("rewrap", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("rewrap", started, Err(status)),
+        };
         let req = request.into_inner();
-        let resp = self
+        let res = self
             .service
             .rewrap(
                 &ctx,
@@ -1024,18 +1690,28 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::RewrapResponse {
-            ciphertext: resp.ciphertext,
-            key_version: resp.key_version,
-        }))
+            .map(|resp| {
+                Response::new(proto::RewrapResponse {
+                    ciphertext: resp.ciphertext,
+                    key_version: resp.key_version,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("rewrap", started, res)
     }
 
     async fn batch_encrypt(
         &self,
         request: Request<proto::BatchEncryptRequest>,
     ) -> Result<Response<proto::BatchEncryptResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("batch_encrypt", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("batch_encrypt", started, Err(status)),
+        };
         let req = request.into_inner();
         let items = req
             .items
@@ -1045,30 +1721,42 @@ impl GrpcVaultService for StrongboxGrpcService {
                 aad: i.aad,
             })
             .collect();
-        let results = self
+        let res = self
             .service
             .batch_encrypt(&ctx, req.namespace, req.key_spec, items)
             .await
-            .map_err(to_tonic_status)?
-            .into_iter()
-            .map(|res| proto::BatchEncryptResult {
-                result: Some(match res {
-                    Ok(ok) => batch_encrypt_result::Result::Ok(proto::EncryptResponse {
-                        ciphertext: ok.ciphertext,
-                        key_version: ok.key_version,
-                    }),
-                    Err(err) => batch_encrypt_result::Result::Error(to_proto_error(&err)),
-                }),
+            .map(|results| {
+                Response::new(proto::BatchEncryptResponse {
+                    results: results
+                        .into_iter()
+                        .map(|res| proto::BatchEncryptResult {
+                            result: Some(match res {
+                                Ok(ok) => batch_encrypt_result::Result::Ok(proto::EncryptResponse {
+                                    ciphertext: ok.ciphertext,
+                                    key_version: ok.key_version,
+                                }),
+                                Err(err) => batch_encrypt_result::Result::Error(to_proto_error(&err)),
+                            }),
+                        })
+                        .collect(),
+                })
             })
-            .collect();
-        Ok(Response::new(proto::BatchEncryptResponse { results }))
+            .map_err(to_tonic_status);
+        self.finish("batch_encrypt", started, res)
     }
 
     async fn batch_decrypt(
         &self,
         request: Request<proto::BatchDecryptRequest>,
     ) -> Result<Response<proto::BatchDecryptResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("batch_decrypt", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("batch_decrypt", started, Err(status)),
+        };
         let req = request.into_inner();
         let items = req
             .items
@@ -1079,30 +1767,42 @@ impl GrpcVaultService for StrongboxGrpcService {
                 key_version: i.key_version,
             })
             .collect();
-        let results = self
+        let res = self
             .service
             .batch_decrypt(&ctx, req.namespace, req.key_spec, items)
             .await
-            .map_err(to_tonic_status)?
-            .into_iter()
-            .map(|res| proto::BatchDecryptResult {
-                result: Some(match res {
-                    Ok(ok) => batch_decrypt_result::Result::Ok(proto::DecryptResponse {
-                        plaintext: ok.plaintext.as_bytes().to_vec(),
-                        key_version: ok.key_version,
-                    }),
-                    Err(err) => batch_decrypt_result::Result::Error(to_proto_error(&err)),
-                }),
+            .map(|results| {
+                Response::new(proto::BatchDecryptResponse {
+                    results: results
+                        .into_iter()
+                        .map(|res| proto::BatchDecryptResult {
+                            result: Some(match res {
+                                Ok(ok) => batch_decrypt_result::Result::Ok(proto::DecryptResponse {
+                                    plaintext: ok.plaintext.as_bytes().to_vec(),
+                                    key_version: ok.key_version,
+                                }),
+                                Err(err) => batch_decrypt_result::Result::Error(to_proto_error(&err)),
+                            }),
+                        })
+                        .collect(),
+                })
             })
-            .collect();
-        Ok(Response::new(proto::BatchDecryptResponse { results }))
+            .map_err(to_tonic_status);
+        self.finish("batch_decrypt", started, res)
     }
 
     async fn batch_rewrap(
         &self,
         request: Request<proto::BatchRewrapRequest>,
     ) -> Result<Response<proto::BatchRewrapResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("batch_rewrap", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("batch_rewrap", started, Err(status)),
+        };
         let req = request.into_inner();
         let items = req
             .items
@@ -1113,39 +1813,55 @@ impl GrpcVaultService for StrongboxGrpcService {
                 key_version: i.key_version,
             })
             .collect();
-        let results = self
+        let res = self
             .service
             .batch_rewrap(&ctx, req.namespace, req.key_spec, items)
             .await
-            .map_err(to_tonic_status)?
-            .into_iter()
-            .map(|res| proto::BatchRewrapResult {
-                result: Some(match res {
-                    Ok(ok) => batch_rewrap_result::Result::Ok(proto::RewrapResponse {
-                        ciphertext: ok.ciphertext,
-                        key_version: ok.key_version,
-                    }),
-                    Err(err) => batch_rewrap_result::Result::Error(to_proto_error(&err)),
-                }),
+            .map(|results| {
+                Response::new(proto::BatchRewrapResponse {
+                    results: results
+                        .into_iter()
+                        .map(|res| proto::BatchRewrapResult {
+                            result: Some(match res {
+                                Ok(ok) => batch_rewrap_result::Result::Ok(proto::RewrapResponse {
+                                    ciphertext: ok.ciphertext,
+                                    key_version: ok.key_version,
+                                }),
+                                Err(err) => batch_rewrap_result::Result::Error(to_proto_error(&err)),
+                            }),
+                        })
+                        .collect(),
+                })
             })
-            .collect();
-        Ok(Response::new(proto::BatchRewrapResponse { results }))
+            .map_err(to_tonic_status);
+        self.finish("batch_rewrap", started, res)
     }
 
     async fn generate_data_key(
         &self,
         request: Request<proto::GenerateDataKeyRequest>,
     ) -> Result<Response<proto::GenerateDataKeyResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("generate_data_key", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("generate_data_key", started, Err(status)),
+        };
         let req = request.into_inner();
         if let Some(bits) = req.key_bits {
             if bits != 0 && bits != 256 {
-                return Err(to_tonic_status(CoreError::InvalidInput(
-                    "only 256-bit data keys are supported".into(),
-                )));
+                return self.finish(
+                    "generate_data_key",
+                    started,
+                    Err(to_tonic_status(CoreError::InvalidInput(
+                        "only 256-bit data keys are supported".into(),
+                    ))),
+                );
             }
         }
-        let resp = self
+        let res = self
             .service
             .generate_data_key(
                 &ctx,
@@ -1157,21 +1873,31 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::GenerateDataKeyResponse {
-            plaintext_key: resp.plaintext.as_ref().map(|p| p.as_bytes().to_vec()),
-            wrapped_key: resp.wrapped_key,
-            key_version: resp.key_version,
-        }))
+            .map(|resp| {
+                Response::new(proto::GenerateDataKeyResponse {
+                    plaintext_key: resp.plaintext.as_ref().map(|p| p.as_bytes().to_vec()),
+                    wrapped_key: resp.wrapped_key,
+                    key_version: resp.key_version,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("generate_data_key", started, res)
     }
 
     async fn decrypt_data_key(
         &self,
         request: Request<proto::DecryptDataKeyRequest>,
     ) -> Result<Response<proto::DecryptDataKeyResponse>, Status> {
-        let ctx = self.authenticate(&request).await?;
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(request.remote_addr(), RateTier::General) {
+            return self.finish("decrypt_data_key", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("decrypt_data_key", started, Err(status)),
+        };
         let req = request.into_inner();
-        let resp = self
+        let res = self
             .service
             .decrypt_data_key(
                 &ctx,
@@ -1184,10 +1910,13 @@ impl GrpcVaultService for StrongboxGrpcService {
                 },
             )
             .await
-            .map_err(to_tonic_status)?;
-        Ok(Response::new(proto::DecryptDataKeyResponse {
-            plaintext_key: resp.plaintext.as_bytes().to_vec(),
-            key_version: resp.key_version,
-        }))
+            .map(|resp| {
+                Response::new(proto::DecryptDataKeyResponse {
+                    plaintext_key: resp.plaintext.as_bytes().to_vec(),
+                    key_version: resp.key_version,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("decrypt_data_key", started, res)
     }
 }

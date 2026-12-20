@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod grpc;
+pub mod rate_limit;
 pub mod rest;
 pub mod tls;
 
@@ -13,7 +14,9 @@ pub mod proto {
 
 pub use error::{error_code, error_parts, to_error_body, to_http_response, to_tonic_status, ErrorBody};
 pub use grpc::StrongboxGrpcService;
+pub use rate_limit::{RateLimitConfig, RateLimiter, RateTier};
 pub use rest::{build_router, RestConfig};
 pub use tls::{
-    build_axum_tls_config, build_server_config, extract_peer_identities, PeerIdentities, TlsConfig,
+    build_axum_tls_config, build_reloadable_server_config, build_server_config,
+    extract_peer_identities, PeerIdentities, ReloadableCertResolver, TlsConfig,
 };

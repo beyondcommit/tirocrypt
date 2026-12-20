@@ -1,6 +1,7 @@
 //! Consistent mapping from [`CoreError`] to HTTP responses and gRPC statuses.
 
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
@@ -208,8 +209,24 @@ pub fn to_error_body(err: &CoreError) -> ErrorBody {
 
 /// Converts a [`CoreError`] into an Axum HTTP response.
 pub fn to_http_response(err: CoreError) -> Response {
+    let retry_after = match &err {
+        CoreError::RateLimited { retry_after_secs } => Some(*retry_after_secs),
+        _ => None,
+    };
     let (status, _, code, message) = error_parts(&err);
-    (status, Json(ErrorEnvelope { error: ErrorBody { code, message } })).into_response()
+    let mut resp = (
+        status,
+        Json(ErrorEnvelope {
+            error: ErrorBody { code, message },
+        }),
+    )
+        .into_response();
+    if let Some(secs) = retry_after {
+        if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+    }
+    resp
 }
 
 /// Converts a [`CoreError`] into a Tonic gRPC [`Status`].

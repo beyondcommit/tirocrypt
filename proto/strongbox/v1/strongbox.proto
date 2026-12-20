@@ -12,6 +12,10 @@ service VaultService {
   rpc Init(InitRequest) returns (InitResponse);
   rpc Unseal(UnsealRequest) returns (UnsealResponse);
   rpc Seal(SealRequest) returns (SealResponse);
+  rpc RekeyInit(RekeyInitRequest) returns (RekeyInitResponse);
+  rpc RekeyStatus(RekeyStatusRequest) returns (RekeyStatusResponse);
+  rpc RekeyUpdate(RekeyUpdateRequest) returns (RekeyUpdateResponse);
+  rpc RekeyCancel(RekeyCancelRequest) returns (RekeyStatusResponse);
 
   // Control Plane: Namespaces
   rpc CreateNamespace(CreateNamespaceRequest) returns (Namespace);
@@ -22,6 +26,7 @@ service VaultService {
   rpc CreateKeySpec(CreateKeySpecRequest) returns (KeySpec);
   rpc ListKeySpecs(ListKeySpecsRequest) returns (ListKeySpecsResponse);
   rpc GetKeySpec(GetKeySpecRequest) returns (KeySpec);
+  rpc ListKeyVersions(ListKeyVersionsRequest) returns (ListKeyVersionsResponse);
   rpc UpdateKeySpecPolicy(UpdateKeySpecPolicyRequest) returns (KeySpec);
   rpc RotateKeySpec(RotateKeySpecRequest) returns (KeySpec);
   rpc ScheduleKeyDeletion(ScheduleKeyDeletionRequest) returns (KeySpec);
@@ -30,10 +35,12 @@ service VaultService {
 
   // Control Plane: Policies & Bindings
   rpc CreatePolicy(CreatePolicyRequest) returns (Policy);
+  rpc UpdatePolicy(UpdatePolicyRequest) returns (Policy);
   rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
   rpc GetPolicy(GetPolicyRequest) returns (Policy);
   rpc DeletePolicy(DeletePolicyRequest) returns (DeletePolicyResponse);
   rpc BindPolicy(BindPolicyRequest) returns (PolicyBinding);
+  rpc ListPolicyBindings(ListPolicyBindingsRequest) returns (ListPolicyBindingsResponse);
   rpc UnbindPolicy(UnbindPolicyRequest) returns (UnbindPolicyResponse);
 
   // Control Plane: Tokens
@@ -79,6 +86,13 @@ enum KeyStateKind {
   KEY_STATE_KIND_DECRYPT_ONLY = 2;
   KEY_STATE_KIND_DISABLED = 3;
   KEY_STATE_KIND_PENDING_DELETION = 4;
+}
+
+enum VersionState {
+  VERSION_STATE_UNSPECIFIED = 0;
+  VERSION_STATE_ACTIVE = 1;
+  VERSION_STATE_DECRYPT_ONLY = 2;
+  VERSION_STATE_DESTROYED = 3;
 }
 
 enum Effect {
@@ -158,6 +172,8 @@ message SealStatusResponse {
   string seal_type = 2;
   optional uint32 threshold = 3;
   optional uint32 shares = 4;
+  uint32 progress = 5;
+  uint32 generation = 6;
 }
 
 message AuditPubkeyRequest {}
@@ -177,6 +193,7 @@ message SealMetadata {
   uint32 threshold = 2;
   uint32 shares = 3;
   google.protobuf.Timestamp created_at = 4;
+  uint32 generation = 5;
 }
 
 message InitResponse {
@@ -204,6 +221,41 @@ message SealResponse {
   optional string audit_warning = 2;
 }
 
+message RekeyInitRequest {
+  uint32 new_shares = 1;
+  uint32 new_threshold = 2;
+}
+
+message RekeyStatusRequest {}
+
+message RekeyCancelRequest {}
+
+message RekeyStatusResponse {
+  bool active = 1;
+  uint32 progress = 2;
+  uint32 required_threshold = 3;
+  uint32 new_shares = 4;
+  uint32 new_threshold = 5;
+  uint32 generation = 6;
+}
+
+message RekeyInitResponse {
+  string nonce = 1;
+  RekeyStatusResponse status = 2;
+}
+
+message RekeyUpdateRequest {
+  string nonce = 1;
+  bytes share = 2;
+}
+
+message RekeyUpdateResponse {
+  bool complete = 1;
+  RekeyStatusResponse status = 2;
+  repeated bytes shares = 3;
+  optional string audit_warning = 4;
+}
+
 // ---------------------------------------------------------------------------
 // Control Plane: Namespaces
 // ---------------------------------------------------------------------------
@@ -219,10 +271,15 @@ message CreateNamespaceRequest {
   string name = 1;
 }
 
-message ListNamespacesRequest {}
+message ListNamespacesRequest {
+  optional uint64 offset = 1;
+  optional uint64 limit = 2;
+}
 
 message ListNamespacesResponse {
   repeated Namespace namespaces = 1;
+  uint64 total = 2;
+  optional uint64 next_offset = 3;
 }
 
 message GetNamespaceRequest {
@@ -268,15 +325,34 @@ message CreateKeySpecRequest {
 
 message ListKeySpecsRequest {
   string namespace = 1;
+  optional uint64 offset = 2;
+  optional uint64 limit = 3;
 }
 
 message ListKeySpecsResponse {
   repeated KeySpec key_specs = 1;
+  uint64 total = 2;
+  optional uint64 next_offset = 3;
 }
 
 message GetKeySpecRequest {
   string namespace = 1;
   string name = 2;
+}
+
+message KeyVersionMetadata {
+  uint32 version = 1;
+  VersionState state = 2;
+  google.protobuf.Timestamp created_at = 3;
+}
+
+message ListKeyVersionsRequest {
+  string namespace = 1;
+  string name = 2;
+}
+
+message ListKeyVersionsResponse {
+  repeated KeyVersionMetadata versions = 1;
 }
 
 message UpdateKeySpecPolicyRequest {
@@ -340,12 +416,22 @@ message CreatePolicyRequest {
   repeated PolicyRule rules = 3;
 }
 
+message UpdatePolicyRequest {
+  string namespace = 1;
+  string name = 2;
+  repeated PolicyRule rules = 3;
+}
+
 message ListPoliciesRequest {
   string namespace = 1;
+  optional uint64 offset = 2;
+  optional uint64 limit = 3;
 }
 
 message ListPoliciesResponse {
   repeated Policy policies = 1;
+  uint64 total = 2;
+  optional uint64 next_offset = 3;
 }
 
 message GetPolicyRequest {
@@ -374,6 +460,15 @@ message BindPolicyRequest {
   string policy_name = 2;
   SubjectType subject_type = 3;
   string subject_id = 4;
+}
+
+message ListPolicyBindingsRequest {
+  string namespace = 1;
+  string policy_name = 2;
+}
+
+message ListPolicyBindingsResponse {
+  repeated PolicyBinding bindings = 1;
 }
 
 message UnbindPolicyRequest {
@@ -413,10 +508,14 @@ message CreateTokenResponse {
 
 message ListTokensRequest {
   string namespace = 1;
+  optional uint64 offset = 2;
+  optional uint64 limit = 3;
 }
 
 message ListTokensResponse {
   repeated ServiceTokenMetadata tokens = 1;
+  uint64 total = 2;
+  optional uint64 next_offset = 3;
 }
 
 message RevokeTokenRequest {

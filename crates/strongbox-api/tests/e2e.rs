@@ -18,6 +18,7 @@ use strongbox_api::proto::{
     BatchEncryptItem as ProtoBatchEncryptItem, BatchRewrapItem as ProtoBatchRewrapItem,
     CipherAlgorithm as ProtoCipherAlgorithm, Effect as ProtoEffect,
 };
+use strongbox_api::rate_limit::{RateLimitConfig, RateLimiter};
 use strongbox_api::rest::{build_router, RestConfig};
 use strongbox_auth::{CompositeAuthenticator, TokenAuthenticator};
 use strongbox_core::{
@@ -132,10 +133,23 @@ async fn spawn_grpc(
     service: Arc<VaultService>,
     auth: Arc<dyn Authenticator>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_grpc_with_rate_limiter(
+        service,
+        auth,
+        Arc::new(RateLimiter::new(RateLimitConfig::default())),
+    )
+    .await
+}
+
+async fn spawn_grpc_with_rate_limiter(
+    service: Arc<VaultService>,
+    auth: Arc<dyn Authenticator>,
+    rate_limiter: Arc<RateLimiter>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let incoming = TcpListenerStream::new(listener);
-    let grpc_svc = StrongboxGrpcService::new(service, auth);
+    let grpc_svc = StrongboxGrpcService::with_rate_limiter(service, auth, rate_limiter);
     let handle = tokio::spawn(async move {
         TonicServer::builder()
             .add_service(VaultServiceServer::new(grpc_svc))
@@ -164,6 +178,7 @@ async fn rest_full_lifecycle_malformed_ciphertext_and_cors() {
             cors_allowed_origins: vec![allowed_origin.into()],
             max_body_bytes: 1024 * 1024,
             max_concurrency: 64,
+            ..RestConfig::default()
         },
     )
     .await;
@@ -986,4 +1001,924 @@ async fn grpc_full_lifecycle() {
     assert!(health.sealed);
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn rest_probes_metrics_rekey_day2_extractors_auth_audit_and_rate_limit() {
+    let (service, auth) = build_stack();
+    let (addr, handle) = spawn_rest(
+        service.clone(),
+        auth.clone(),
+        RestConfig {
+            metrics_enabled: true,
+            ..RestConfig::default()
+        },
+    )
+    .await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    // Also spawn a default router to confirm /metrics is disabled by default.
+    let (default_addr, default_handle) =
+        spawn_rest(service.clone(), auth.clone(), RestConfig::default()).await;
+    let default_metrics = client
+        .get(format!("http://{default_addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(default_metrics.status(), StatusCode::NOT_FOUND);
+    default_handle.abort();
+
+    // Uninitialized: live -> 200, ready -> 503.
+    let live = client
+        .get(format!("{base}/v1/sys/health/live"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    let live_body: Value = live.json().await.unwrap();
+    assert_eq!(live_body["status"], "alive");
+
+    let ready = client
+        .get(format!("{base}/v1/sys/health/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Malformed JSON and malformed UUID path param return structured JSON INVALID_INPUT (400).
+    let bad_json = client
+        .post(format!("{base}/v1/sys/init"))
+        .header(CONTENT_TYPE, "application/json")
+        .body("{not-valid-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+    let bad_json_body: Value = bad_json.json().await.unwrap();
+    assert_eq!(bad_json_body["error"]["code"], "INVALID_INPUT");
+
+    // Init 2/3 -> verify SealMetadataBody exposes generation and hides canary/wrapped_rk.
+    let init_resp: Value = client
+        .post(format!("{base}/v1/sys/init"))
+        .json(&json!({ "threshold": 2, "shares": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_resp["metadata"]["generation"], 1);
+    assert!(init_resp["metadata"].get("canary_ciphertext").is_none());
+    assert!(init_resp["metadata"].get("canary_nonce").is_none());
+    assert!(init_resp["metadata"].get("wrapped_rk").is_none());
+    assert!(init_resp["metadata"].get("wrapped_rk_nonce").is_none());
+    let shares: Vec<String> = init_resp["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let admin_token = init_resp["bootstrap_token"].as_str().unwrap().to_string();
+
+    // Sealed: live -> 200, ready -> 503.
+    let ready_sealed = client
+        .get(format!("{base}/v1/sys/health/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_sealed.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Unseal 1 of 2 -> verify progress & generation in seal-status.
+    client
+        .post(format!("{base}/v1/sys/unseal"))
+        .json(&json!({ "share": shares[0] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let partial_status: Value = client
+        .get(format!("{base}/v1/sys/seal-status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(partial_status["progress"], 1);
+    assert_eq!(partial_status["generation"], 1);
+
+    // Unseal 2 of 2 -> ready becomes 200.
+    client
+        .post(format!("{base}/v1/sys/unseal"))
+        .json(&json!({ "share": shares[1] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ready_ok = client
+        .get(format!("{base}/v1/sys/health/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_ok.status(), StatusCode::OK);
+
+    // Malformed UUID path param returns structured JSON INVALID_INPUT (400).
+    let bad_uuid = client
+        .delete(format!("{base}/v1/namespaces/default/tokens/not-a-uuid"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_uuid.status(), StatusCode::BAD_REQUEST);
+    let bad_uuid_body: Value = bad_uuid.json().await.unwrap();
+    assert_eq!(bad_uuid_body["error"]["code"], "INVALID_INPUT");
+
+    // Failed auth with invalid token emits auth.failed audit event without leaking token.
+    let secret_bad_tok = "sbx_should_never_appear_in_audit_or_metrics";
+    let unauth = client
+        .get(format!("{base}/v1/namespaces"))
+        .bearer_auth(secret_bad_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Create namespaces, keys, policies, bindings, tokens for Day-2 & pagination tests.
+    for ns in ["alpha", "beta", "gamma"] {
+        client
+            .post(format!("{base}/v1/namespaces"))
+            .bearer_auth(&admin_token)
+            .json(&json!({ "name": ns }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    // Pagination on list_namespaces: 4 total (default, alpha, beta, gamma).
+    let ns_page: Value = client
+        .get(format!("{base}/v1/namespaces?offset=0&limit=2"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ns_page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(ns_page["total"], 4);
+    assert_eq!(ns_page["next_offset"], 2);
+
+    // Keys + rotate + list_key_versions + pagination.
+    for k in ["k1", "k2", "k3"] {
+        client
+            .post(format!("{base}/v1/namespaces/alpha/keys"))
+            .bearer_auth(&admin_token)
+            .json(&json!({ "name": k, "algorithm": "HkdfAes256Gcm" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    client
+        .post(format!("{base}/v1/namespaces/alpha/keys/k1/rotate"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let key_page: Value = client
+        .get(format!("{base}/v1/namespaces/alpha/keys?offset=1&limit=2"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(key_page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(key_page["total"], 3);
+    assert!(key_page["next_offset"].is_null());
+
+    let versions: Value = client
+        .get(format!("{base}/v1/namespaces/alpha/keys/k1/versions"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ver_arr = versions.as_array().unwrap();
+    assert_eq!(ver_arr.len(), 2);
+    assert!(ver_arr[0].get("wrapped_dek").is_none());
+
+    // Policies: create, update (PUT), bind, list_policy_bindings, list_policies pagination.
+    let p1: Value = client
+        .post(format!("{base}/v1/namespaces/alpha/policies"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "name": "p1",
+            "rules": [{ "effect": "Allow", "key_spec_pattern": "k1", "actions": ["Encrypt"] }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p1_id = p1["id"].as_str().unwrap().to_string();
+    client
+        .post(format!("{base}/v1/namespaces/alpha/policies"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "name": "p2",
+            "rules": [{ "effect": "Allow", "key_spec_pattern": "k2", "actions": ["Decrypt"] }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let updated_p1: Value = client
+        .put(format!("{base}/v1/namespaces/alpha/policies/p1"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "rules": [{ "effect": "Allow", "key_spec_pattern": "k*", "actions": ["Encrypt", "Decrypt"] }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_p1["rules"][0]["key_spec_pattern"], "k*");
+
+    client
+        .post(format!("{base}/v1/namespaces/alpha/policies/p1/bindings"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "subject_type": "Principal", "subject_id": "svc:billing" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let bindings: Value = client
+        .get(format!("{base}/v1/namespaces/alpha/policies/p1/bindings"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bindings.as_array().unwrap().len(), 1);
+    assert_eq!(bindings[0]["subject_id"], "svc:billing");
+
+    let pol_page: Value = client
+        .get(format!("{base}/v1/namespaces/alpha/policies?offset=0&limit=1"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pol_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pol_page["total"], 2);
+    assert_eq!(pol_page["next_offset"], 1);
+
+    // Tokens pagination.
+    for t in ["t1", "t2"] {
+        client
+            .post(format!("{base}/v1/namespaces/alpha/tokens"))
+            .bearer_auth(&admin_token)
+            .json(&json!({ "name": t, "policy_ids": [p1_id], "ttl_secs": 300 }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let tok_page: Value = client
+        .get(format!("{base}/v1/namespaces/alpha/tokens?offset=0&limit=1"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tok_page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(tok_page["total"], 2);
+    assert_eq!(tok_page["next_offset"], 1);
+
+    // Rekey cancel flow.
+    let _rekey_c: Value = client
+        .post(format!("{base}/v1/sys/rekey/init"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "new_shares": 3, "new_threshold": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rekey_stat: Value = client
+        .get(format!("{base}/v1/sys/rekey/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rekey_stat["active"], true);
+    let cancelled: Value = client
+        .delete(format!("{base}/v1/sys/rekey"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["active"], false);
+
+    // Full rekey flow -> generation advances from 1 to 2 and new shares unseal cleanly.
+    let rekey_init: Value = client
+        .post(format!("{base}/v1/sys/rekey/init"))
+        .bearer_auth(&admin_token)
+        .json(&json!({ "new_shares": 4, "new_threshold": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let nonce = rekey_init["nonce"].as_str().unwrap().to_string();
+
+    let upd1: Value = client
+        .post(format!("{base}/v1/sys/rekey/update"))
+        .json(&json!({ "nonce": nonce, "share": shares[0] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd1["complete"], false);
+    assert_eq!(upd1["status"]["progress"], 1);
+    assert!(upd1.get("audit_warning").is_some());
+
+    let upd2: Value = client
+        .post(format!("{base}/v1/sys/rekey/update"))
+        .json(&json!({ "nonce": nonce, "share": shares[1] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(upd2["complete"], true);
+    assert_eq!(upd2["status"]["generation"], 2);
+    assert!(upd2.get("audit_warning").is_some());
+    let new_shares = upd2["shares"].as_array().unwrap();
+    assert_eq!(new_shares.len(), 4);
+
+    // Seal and unseal using the NEW shares.
+    client
+        .post(format!("{base}/v1/sys/seal"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let ready_after_seal = client
+        .get(format!("{base}/v1/sys/health/ready"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_after_seal.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for share in new_shares.iter().take(2) {
+        client
+            .post(format!("{base}/v1/sys/unseal"))
+            .json(&json!({ "share": share }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let post_rekey_status: Value = client
+        .get(format!("{base}/v1/sys/seal-status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_rekey_status["state"], "Unsealed");
+    assert_eq!(post_rekey_status["generation"], 2);
+
+    // Verify /metrics content-type, counters, and absence of sensitive strings.
+    let metrics_resp = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        metrics_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let metrics_text = metrics_resp.text().await.unwrap();
+    assert!(metrics_text.contains("strongbox_seal_state{state=\"unsealed\"} 1"));
+    assert!(metrics_text.contains("strongbox_requests_total{op=\"rekey_update\",outcome=\"ok\"}"));
+    assert!(metrics_text.contains("strongbox_auth_failures_total{method=\"token\"} 1"));
+    assert!(!metrics_text.contains(secret_bad_tok));
+    assert!(!metrics_text.contains(&admin_token));
+    assert!(!metrics_text.contains("/v1/namespaces/alpha"));
+
+    // Verify auth.failed audit event via gRPC cluster-wide audit query.
+    let (grpc_addr, grpc_handle) = spawn_grpc(service.clone(), auth.clone()).await;
+    let mut grpc_client = VaultServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    let audit_page = grpc_client
+        .query_audit(with_bearer(
+            proto::QueryAuditRequest {
+                namespace: None,
+                action: Some("auth.failed".into()),
+                key_spec: None,
+                from: None,
+                to: None,
+                offset: 0,
+                limit: 10,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(audit_page.total, 1);
+    assert_eq!(audit_page.events[0].action, "auth.failed");
+    assert_eq!(audit_page.events[0].error_code.as_deref(), Some("UNAUTHENTICATED"));
+    grpc_handle.abort();
+
+    // Rate limiting over REST: strict unseal tier returns 429 + Retry-After, probes stay 200.
+    let (rl_addr, rl_handle) = spawn_rest(
+        service.clone(),
+        auth.clone(),
+        RestConfig {
+            metrics_enabled: true,
+            rate_limit: RateLimitConfig {
+                enabled: true,
+                requests_per_sec: 1,
+                burst: 2,
+                unseal_requests_per_sec: 1,
+                unseal_burst: 1,
+                max_tracked_ips: 16,
+            },
+            ..RestConfig::default()
+        },
+    )
+    .await;
+    let rl_base = format!("http://{rl_addr}");
+    let _ = client
+        .post(format!("{rl_base}/v1/sys/unseal"))
+        .json(&json!({ "share": "AAAA" }))
+        .send()
+        .await
+        .unwrap();
+    let limited = client
+        .post(format!("{rl_base}/v1/sys/unseal"))
+        .json(&json!({ "share": "AAAA" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().get("retry-after").is_some());
+    let limited_body: Value = limited.json().await.unwrap();
+    assert_eq!(limited_body["error"]["code"], "RATE_LIMITED");
+
+    // Probes stay exempt from rate limiting.
+    let rl_live = client
+        .get(format!("{rl_base}/v1/sys/health/live"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_live.status(), StatusCode::OK);
+
+    // Rate limit metric recorded.
+    let rl_metrics = client
+        .get(format!("{rl_base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(rl_metrics.contains("strongbox_rate_limited_total{tier=\"unseal\"} 1"));
+
+    rl_handle.abort();
+    handle.abort();
+}
+
+#[tokio::test]
+async fn grpc_rekey_day2_pagination_auth_audit_and_rate_limit() {
+    let (service, auth) = build_stack();
+    let (addr, handle) = spawn_grpc(service.clone(), auth.clone()).await;
+    let mut client = VaultServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // Init & unseal.
+    let init = client
+        .init(proto::InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(init.metadata.as_ref().unwrap().generation, 1);
+    let admin_token = init.bootstrap_token;
+    let shares = init.shares;
+
+    let u1 = client
+        .unseal(proto::UnsealRequest {
+            share: shares[0].clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(u1.sealed);
+    let st = client
+        .seal_status(proto::SealStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(st.progress, 1);
+    assert_eq!(st.generation, 1);
+
+    let u2 = client
+        .unseal(proto::UnsealRequest {
+            share: shares[1].clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!u2.sealed);
+
+    // Failed auth on gRPC records auth.failed audit event.
+    let bad_err = client
+        .list_namespaces(with_bearer(
+            proto::ListNamespacesRequest {
+                offset: None,
+                limit: None,
+            },
+            "sbx_invalid_grpc_token",
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err.code(), Code::Unauthenticated);
+
+    // Create namespaces & check pagination.
+    for ns in ["ns1", "ns2", "ns3"] {
+        client
+            .create_namespace(with_bearer(
+                proto::CreateNamespaceRequest { name: ns.into() },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+    }
+    let ns_page = client
+        .list_namespaces(with_bearer(
+            proto::ListNamespacesRequest {
+                offset: Some(0),
+                limit: Some(2),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ns_page.namespaces.len(), 2);
+    assert_eq!(ns_page.total, 4);
+    assert_eq!(ns_page.next_offset, Some(2));
+
+    // Create key, rotate, list_key_versions, list_key_specs pagination.
+    for k in ["k1", "k2"] {
+        client
+            .create_key_spec(with_bearer(
+                proto::CreateKeySpecRequest {
+                    namespace: "ns1".into(),
+                    name: k.into(),
+                    algorithm: ProtoCipherAlgorithm::HkdfAes256Gcm as i32,
+                    allowed_ops: None,
+                    require_aad: false,
+                    max_payload_bytes: None,
+                    rotation_policy: None,
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+    }
+    client
+        .rotate_key_spec(with_bearer(
+            proto::RotateKeySpecRequest {
+                namespace: "ns1".into(),
+                name: "k1".into(),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+    let versions = client
+        .list_key_versions(with_bearer(
+            proto::ListKeyVersionsRequest {
+                namespace: "ns1".into(),
+                name: "k1".into(),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(versions.versions.len(), 2);
+    let key_page = client
+        .list_key_specs(with_bearer(
+            proto::ListKeySpecsRequest {
+                namespace: "ns1".into(),
+                offset: Some(0),
+                limit: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(key_page.key_specs.len(), 1);
+    assert_eq!(key_page.total, 2);
+    assert_eq!(key_page.next_offset, Some(1));
+
+    // Policy update, bind, list_policy_bindings, list_policies pagination.
+    let policy = client
+        .create_policy(with_bearer(
+            proto::CreatePolicyRequest {
+                namespace: "ns1".into(),
+                name: "pol".into(),
+                rules: vec![proto::PolicyRule {
+                    effect: ProtoEffect::Allow as i32,
+                    key_spec_pattern: "k1".into(),
+                    actions: vec![ProtoAction::Encrypt as i32],
+                }],
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let updated = client
+        .update_policy(with_bearer(
+            proto::UpdatePolicyRequest {
+                namespace: "ns1".into(),
+                name: "pol".into(),
+                rules: vec![proto::PolicyRule {
+                    effect: ProtoEffect::Allow as i32,
+                    key_spec_pattern: "k*".into(),
+                    actions: vec![ProtoAction::Encrypt as i32, ProtoAction::Decrypt as i32],
+                }],
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(updated.rules[0].key_spec_pattern, "k*");
+
+    client
+        .bind_policy(with_bearer(
+            proto::BindPolicyRequest {
+                namespace: "ns1".into(),
+                policy_name: "pol".into(),
+                subject_type: proto::SubjectType::Principal as i32,
+                subject_id: "svc:grpc-app".into(),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+    let bindings = client
+        .list_policy_bindings(with_bearer(
+            proto::ListPolicyBindingsRequest {
+                namespace: "ns1".into(),
+                policy_name: "pol".into(),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(bindings.bindings.len(), 1);
+    assert_eq!(bindings.bindings[0].subject_id, "svc:grpc-app");
+
+    let pol_page = client
+        .list_policies(with_bearer(
+            proto::ListPoliciesRequest {
+                namespace: "ns1".into(),
+                offset: Some(0),
+                limit: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(pol_page.policies.len(), 1);
+    assert_eq!(pol_page.total, 1);
+    assert_eq!(pol_page.next_offset, None);
+
+    // Tokens pagination.
+    for name in ["gt1", "gt2"] {
+        client
+            .create_token(with_bearer(
+                proto::CreateTokenRequest {
+                    namespace: "ns1".into(),
+                    name: name.into(),
+                    policy_ids: vec![policy.id.clone()],
+                    ttl_secs: 300,
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap();
+    }
+    let tok_page = client
+        .list_tokens(with_bearer(
+            proto::ListTokensRequest {
+                namespace: "ns1".into(),
+                offset: Some(1),
+                limit: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(tok_page.tokens.len(), 1);
+    assert_eq!(tok_page.total, 2);
+    assert_eq!(tok_page.next_offset, None);
+
+    // Rekey cancel + full rekey flow over gRPC.
+    client
+        .rekey_init(with_bearer(
+            proto::RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+    let active = client
+        .rekey_status(proto::RekeyStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(active.active);
+    let cancelled = client
+        .rekey_cancel(with_bearer(proto::RekeyCancelRequest {}, &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!cancelled.active);
+
+    let rekey_init = client
+        .rekey_init(with_bearer(
+            proto::RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let r1 = client
+        .rekey_update(proto::RekeyUpdateRequest {
+            nonce: rekey_init.nonce.clone(),
+            share: shares[0].clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!r1.complete);
+    let r2 = client
+        .rekey_update(proto::RekeyUpdateRequest {
+            nonce: rekey_init.nonce,
+            share: shares[1].clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r2.complete);
+    assert_eq!(r2.status.unwrap().generation, 2);
+    assert_eq!(r2.shares.len(), 3);
+    assert!(r2.audit_warning.is_none());
+
+    // Verify auth.failed audit event recorded.
+    let audit_page = client
+        .query_audit(with_bearer(
+            proto::QueryAuditRequest {
+                namespace: None,
+                action: Some("auth.failed".into()),
+                key_spec: None,
+                from: None,
+                to: None,
+                offset: 0,
+                limit: 10,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(audit_page.total, 1);
+
+    handle.abort();
+
+    // gRPC rate limiting on Unseal tier returns RESOURCE_EXHAUSTED.
+    let (rl_addr, rl_handle) = spawn_grpc_with_rate_limiter(
+        service,
+        auth,
+        Arc::new(RateLimiter::new(RateLimitConfig {
+            enabled: true,
+            requests_per_sec: 10,
+            burst: 10,
+            unseal_requests_per_sec: 1,
+            unseal_burst: 1,
+            max_tracked_ips: 16,
+        })),
+    )
+    .await;
+    let mut rl_client = VaultServiceClient::connect(format!("http://{rl_addr}"))
+        .await
+        .unwrap();
+    let _ = rl_client
+        .unseal(proto::UnsealRequest {
+            share: vec![1, 2, 3],
+        })
+        .await;
+    let err = rl_client
+        .unseal(proto::UnsealRequest {
+            share: vec![1, 2, 3],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    rl_handle.abort();
 }
