@@ -134,6 +134,7 @@ fn decode_audit_event(row: PgRow) -> Result<AuditEvent, CoreError> {
         error_code: row.try_get("error_code").map_err(map_pg_read_err)?,
         aad_sha256: row.try_get("aad_sha256").map_err(map_pg_read_err)?,
         client_addr: row.try_get("client_addr").map_err(map_pg_read_err)?,
+        details: None,
         chain_status: chain_status_from_str(&chain_status_raw)?,
         prev_hash: row.try_get("prev_hash").map_err(map_pg_read_err)?,
         event_hash: row.try_get("event_hash").map_err(map_pg_read_err)?,

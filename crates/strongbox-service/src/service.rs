@@ -412,6 +412,7 @@ fn error_code(err: &CoreError) -> &'static str {
         CoreError::AuditUnavailable(_) => "AUDIT_UNAVAILABLE",
         CoreError::StorageError(_) => "STORAGE_ERROR",
         CoreError::Conflict(_) => "CONFLICT",
+        CoreError::RateLimited { .. } => "RATE_LIMITED",
         CoreError::Internal(_) => "INTERNAL",
     }
 }

@@ -42,6 +42,7 @@ pub fn error_code(err: &CoreError) -> &'static str {
         CoreError::AuditUnavailable(_) => "AUDIT_UNAVAILABLE",
         CoreError::StorageError(_) => "STORAGE_ERROR",
         CoreError::Conflict(_) => "CONFLICT",
+        CoreError::RateLimited { .. } => "RATE_LIMITED",
         CoreError::Internal(_) => "INTERNAL",
     }
 }
@@ -78,6 +79,12 @@ pub fn error_parts(err: &CoreError) -> (StatusCode, Code, &'static str, String) 
             Code::AlreadyExists,
             code_str,
             msg.clone(),
+        ),
+        CoreError::RateLimited { retry_after_secs } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Code::ResourceExhausted,
+            code_str,
+            format!("rate limit exceeded; retry after {retry_after_secs}s"),
         ),
         CoreError::AlreadyInitialized => (
             StatusCode::CONFLICT,

@@ -40,6 +40,35 @@ pub trait Seal: Send + Sync {
 
     /// Clears and zeroizes any partially collected unseal shares.
     async fn reset_progress(&self) -> Result<(), CoreError>;
+
+    /// Returns the number of valid distinct pending unseal shares currently held.
+    fn progress(&self) -> u8 {
+        0
+    }
+
+    /// Returns a clone of the current seal metadata, if initialized.
+    fn metadata(&self) -> Option<SealMetadata> {
+        None
+    }
+
+    /// Validates `current_shares`, generates a new seal key generation, re-wraps `RK`,
+    /// and returns new shares and metadata without mutating in-memory state.
+    async fn prepare_rekey(
+        &self,
+        _current_shares: &[SecretBytes],
+        _new_config: SealInitConfig,
+    ) -> Result<SealInitOutput, CoreError> {
+        Err(CoreError::InvalidInput(
+            "seal rekey is not supported by this seal driver".into(),
+        ))
+    }
+
+    /// Atomically commits newly persisted rekey metadata into the in-memory seal.
+    async fn commit_rekey_metadata(&self, _metadata: SealMetadata) -> Result<(), CoreError> {
+        Err(CoreError::InvalidInput(
+            "seal rekey is not supported by this seal driver".into(),
+        ))
+    }
 }
 
 /// Pure cryptographic cipher engine port (AEAD or future FPE).
@@ -187,6 +216,11 @@ pub trait AuditSink: Send + Sync {
     async fn record(&self, event: &AuditEvent) -> Result<(), CoreError>;
     async fn last_chain_link(&self, node_id: &str) -> Result<Option<(u64, [u8; 32])>, CoreError>;
     async fn query(&self, q: &AuditQuery) -> Result<AuditPage, CoreError>;
+
+    /// Reopens any underlying file handle or transport connection (e.g. on SIGHUP log rotation).
+    async fn reopen(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Time source abstraction enabling deterministic tests for rotation, TTLs, and purge sweeps.

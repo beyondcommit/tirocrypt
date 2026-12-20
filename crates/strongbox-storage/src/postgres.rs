@@ -327,6 +327,9 @@ impl StorageBackend for PostgresStorage {
                 shares: from_i64_u8(i64::from(shares_i16), "shares")?,
                 canary_ciphertext: r.try_get("canary_ciphertext").map_err(map_pg_err)?,
                 canary_nonce: r.try_get("canary_nonce").map_err(map_pg_err)?,
+                generation: 1,
+                wrapped_rk: None,
+                wrapped_rk_nonce: None,
                 created_at: r.try_get("created_at").map_err(map_pg_err)?,
             })
         })

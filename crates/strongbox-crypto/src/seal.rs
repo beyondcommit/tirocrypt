@@ -15,7 +15,7 @@ use strongbox_core::{
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{kdf, shamir};
+use crate::{kdf, shamir, wrap};
 
 /// Static identifier for the Shamir threshold seal driver.
 pub const SEAL_TYPE: &str = "shamir";
@@ -23,6 +23,50 @@ pub const SEAL_TYPE: &str = "shamir";
 const CANARY_PLAINTEXT: &[u8] = b"strongbox:v1:canary-ok";
 const ROOT_KEY_LEN: usize = 32;
 const CANARY_NONCE_LEN: usize = 12;
+
+fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), CoreError> {
+    let bytes = share.as_bytes();
+    if bytes.len() != 1 + ROOT_KEY_LEN || bytes[0] == 0 || bytes[0] > max_shares {
+        return Err(CoreError::InvalidShare);
+    }
+    Ok(())
+}
+
+fn encrypt_canary(root_key: &SecretBytes) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+    let canary_key = kdf::derive_seal_canary_key(root_key)?;
+    let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes())
+        .map_err(|_| CoreError::CryptoError("invalid canary key length".into()))?;
+    let mut nonce = [0u8; CANARY_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    let canary_ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), CANARY_PLAINTEXT)
+        .map_err(|_| CoreError::CryptoError("failed to encrypt seal canary".into()))?;
+    Ok((canary_ciphertext, nonce.to_vec()))
+}
+
+fn recover_root_key(
+    metadata: &SealMetadata,
+    shares: &[SecretBytes],
+) -> Result<SecretBytes, CoreError> {
+    let candidate = shamir::reconstruct_secret(shares, metadata.threshold)?;
+    let root_key = match (&metadata.wrapped_rk, &metadata.wrapped_rk_nonce) {
+        (Some(wrapped_rk), Some(wrapped_rk_nonce)) => wrap::unwrap_root_key(
+            &candidate,
+            metadata.generation,
+            wrapped_rk,
+            wrapped_rk_nonce,
+        )
+        .map_err(|_| CoreError::CanaryMismatch)?,
+        (None, None) => candidate,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(CoreError::CryptoError(
+                "incomplete wrapped root key metadata".into(),
+            ));
+        }
+    };
+    ShamirSeal::verify_canary(&root_key, metadata)?;
+    Ok(root_key)
+}
 
 enum SealPhase {
     Uninitialized,
@@ -80,6 +124,16 @@ impl ShamirSeal {
             SealPhase::Sealed { metadata, .. } | SealPhase::Unsealed { metadata, .. } => {
                 Some(metadata.clone())
             }
+        }
+    }
+
+    /// Returns the number of valid distinct pending unseal shares currently held.
+    pub fn progress(&self) -> u8 {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SealPhase::Uninitialized => 0,
+            SealPhase::Sealed { pending_shares, .. } => pending_shares.len() as u8,
+            SealPhase::Unsealed { metadata, .. } => metadata.threshold,
         }
     }
 
@@ -142,23 +196,25 @@ impl Seal for ShamirSeal {
         OsRng.fill_bytes(raw_rk.as_mut());
         let root_key = SecretBytes::from_slice(raw_rk.as_slice());
 
-        let shares = shamir::split_secret(&root_key, config.threshold, config.shares)?;
+        let mut raw_sk = Zeroizing::new([0u8; ROOT_KEY_LEN]);
+        OsRng.fill_bytes(raw_sk.as_mut());
+        let seal_key = SecretBytes::from_slice(raw_sk.as_slice());
 
-        let canary_key = kdf::derive_seal_canary_key(&root_key)?;
-        let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes())
-            .map_err(|_| CoreError::CryptoError("invalid canary key length".into()))?;
-        let mut nonce = [0u8; CANARY_NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
-        let canary_ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce), CANARY_PLAINTEXT)
-            .map_err(|_| CoreError::CryptoError("failed to encrypt seal canary".into()))?;
+        let (wrapped_rk, wrapped_rk_nonce) = wrap::wrap_root_key(&seal_key, 1, &root_key)?;
+        let shares = shamir::split_secret(&seal_key, config.threshold, config.shares)?;
+        drop(seal_key);
+
+        let (canary_ciphertext, canary_nonce) = encrypt_canary(&root_key)?;
 
         let metadata = SealMetadata {
             seal_type: SEAL_TYPE.to_string(),
             threshold: config.threshold,
             shares: config.shares,
             canary_ciphertext,
-            canary_nonce: nonce.to_vec(),
+            canary_nonce,
+            generation: 1,
+            wrapped_rk: Some(wrapped_rk),
+            wrapped_rk_nonce: Some(wrapped_rk_nonce),
             created_at: Utc::now(),
         };
 
@@ -188,15 +244,9 @@ impl Seal for ShamirSeal {
                 metadata,
                 pending_shares,
             } => {
-                let bytes = share.as_bytes();
-                if bytes.len() != 1 + ROOT_KEY_LEN
-                    || bytes[0] == 0
-                    || bytes[0] > metadata.shares
-                {
-                    return Err(CoreError::InvalidShare);
-                }
+                validate_share(&share, metadata.shares)?;
 
-                let share_id = bytes[0];
+                let share_id = share.as_bytes()[0];
                 pending_shares.entry(share_id).or_insert(share);
 
                 let threshold = metadata.threshold;
@@ -209,17 +259,13 @@ impl Seal for ShamirSeal {
                 }
 
                 let collected: Vec<SecretBytes> = pending_shares.values().cloned().collect();
-                let candidate_rk = match shamir::reconstruct_secret(&collected, threshold) {
+                let candidate_rk = match recover_root_key(metadata, &collected) {
                     Ok(rk) => rk,
                     Err(err) => {
                         pending_shares.clear();
                         return Err(err);
                     }
                 };
-                if let Err(err) = Self::verify_canary(&candidate_rk, metadata) {
-                    pending_shares.clear();
-                    return Err(err);
-                }
 
                 let meta = metadata.clone();
                 *guard = SealPhase::Unsealed {
@@ -279,6 +325,99 @@ impl Seal for ShamirSeal {
                 Ok(())
             }
             SealPhase::Unsealed { .. } => Ok(()),
+        }
+    }
+
+    fn progress(&self) -> u8 {
+        Self::progress(self)
+    }
+
+    fn metadata(&self) -> Option<SealMetadata> {
+        Self::metadata(self)
+    }
+
+    async fn prepare_rekey(
+        &self,
+        current_shares: &[SecretBytes],
+        new_config: SealInitConfig,
+    ) -> Result<SealInitOutput, CoreError> {
+        if new_config.threshold == 0 || new_config.shares == 0 {
+            return Err(CoreError::InvalidInput(
+                "threshold and shares must be at least 1".into(),
+            ));
+        }
+        if new_config.threshold > new_config.shares {
+            return Err(CoreError::InvalidInput(
+                "threshold must not exceed shares".into(),
+            ));
+        }
+
+        let metadata = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                SealPhase::Uninitialized => return Err(CoreError::Uninitialized),
+                SealPhase::Sealed { metadata, .. } | SealPhase::Unsealed { metadata, .. } => {
+                    metadata.clone()
+                }
+            }
+        };
+
+        for share in current_shares {
+            validate_share(share, metadata.shares)?;
+        }
+
+        let root_key = recover_root_key(&metadata, current_shares)?;
+        let next_gen = metadata
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| CoreError::CryptoError("seal generation overflow".into()))?;
+
+        let mut raw_sk = Zeroizing::new([0u8; ROOT_KEY_LEN]);
+        OsRng.fill_bytes(raw_sk.as_mut());
+        let seal_key = SecretBytes::from_slice(raw_sk.as_slice());
+
+        let (wrapped_rk, wrapped_rk_nonce) = wrap::wrap_root_key(&seal_key, next_gen, &root_key)?;
+        let shares = shamir::split_secret(&seal_key, new_config.threshold, new_config.shares)?;
+        drop(seal_key);
+
+        let (canary_ciphertext, canary_nonce) = encrypt_canary(&root_key)?;
+        let new_metadata = SealMetadata {
+            seal_type: SEAL_TYPE.to_string(),
+            threshold: new_config.threshold,
+            shares: new_config.shares,
+            canary_ciphertext,
+            canary_nonce,
+            generation: next_gen,
+            wrapped_rk: Some(wrapped_rk),
+            wrapped_rk_nonce: Some(wrapped_rk_nonce),
+            created_at: Utc::now(),
+        };
+
+        Ok(SealInitOutput {
+            shares,
+            metadata: new_metadata,
+            bootstrap_root_key: root_key,
+        })
+    }
+
+    async fn commit_rekey_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            SealPhase::Uninitialized => Err(CoreError::Uninitialized),
+            SealPhase::Sealed {
+                metadata: current,
+                pending_shares,
+            } => {
+                *current = metadata;
+                pending_shares.clear();
+                Ok(())
+            }
+            SealPhase::Unsealed {
+                metadata: current, ..
+            } => {
+                *current = metadata;
+                Ok(())
+            }
         }
     }
 }

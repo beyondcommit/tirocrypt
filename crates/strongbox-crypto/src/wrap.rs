@@ -14,6 +14,15 @@ pub const WRAP_NONCE_LEN: usize = 12;
 
 const WRAP_AAD_DOMAIN: &[u8] = b"strongbox:v1:wrap-dek";
 const WRAP_AAD_LEN: usize = 21 + 16 + 16 + 4 + 1;
+const WRAP_RK_AAD_DOMAIN: &[u8] = b"strongbox:v1:wrap-rk";
+const WRAP_RK_AAD_LEN: usize = 20 + 4;
+
+fn build_wrap_rk_aad(generation: u32) -> [u8; WRAP_RK_AAD_LEN] {
+    let mut aad = [0u8; WRAP_RK_AAD_LEN];
+    aad[..20].copy_from_slice(WRAP_RK_AAD_DOMAIN);
+    aad[20..24].copy_from_slice(&generation.to_be_bytes());
+    aad
+}
 
 fn build_wrap_aad(
     namespace_id: Uuid,
@@ -113,6 +122,81 @@ pub fn unwrap_dek(
     Ok(plaintext)
 }
 
+/// Wraps the 256-bit root key (`RK`) under a seal key generation (`SK_gen`) using
+/// AES-256-GCM with domain-bound AAD `"strongbox:v1:wrap-rk" || generation_be`.
+///
+/// Returns `(wrapped_rk, wrapped_rk_nonce)`.
+pub fn wrap_root_key(
+    seal_key: &SecretBytes,
+    generation: u32,
+    root_key: &SecretBytes,
+) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+    if seal_key.len() != DEK_LEN {
+        return Err(CoreError::InvalidInput("seal key must be 32 bytes".into()));
+    }
+    if root_key.len() != DEK_LEN {
+        return Err(CoreError::InvalidInput("root key must be 32 bytes".into()));
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(seal_key.as_bytes())
+        .map_err(|_| CoreError::CryptoError("invalid seal key length".into()))?;
+    let mut nonce_bytes = [0u8; WRAP_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let aad = build_wrap_rk_aad(generation);
+
+    let wrapped = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: root_key.as_bytes(),
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::CryptoError("failed to wrap root key".into()))?;
+
+    Ok((wrapped, nonce_bytes.to_vec()))
+}
+
+/// Unwraps the 256-bit root key (`RK`) under a seal key generation (`SK_gen`),
+/// verifying the generation-bound AAD.
+pub fn unwrap_root_key(
+    seal_key: &SecretBytes,
+    generation: u32,
+    wrapped_rk: &[u8],
+    nonce: &[u8],
+) -> Result<SecretBytes, CoreError> {
+    if seal_key.len() != DEK_LEN {
+        return Err(CoreError::InvalidInput("seal key must be 32 bytes".into()));
+    }
+    if nonce.len() != WRAP_NONCE_LEN {
+        return Err(CoreError::InvalidInput(
+            "wrap nonce must be 12 bytes".into(),
+        ));
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(seal_key.as_bytes())
+        .map_err(|_| CoreError::CryptoError("invalid seal key length".into()))?;
+    let aad = build_wrap_rk_aad(generation);
+
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: wrapped_rk,
+                aad: &aad,
+            },
+        )
+        .map(SecretBytes::new)
+        .map_err(|_| CoreError::CryptoError("failed to unwrap root key".into()))?;
+
+    if plaintext.len() != DEK_LEN {
+        return Err(CoreError::CryptoError(
+            "unwrapped root key has invalid length".into(),
+        ));
+    }
+    Ok(plaintext)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,5 +279,37 @@ mod tests {
         assert!(wrap_dek(&short_key, ns_id, spec_id, version, alg, &dek).is_err());
         assert!(wrap_dek(&kek, ns_id, spec_id, version, alg, &short_key).is_err());
         assert!(unwrap_dek(&kek, ns_id, spec_id, version, alg, &wrapped, &[0u8; 11]).is_err());
+    }
+
+    #[test]
+    fn wrap_root_key_roundtrip_and_generation_aad_binding() {
+        let seal_key = SecretBytes::from_slice(&[0x33; 32]);
+        let root_key = SecretBytes::from_slice(&[0x44; 32]);
+        let (wrapped, nonce) = wrap_root_key(&seal_key, 1, &root_key).unwrap();
+        assert_eq!(nonce.len(), WRAP_NONCE_LEN);
+        assert_eq!(wrapped.len(), DEK_LEN + 16);
+        assert_ne!(wrapped.as_slice(), root_key.as_bytes());
+
+        let recovered = unwrap_root_key(&seal_key, 1, &wrapped, &nonce).unwrap();
+        assert_eq!(recovered, root_key);
+
+        // Fresh wrap produces a different nonce and ciphertext.
+        let (wrapped2, nonce2) = wrap_root_key(&seal_key, 1, &root_key).unwrap();
+        assert_ne!(nonce, nonce2);
+        assert_ne!(wrapped, wrapped2);
+
+        // Generation transplant must fail AAD verification.
+        assert!(unwrap_root_key(&seal_key, 2, &wrapped, &nonce).is_err());
+
+        // Wrong seal key must fail.
+        let wrong_sk = SecretBytes::from_slice(&[0xEE; 32]);
+        assert!(unwrap_root_key(&wrong_sk, 1, &wrapped, &nonce).is_err());
+
+        // Invalid key and nonce lengths rejected.
+        let short_key = SecretBytes::from_slice(&[0x33; 16]);
+        assert!(wrap_root_key(&short_key, 1, &root_key).is_err());
+        assert!(wrap_root_key(&seal_key, 1, &short_key).is_err());
+        assert!(unwrap_root_key(&short_key, 1, &wrapped, &nonce).is_err());
+        assert!(unwrap_root_key(&seal_key, 1, &wrapped, &[0u8; 11]).is_err());
     }
 }

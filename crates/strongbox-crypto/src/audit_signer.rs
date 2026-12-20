@@ -86,6 +86,8 @@ struct CanonicalAuditEvent<'a> {
     error_code: Option<&'a str>,
     aad_sha256: Option<&'a str>,
     client_addr: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a serde_json::Value>,
     chain_status: ChainStatus,
     prev_hash: &'a str,
 }
@@ -142,6 +144,7 @@ impl AuditKeypair {
             error_code: event.error_code.as_deref(),
             aad_sha256: event.aad_sha256.as_deref(),
             client_addr: event.client_addr.as_deref(),
+            details: event.details.as_ref(),
             chain_status: event.chain_status,
             prev_hash: &event.prev_hash,
         };
@@ -244,6 +247,7 @@ mod tests {
             error_code: None,
             aad_sha256: None,
             client_addr: Some("127.0.0.1".into()),
+            details: None,
             chain_status: ChainStatus::Signed,
             prev_hash: encode_hex_32(&prev_hash),
             event_hash: String::new(),
@@ -336,5 +340,55 @@ mod tests {
         // Mutated event.prev_hash field.
         ev2.prev_hash = ev1.prev_hash;
         assert!(AuditKeypair::verify_event(&pubkey, &h1, &ev2).is_err());
+    }
+
+    #[test]
+    fn canonical_event_omits_none_details_for_v01_compatibility_and_detects_tampering() {
+        let kp = AuditKeypair::from_root_key(&SecretBytes::from_slice(&[0x77; 32])).unwrap();
+        let pubkey = kp.public_key_bytes();
+        let (ev1, _h1) = make_signed_event(&kp, 1, GENESIS_HASH, "data.encrypt");
+
+        // Legacy v0.1 JSON omits "details" entirely.
+        let canonical = AuditKeypair::canonical_event_bytes(&ev1).unwrap();
+        let canonical_str = std::str::from_utf8(&canonical).unwrap();
+        assert!(
+            !canonical_str.contains("\"details\""),
+            "None details must be omitted from canonical JSON: {canonical_str}"
+        );
+
+        // Deserializing a legacy v0.1 AuditEvent JSON (without "details") yields details: None
+        // and still passes full Ed25519 hash-chain verification.
+        let mut legacy_val = serde_json::to_value(&ev1).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("details");
+        let legacy_json = serde_json::to_string(&legacy_val).unwrap();
+        assert!(!legacy_json.contains("\"details\""));
+        let decoded: AuditEvent = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded.details, None);
+        AuditKeypair::verify_event(&pubkey, &GENESIS_HASH, &decoded).unwrap();
+
+        // Injecting details into an event signed without details must fail verification.
+        let mut injected = decoded;
+        injected.details = Some(serde_json::json!({"reason": "forged"}));
+        assert!(AuditKeypair::verify_event(&pubkey, &GENESIS_HASH, &injected).is_err());
+
+        // Event signed with details includes it and fails verification if tampered or stripped.
+        let mut ev_with_details = ev1;
+        ev_with_details.details = Some(serde_json::json!({"old_threshold": 3, "new_threshold": 2}));
+        let hash = AuditKeypair::compute_event_hash(&GENESIS_HASH, &ev_with_details).unwrap();
+        ev_with_details.event_hash = encode_hex_32(&hash);
+        ev_with_details.signature = Some(kp.sign_hash(&hash));
+        let canonical_with = AuditKeypair::canonical_event_bytes(&ev_with_details).unwrap();
+        assert!(std::str::from_utf8(&canonical_with)
+            .unwrap()
+            .contains("\"details\""));
+        AuditKeypair::verify_event(&pubkey, &GENESIS_HASH, &ev_with_details).unwrap();
+
+        let mut tampered_details = ev_with_details.clone();
+        tampered_details.details = Some(serde_json::json!({"old_threshold": 3, "new_threshold": 1}));
+        assert!(AuditKeypair::verify_event(&pubkey, &GENESIS_HASH, &tampered_details).is_err());
+
+        let mut stripped_details = ev_with_details;
+        stripped_details.details = None;
+        assert!(AuditKeypair::verify_event(&pubkey, &GENESIS_HASH, &stripped_details).is_err());
     }
 }

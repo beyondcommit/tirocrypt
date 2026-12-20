@@ -23,4 +23,4 @@ pub use kdf::{
 };
 pub use seal::{ShamirSeal, SEAL_TYPE};
 pub use shamir::{reconstruct_secret, split_secret};
-pub use wrap::{unwrap_dek, wrap_dek, DEK_LEN, WRAP_NONCE_LEN};
+pub use wrap::{unwrap_dek, unwrap_root_key, wrap_dek, wrap_root_key, DEK_LEN, WRAP_NONCE_LEN};

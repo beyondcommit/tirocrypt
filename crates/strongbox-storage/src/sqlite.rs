@@ -257,6 +257,9 @@ impl StorageBackend for SqliteStorage {
                 shares: from_i64_u8(r.try_get("shares").map_err(map_sqlite_err)?, "shares")?,
                 canary_ciphertext: r.try_get("canary_ciphertext").map_err(map_sqlite_err)?,
                 canary_nonce: r.try_get("canary_nonce").map_err(map_sqlite_err)?,
+                generation: 1,
+                wrapped_rk: None,
+                wrapped_rk_nonce: None,
                 created_at: parse_ts(&r.try_get::<String, _>("created_at").map_err(map_sqlite_err)?)?,
             })
         })

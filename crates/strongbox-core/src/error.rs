@@ -63,6 +63,9 @@ pub enum CoreError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("rate limit exceeded; retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
+
     #[error("internal error: {0}")]
     Internal(String),
 }

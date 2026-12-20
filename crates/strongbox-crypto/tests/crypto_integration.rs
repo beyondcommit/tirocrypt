@@ -835,6 +835,210 @@ fn shamir_seal_rejects_out_of_range_share_id() {
     assert!(p1.sealed);
 }
 
+#[test]
+fn shamir_seal_uses_two_layer_sk_gen_and_rekeys_invalidating_old_shares() {
+    let seal = ShamirSeal::new_uninitialized();
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 3,
+        shares: 5,
+    }))
+    .unwrap();
+
+    // New init uses generation 1 and wraps RK under SK_1.
+    assert_eq!(init.metadata.generation, 1);
+    assert!(init.metadata.wrapped_rk.is_some());
+    assert!(init.metadata.wrapped_rk_nonce.is_some());
+    assert_eq!(seal.progress(), 0);
+
+    // Collect 1 partial share before prepare_rekey to ensure prepare_rekey does not mutate it.
+    let p1 = block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    assert_eq!(p1.progress, 1);
+    assert_eq!(seal.progress(), 1);
+    let meta_before = seal.metadata().unwrap();
+
+    // prepare_rekey rejects wrong/insufficient shares and invalid configs without mutating state.
+    assert!(block_on(seal.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 4,
+        },
+    ))
+    .is_err());
+    let mut bad_share = init.shares[2].as_bytes().to_vec();
+    bad_share[4] ^= 0xFF;
+    assert_eq!(
+        block_on(seal.prepare_rekey(
+            &[
+                init.shares[0].clone(),
+                init.shares[1].clone(),
+                SecretBytes::new(bad_share),
+            ],
+            SealInitConfig {
+                threshold: 2,
+                shares: 4,
+            },
+        ))
+        .unwrap_err(),
+        CoreError::CanaryMismatch
+    );
+    assert_eq!(seal.metadata(), Some(meta_before.clone()));
+    assert_eq!(seal.progress(), 1);
+
+    // prepare_rekey succeeds and MUST NOT mutate in-memory metadata or progress until commit.
+    let rekey = block_on(seal.prepare_rekey(
+        &init.shares[..3],
+        SealInitConfig {
+            threshold: 2,
+            shares: 4,
+        },
+    ))
+    .unwrap();
+    assert_eq!(rekey.metadata.generation, 2);
+    assert_eq!(rekey.metadata.threshold, 2);
+    assert_eq!(rekey.metadata.shares, 4);
+    assert_eq!(rekey.shares.len(), 4);
+    assert_eq!(rekey.bootstrap_root_key, init.bootstrap_root_key);
+    assert!(rekey.metadata.wrapped_rk.is_some());
+    assert!(rekey.metadata.wrapped_rk_nonce.is_some());
+
+    // Still untouched before commit!
+    assert_eq!(seal.metadata(), Some(meta_before));
+    assert_eq!(seal.progress(), 1);
+
+    // Old shares still unseal before commit.
+    let p2 = block_on(seal.submit_unseal_share(init.shares[1].clone())).unwrap();
+    assert_eq!(p2.progress, 2);
+    let p3 = block_on(seal.submit_unseal_share(init.shares[2].clone())).unwrap();
+    assert!(!p3.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Commit while unsealed updates metadata without dropping root_key.
+    block_on(seal.commit_rekey_metadata(rekey.metadata.clone())).unwrap();
+    assert_eq!(seal.metadata(), Some(rekey.metadata.clone()));
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Re-seal: old shares MUST fail (share ID 5 is out of range, shares 1..=2 fail unwrap/canary).
+    block_on(seal.seal()).unwrap();
+    assert_eq!(
+        block_on(seal.submit_unseal_share(init.shares[4].clone())),
+        Err(CoreError::InvalidShare)
+    );
+    assert_eq!(
+        block_on(seal.submit_unseal_share(init.shares[0].clone()))
+            .unwrap()
+            .progress,
+        1
+    );
+    assert_eq!(
+        block_on(seal.submit_unseal_share(init.shares[1].clone())),
+        Err(CoreError::CanaryMismatch)
+    );
+    assert_eq!(seal.progress(), 0);
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+
+    // New shares unseal cleanly to the EXACT same root key.
+    assert_eq!(
+        block_on(seal.submit_unseal_share(rekey.shares[1].clone()))
+            .unwrap()
+            .progress,
+        1
+    );
+    let unsealed = block_on(seal.submit_unseal_share(rekey.shares[3].clone())).unwrap();
+    assert!(!unsealed.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Committing while Sealed clears pending shares.
+    block_on(seal.seal()).unwrap();
+    let rekey2 = block_on(seal.prepare_rekey(
+        &rekey.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    assert_eq!(rekey2.metadata.generation, 3);
+    assert_eq!(
+        block_on(seal.submit_unseal_share(rekey.shares[0].clone()))
+            .unwrap()
+            .progress,
+        1
+    );
+    block_on(seal.commit_rekey_metadata(rekey2.metadata.clone())).unwrap();
+    assert_eq!(seal.progress(), 0);
+    assert_eq!(seal.metadata(), Some(rekey2.metadata));
+    block_on(seal.submit_unseal_share(rekey2.shares[0].clone())).unwrap();
+    let unsealed2 = block_on(seal.submit_unseal_share(rekey2.shares[2].clone())).unwrap();
+    assert!(!unsealed2.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+}
+
+#[test]
+fn shamir_seal_legacy_wrapped_rk_none_unseals_and_rekeys_to_gen2() {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use chrono::Utc;
+    use strongbox_core::SealMetadata;
+    use strongbox_crypto::{kdf, shamir};
+
+    let legacy_rk = SecretBytes::from_slice(&[0x5A; 32]);
+    let legacy_shares = shamir::split_secret(&legacy_rk, 2, 3).unwrap();
+    let canary_key = kdf::derive_seal_canary_key(&legacy_rk).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes()).unwrap();
+    let nonce = [0x12u8; 12];
+    let canary_ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), b"strongbox:v1:canary-ok".as_ref())
+        .unwrap();
+
+    // Deserialize legacy v0.1 JSON without generation / wrapped_rk / wrapped_rk_nonce.
+    let legacy_json = serde_json::json!({
+        "seal_type": "shamir",
+        "threshold": 2,
+        "shares": 3,
+        "canary_ciphertext": canary_ciphertext,
+        "canary_nonce": nonce.to_vec(),
+        "created_at": Utc::now(),
+    });
+    let legacy_meta: SealMetadata = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy_meta.generation, 1);
+    assert_eq!(legacy_meta.wrapped_rk, None);
+    assert_eq!(legacy_meta.wrapped_rk_nonce, None);
+
+    let seal = ShamirSeal::new_sealed(legacy_meta);
+    block_on(seal.submit_unseal_share(legacy_shares[0].clone())).unwrap();
+    let done = block_on(seal.submit_unseal_share(legacy_shares[2].clone())).unwrap();
+    assert!(!done.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), legacy_rk);
+
+    // Rekeying from legacy metadata upgrades to generation 2 with wrapped_rk.
+    let rekey = block_on(seal.prepare_rekey(
+        &legacy_shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 4,
+        },
+    ))
+    .unwrap();
+    assert_eq!(rekey.metadata.generation, 2);
+    assert!(rekey.metadata.wrapped_rk.is_some());
+    assert!(rekey.metadata.wrapped_rk_nonce.is_some());
+    assert_eq!(rekey.bootstrap_root_key, legacy_rk);
+
+    block_on(seal.commit_rekey_metadata(rekey.metadata)).unwrap();
+    block_on(seal.seal()).unwrap();
+    block_on(seal.submit_unseal_share(legacy_shares[0].clone())).unwrap();
+    assert_eq!(
+        block_on(seal.submit_unseal_share(legacy_shares[1].clone())),
+        Err(CoreError::CanaryMismatch)
+    );
+    block_on(seal.submit_unseal_share(rekey.shares[0].clone())).unwrap();
+    let unsealed = block_on(seal.submit_unseal_share(rekey.shares[3].clone())).unwrap();
+    assert!(!unsealed.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), legacy_rk);
+}
+
 proptest! {
     #[test]
     fn proptest_roundtrip_all_engines(

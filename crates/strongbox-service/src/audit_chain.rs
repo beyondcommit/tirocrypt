@@ -76,6 +76,7 @@ fn build_event_base(
         error_code: draft.error_code,
         aad_sha256: draft.aad_sha256,
         client_addr: draft.client_addr,
+        details: None,
         chain_status,
         prev_hash: encode_hex_32(&prev_hash),
         event_hash: String::new(),

@@ -157,13 +157,49 @@ mod tests {
             error_code: None,
             aad_sha256: None,
             client_addr: None,
+            details: None,
             chain_status: ChainStatus::Signed,
             prev_hash: "0".repeat(64),
             event_hash: "a".repeat(64),
             signature: Some("c2ln".into()),
         };
         let event_json = serde_json::to_string(&event).unwrap();
+        assert!(!event_json.contains("\"details\""));
         let decoded: AuditEvent = serde_json::from_str(&event_json).unwrap();
         assert_eq!(decoded, event);
+
+        assert_eq!(
+            Pagination {
+                offset: 10,
+                limit: 0
+            }
+            .normalized(),
+            Pagination {
+                offset: 10,
+                limit: DEFAULT_PAGE_LIMIT
+            }
+        );
+        assert_eq!(
+            Pagination {
+                offset: 0,
+                limit: 999
+            }
+            .normalized(),
+            Pagination {
+                offset: 0,
+                limit: MAX_PAGE_LIMIT
+            }
+        );
+        assert_eq!(
+            Pagination {
+                offset: 5,
+                limit: 42
+            }
+            .normalized(),
+            Pagination {
+                offset: 5,
+                limit: 42
+            }
+        );
     }
 }

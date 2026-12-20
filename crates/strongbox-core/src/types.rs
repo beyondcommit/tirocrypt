@@ -17,6 +17,8 @@ pub const MIN_DELETION_GRACE_SECS: u64 = 86_400;
 pub const MAX_DELETION_GRACE_SECS: u64 = 7_776_000;
 pub const DEFAULT_MIN_ROTATION_INTERVAL_SECS: u64 = 3_600;
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 30;
+pub const DEFAULT_PAGE_LIMIT: u64 = 100;
+pub const MAX_PAGE_LIMIT: u64 = 500;
 
 /// Tenant isolation boundary with dedicated namespace KEK derivation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +254,45 @@ pub struct KeyVersion {
     pub created_at: DateTime<Utc>,
 }
 
+/// Public metadata view of a single [`KeyVersion`] (excludes wrapped DEK material).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyVersionMetadata {
+    pub version: u32,
+    pub state: VersionState,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Offset/limit pagination parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Pagination {
+    pub offset: u64,
+    pub limit: u64,
+}
+
+impl Pagination {
+    /// Normalizes `limit`: `0` becomes [`DEFAULT_PAGE_LIMIT`] and values above
+    /// [`MAX_PAGE_LIMIT`] are clamped to [`MAX_PAGE_LIMIT`].
+    pub fn normalized(&self) -> Self {
+        let limit = if self.limit == 0 {
+            DEFAULT_PAGE_LIMIT
+        } else {
+            self.limit.min(MAX_PAGE_LIMIT)
+        };
+        Self {
+            offset: self.offset,
+            limit,
+        }
+    }
+}
+
+/// Generic paginated list result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total: u64,
+    pub next_offset: Option<u64>,
+}
+
 /// Metadata extracted from a self-describing ciphertext header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiphertextMetadata {
@@ -307,6 +348,10 @@ pub enum SealState {
     Unsealed,
 }
 
+fn default_generation() -> u32 {
+    1
+}
+
 /// Persisted seal parameters and encrypted canary verification tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealMetadata {
@@ -315,7 +360,24 @@ pub struct SealMetadata {
     pub shares: u8,
     pub canary_ciphertext: Vec<u8>,
     pub canary_nonce: Vec<u8>,
+    #[serde(default = "default_generation")]
+    pub generation: u32,
+    #[serde(default)]
+    pub wrapped_rk: Option<Vec<u8>>,
+    #[serde(default)]
+    pub wrapped_rk_nonce: Option<Vec<u8>>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Progress status for an in-flight seal rekey operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RekeyStatus {
+    pub active: bool,
+    pub progress: u8,
+    pub required_threshold: u8,
+    pub new_shares: u8,
+    pub new_threshold: u8,
+    pub generation: u32,
 }
 
 /// Parameters for one-time cluster seal initialization.
@@ -516,6 +578,8 @@ pub struct AuditEvent {
     pub error_code: Option<String>,
     pub aad_sha256: Option<String>,
     pub client_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
     pub chain_status: ChainStatus,
     pub prev_hash: String,
     pub event_hash: String,

@@ -94,6 +94,9 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
         shares: 5,
         canary_ciphertext: vec![0xAA; 32],
         canary_nonce: vec![0xBB; 12],
+        generation: 1,
+        wrapped_rk: None,
+        wrapped_rk_nonce: None,
         created_at: t0,
     };
     store.save_seal_metadata(&seal).await.unwrap();
