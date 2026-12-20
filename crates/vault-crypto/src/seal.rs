@@ -349,6 +349,63 @@ impl ShamirSeal {
         }
     }
 
+    pub(crate) fn sync_metadata_any_phase(
+        &self,
+        metadata: SealMetadata,
+    ) -> Result<SealState, CoreError> {
+        validate_metadata_invariants(&metadata, true)?;
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match &mut guard.phase {
+            SealPhase::Uninitialized => {
+                guard.phase = SealPhase::Sealed {
+                    metadata,
+                    pending_shares: BTreeMap::new(),
+                };
+                guard.epoch = guard.epoch.wrapping_add(1);
+                Ok(SealState::Uninitialized)
+            }
+            SealPhase::Sealed {
+                metadata: current,
+                pending_shares,
+            } => {
+                if metadata.generation < current.generation {
+                    return Err(CoreError::Conflict(
+                        "cannot sync stale seal metadata generation".into(),
+                    ));
+                }
+                if *current != metadata {
+                    pending_shares.clear();
+                    *current = metadata;
+                    guard.epoch = guard.epoch.wrapping_add(1);
+                }
+                Ok(SealState::Sealed)
+            }
+            SealPhase::Unsealed {
+                metadata: current,
+                root_key,
+            } => {
+                if metadata.generation < current.generation {
+                    return Err(CoreError::Conflict(
+                        "cannot sync stale seal metadata generation".into(),
+                    ));
+                }
+                if metadata.generation == current.generation {
+                    return if *current == metadata {
+                        Ok(SealState::Unsealed)
+                    } else {
+                        Err(CoreError::Conflict(
+                            "seal metadata differs at same generation".into(),
+                        ))
+                    };
+                }
+                Self::verify_canary(root_key, &metadata)?;
+                *current = metadata;
+                guard.epoch = guard.epoch.wrapping_add(1);
+                Ok(SealState::Unsealed)
+            }
+        }
+    }
+
     pub(crate) fn commit_metadata_update(
         &self,
         metadata: SealMetadata,
@@ -643,5 +700,9 @@ impl Seal for ShamirSeal {
 
     async fn reload_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
         self.reload_metadata_if_sealed(metadata)
+    }
+
+    async fn sync_metadata(&self, metadata: SealMetadata) -> Result<SealState, CoreError> {
+        self.sync_metadata_any_phase(metadata)
     }
 }

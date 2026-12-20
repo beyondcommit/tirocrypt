@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures_util::StreamExt;
 use time::{Duration, OffsetDateTime};
 use vault_core::{
-    Action, AlgorithmParams, CipherAlgorithm, CoreError, Effect, KeySpec, KeyState, KeyUsageFlags,
-    KeyVersion, Namespace, Policy, PolicyBinding, PolicyRule, RotationPolicy, SealMetadata,
-    ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType, VersionState,
+    Action, AlgorithmParams, CipherAlgorithm, CoreError, Effect, InvalidationEvent, KeySpec,
+    KeyState, KeyUsageFlags, KeyVersion, Namespace, Policy, PolicyBinding, PolicyRule,
+    RotationPolicy, SealMetadata, ServiceTokenMetadata, ServiceTokenRecord, StorageBackend,
+    SubjectType, VersionState,
 };
 use vault_storage::{InMemoryStorage, PostgresStorage, SqliteStorage};
 use uuid::Uuid;
@@ -866,7 +868,72 @@ async fn contract_postgres_if_configured() {
     let store = PostgresStorage::connect(&url, 8)
         .await
         .expect("connect postgres");
-    let _pool = store.pool();
+    sqlx::query("DELETE FROM seal_metadata")
+        .execute(store.pool())
+        .await
+        .expect("clear seal_metadata");
+    let mut stream = store
+        .subscribe_invalidations()
+        .await
+        .expect("subscribe invalidations");
+    let t0 = ts(1_766_200_000);
+    let seal_v1 = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0x11; 32],
+        canary_nonce: vec![0x22; 12],
+        generation: 1,
+        wrapped_rk: Some(vec![0x33; 48]),
+        wrapped_rk_nonce: Some(vec![0x44; 12]),
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
+        created_at: t0,
+    };
+    store.save_seal_metadata(&seal_v1).await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), stream.next())
+            .await
+            .is_err(),
+        "save_seal_metadata must not emit SealMetadataChanged before bootstrap rows complete"
+    );
+
+    store.notify_seal_metadata_changed().await.unwrap();
+    let notified = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("receive notify_seal_metadata_changed event")
+        .expect("invalidation stream open");
+    assert_eq!(notified, InvalidationEvent::SealMetadataChanged);
+
+    let seal_v2 = SealMetadata {
+        generation: 2,
+        canary_ciphertext: vec![0x55; 32],
+        ..seal_v1
+    };
+    assert!(matches!(
+        store.update_seal_metadata(99, &seal_v2).await.unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), stream.next())
+            .await
+            .is_err(),
+        "conflicting update_seal_metadata must not emit SealMetadataChanged"
+    );
+
+    store.update_seal_metadata(1, &seal_v2).await.unwrap();
+    let updated = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("receive update_seal_metadata event")
+        .expect("invalidation stream open");
+    assert_eq!(updated, InvalidationEvent::SealMetadataChanged);
+
+    drop(stream);
+    sqlx::query("DELETE FROM seal_metadata")
+        .execute(store.pool())
+        .await
+        .expect("reset seal_metadata for contract suite");
     run_contract_suite(Arc::new(store)).await;
 }
 

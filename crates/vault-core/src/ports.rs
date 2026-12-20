@@ -108,6 +108,13 @@ pub trait Seal: Send + Sync {
         Ok(())
     }
 
+    /// Synchronizes persisted seal metadata into this node regardless of seal phase.
+    ///
+    /// Returns the previous [`SealState`] before the update.
+    async fn sync_metadata(&self, _metadata: SealMetadata) -> Result<SealState, CoreError> {
+        Ok(self.state().await)
+    }
+
     /// Prepares a seal migration (`shamir` <-> auto-seal) without mutating in-memory state.
     async fn prepare_seal_migration(
         &self,
@@ -268,6 +275,11 @@ pub trait StorageBackend: Send + Sync {
     async fn subscribe_invalidations(
         &self,
     ) -> Result<BoxStream<'static, InvalidationEvent>, CoreError>;
+
+    /// Emits a cross-node notification that initial seal metadata and bootstrap rows are ready.
+    async fn notify_seal_metadata_changed(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// Caller credential authentication port.

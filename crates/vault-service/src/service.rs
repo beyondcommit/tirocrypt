@@ -869,6 +869,7 @@ impl VaultService {
                                         Some(InvalidationEvent::FullFlush) => {
                                             cache.clear_and_zeroize();
                                         }
+                                        Some(InvalidationEvent::SealMetadataChanged) => {}
                                         None => {
                                             cache.clear_and_zeroize();
                                             break;

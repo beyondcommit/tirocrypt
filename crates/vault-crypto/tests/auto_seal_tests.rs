@@ -12,7 +12,7 @@ use vault_core::{
     CoreError, RootKeyWrapper, Seal, SealInitConfig, SealMetadata, SealMigrationTarget, SealState,
     SecretBytes, WrappedKeyBlob,
 };
-use vault_crypto::{auto_seal_aad, AutoSeal};
+use vault_crypto::{auto_seal_aad, AutoSeal, ShamirSeal};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
@@ -715,4 +715,301 @@ fn redacted_debug_omits_secret_and_ciphertext_bytes() {
     assert_eq!(meta_debug.matches("REDACTED").count(), 5, "got {meta_debug}");
     assert!(meta_debug.contains("wrap-key-1"));
     assert!(meta_debug.contains("aes-gcm"));
+}
+
+#[test]
+fn sync_metadata_uninitialized_transitions_to_sealed_and_returns_uninitialized() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x31));
+    let origin = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(origin.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Invalid metadata while Uninitialized fails without mutating phase.
+    let peer = AutoSeal::new_uninitialized(Some(wrapper));
+    let mut bad_meta = init.metadata.clone();
+    bad_meta.seal_type = String::new();
+    assert!(matches!(
+        block_on(peer.sync_metadata(bad_meta)).unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+    assert_eq!(block_on(peer.state()), SealState::Uninitialized);
+    assert_eq!(peer.metadata(), None);
+
+    // Valid metadata transitions Uninitialized -> Sealed and returns Uninitialized.
+    let prev = block_on(peer.sync_metadata(init.metadata.clone())).unwrap();
+    assert_eq!(prev, SealState::Uninitialized);
+    assert_eq!(block_on(peer.state()), SealState::Sealed);
+    assert_eq!(peer.metadata(), Some(init.metadata));
+    block_on(peer.auto_unseal()).unwrap();
+    assert_eq!(block_on(peer.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // ShamirSeal directly: transitions Uninitialized -> Sealed and accepts legacy wrapped_rk: None.
+    use vault_crypto::{kdf, shamir};
+    let legacy_rk = SecretBytes::from_slice(&[0x4D; 32]);
+    let legacy_shares = shamir::split_secret(&legacy_rk, 2, 3).unwrap();
+    let canary_key = kdf::derive_seal_canary_key(&legacy_rk).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes()).unwrap();
+    let nonce = [0x24u8; 12];
+    let canary_ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), b"vault:v1:canary-ok".as_ref())
+        .unwrap();
+    let legacy_meta = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext,
+        canary_nonce: nonce.to_vec(),
+        generation: 1,
+        wrapped_rk: None,
+        wrapped_rk_nonce: None,
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+
+    let shamir_peer = ShamirSeal::new_uninitialized();
+    let prev = block_on(shamir_peer.sync_metadata(legacy_meta.clone())).unwrap();
+    assert_eq!(prev, SealState::Uninitialized);
+    assert_eq!(block_on(shamir_peer.state()), SealState::Sealed);
+    assert_eq!(shamir_peer.metadata(), Some(legacy_meta));
+    block_on(shamir_peer.submit_unseal_share(legacy_shares[0].clone())).unwrap();
+    let done = block_on(shamir_peer.submit_unseal_share(legacy_shares[1].clone())).unwrap();
+    assert!(!done.sealed);
+    assert_eq!(block_on(shamir_peer.root_key()).unwrap(), legacy_rk);
+}
+
+#[test]
+fn sync_metadata_sealed_updates_monotonic_clears_shares_and_rejects_regression() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x44));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Submit 1 pending share against generation 1.
+    block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    assert_eq!(seal.progress(), 1);
+
+    // Syncing identical metadata keeps pending share intact.
+    assert_eq!(
+        block_on(seal.sync_metadata(init.metadata.clone())).unwrap(),
+        SealState::Sealed
+    );
+    assert_eq!(seal.progress(), 1);
+
+    // Higher generation clears pending shares and replaces metadata.
+    let peer = AutoSeal::new_sealed(init.metadata.clone(), Some(wrapper));
+    let rekey = block_on(peer.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(seal.sync_metadata(rekey.metadata.clone())).unwrap(),
+        SealState::Sealed
+    );
+    assert_eq!(seal.metadata(), Some(rekey.metadata.clone()));
+    assert_eq!(seal.progress(), 0);
+
+    // Submit 1 pending share against generation 2.
+    block_on(seal.submit_unseal_share(rekey.shares[0].clone())).unwrap();
+    assert_eq!(seal.progress(), 1);
+
+    // Stale generation regression is rejected without clearing progress or mutating metadata.
+    assert!(matches!(
+        block_on(seal.sync_metadata(init.metadata)).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(seal.metadata(), Some(rekey.metadata.clone()));
+    assert_eq!(seal.progress(), 1);
+
+    // Invalid metadata is rejected without clearing progress or mutating metadata.
+    let mut bad_meta = rekey.metadata.clone();
+    bad_meta.auto_seal_key_id = Some(String::new());
+    assert!(matches!(
+        block_on(seal.sync_metadata(bad_meta)).unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+    assert_eq!(seal.metadata(), Some(rekey.metadata));
+    assert_eq!(seal.progress(), 1);
+}
+
+#[test]
+fn sync_metadata_unsealed_idempotent_same_gen_and_rejects_same_gen_diff() {
+    let wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x52));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+
+    // Identical same-generation metadata is idempotent.
+    assert_eq!(
+        block_on(seal.sync_metadata(init.metadata.clone())).unwrap(),
+        SealState::Unsealed
+    );
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+    assert_eq!(seal.metadata(), Some(init.metadata.clone()));
+
+    // Differing same-generation metadata is rejected with Conflict and preserves RK/metadata.
+    let mut differing = init.metadata.clone();
+    differing.auto_seal_key_id = Some("other-key-id".to_string());
+    assert!(matches!(
+        block_on(seal.sync_metadata(differing)).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+    assert_eq!(seal.metadata(), Some(init.metadata));
+}
+
+#[test]
+fn sync_metadata_unsealed_higher_gen_verifies_canary_and_preserves_rk() {
+    let wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x63));
+    let peer1 = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(peer1.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    block_on(peer1.auto_unseal()).unwrap();
+    let rk_before = block_on(peer1.root_key()).unwrap();
+    assert_eq!(rk_before, init.bootstrap_root_key);
+
+    // Peer2 performs a rekey (gen 2, http_kms) and a migration (gen 3, shamir).
+    let peer2 = AutoSeal::new_sealed(init.metadata.clone(), Some(wrapper));
+    let rekey = block_on(peer2.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 3,
+            shares: 4,
+        },
+    ))
+    .unwrap();
+    block_on(peer2.commit_rekey_metadata(rekey.metadata.clone())).unwrap();
+
+    let prev = block_on(peer1.sync_metadata(rekey.metadata.clone())).unwrap();
+    assert_eq!(prev, SealState::Unsealed);
+    assert_eq!(block_on(peer1.state()), SealState::Unsealed);
+    assert_eq!(block_on(peer1.root_key()).unwrap(), rk_before);
+    assert_eq!(peer1.metadata(), Some(rekey.metadata.clone()));
+    assert_eq!(peer1.metadata().unwrap().generation, 2);
+    assert_eq!(peer1.metadata().unwrap().seal_type, "http_kms");
+
+    // Stale generation regression while Unsealed is rejected.
+    assert!(matches!(
+        block_on(peer1.sync_metadata(init.metadata)).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(peer1.metadata(), Some(rekey.metadata.clone()));
+
+    // Migration to shamir at gen 3 updates seal_type live while preserving RK.
+    let shamir_meta = block_on(
+        peer2.prepare_seal_migration(&rekey.shares[..3], SealMigrationTarget::Shamir),
+    )
+    .unwrap();
+    assert_eq!(
+        block_on(peer1.sync_metadata(shamir_meta.clone())).unwrap(),
+        SealState::Unsealed
+    );
+    assert_eq!(block_on(peer1.state()), SealState::Unsealed);
+    assert_eq!(block_on(peer1.root_key()).unwrap(), rk_before);
+    assert_eq!(peer1.metadata(), Some(shamir_meta));
+
+    // ShamirSeal directly: higher-gen rekey sync verifies canary and preserves RK.
+    let s1 = ShamirSeal::new_uninitialized();
+    let s_init = block_on(s1.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    block_on(s1.submit_unseal_share(s_init.shares[0].clone())).unwrap();
+    block_on(s1.submit_unseal_share(s_init.shares[1].clone())).unwrap();
+    let s_rk = block_on(s1.root_key()).unwrap();
+    let s2 = ShamirSeal::new_sealed(s_init.metadata);
+    let s_rekey = block_on(s2.prepare_rekey(
+        &s_init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(s1.sync_metadata(s_rekey.metadata.clone())).unwrap(),
+        SealState::Unsealed
+    );
+    assert_eq!(block_on(s1.root_key()).unwrap(), s_rk);
+    assert_eq!(s1.metadata(), Some(s_rekey.metadata));
+}
+
+#[test]
+fn sync_metadata_unsealed_rejects_foreign_canary_leaving_rk_and_metadata_unchanged() {
+    let wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x74));
+    let node1 = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init1 = block_on(node1.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    block_on(node1.auto_unseal()).unwrap();
+    let rk1 = block_on(node1.root_key()).unwrap();
+
+    // Independent foreign cluster with a different RK rekeyed to generation 2.
+    let foreign = AutoSeal::new_uninitialized(Some(wrapper));
+    let foreign_init = block_on(foreign.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    let foreign_rekey = block_on(foreign.prepare_rekey(
+        &foreign_init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    assert_ne!(foreign_rekey.bootstrap_root_key, rk1);
+    assert_eq!(foreign_rekey.metadata.generation, 2);
+
+    // Syncing higher-gen foreign metadata must fail closed on canary verification.
+    let err = block_on(node1.sync_metadata(foreign_rekey.metadata)).unwrap_err();
+    assert_eq!(err, CoreError::CanaryMismatch);
+    assert_eq!(block_on(node1.state()), SealState::Unsealed);
+    assert_eq!(block_on(node1.root_key()).unwrap(), rk1);
+    assert_eq!(node1.metadata(), Some(init1.metadata.clone()));
+
+    // Corrupt canary on a higher-gen ShamirSeal metadata also fails closed without mutating RK.
+    let s1 = ShamirSeal::new_uninitialized();
+    let s_init = block_on(s1.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    block_on(s1.submit_unseal_share(s_init.shares[0].clone())).unwrap();
+    block_on(s1.submit_unseal_share(s_init.shares[1].clone())).unwrap();
+    let s_rk = block_on(s1.root_key()).unwrap();
+    let mut bad_gen2 = s_init.metadata.clone();
+    bad_gen2.generation = 2;
+    bad_gen2.canary_ciphertext[0] ^= 0xFF;
+    assert_eq!(
+        block_on(s1.sync_metadata(bad_gen2)).unwrap_err(),
+        CoreError::CanaryMismatch
+    );
+    assert_eq!(block_on(s1.state()), SealState::Unsealed);
+    assert_eq!(block_on(s1.root_key()).unwrap(), s_rk);
+    assert_eq!(s1.metadata(), Some(s_init.metadata));
 }

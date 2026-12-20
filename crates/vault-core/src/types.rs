@@ -703,6 +703,7 @@ pub enum InvalidationEvent {
         namespace_id: Uuid,
     },
     FullFlush,
+    SealMetadataChanged,
 }
 
 /// Key spec eligible for scheduled automatic rotation.

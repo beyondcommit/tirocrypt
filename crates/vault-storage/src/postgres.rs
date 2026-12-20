@@ -437,6 +437,7 @@ impl StorageBackend for PostgresStorage {
             )));
         }
 
+        notify_invalidation(&mut tx, &InvalidationEvent::SealMetadataChanged).await?;
         tx.commit().await.map_err(map_pg_err)?;
         Ok(())
     }
@@ -1277,5 +1278,17 @@ impl StorageBackend for PostgresStorage {
         let pool = self.pool.clone();
         tokio::spawn(run_invalidation_listener(pool, listener, tx));
         Ok(Box::pin(ReceiverStream::new(rx)))
+    }
+
+    async fn notify_seal_metadata_changed(&self) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(&InvalidationEvent::SealMetadataChanged)
+            .map_err(|e| CoreError::Internal(format!("serialize invalidation event: {e}")))?;
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(INVALIDATION_CHANNEL)
+            .bind(payload)
+            .execute(&self.pool)
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
     }
 }

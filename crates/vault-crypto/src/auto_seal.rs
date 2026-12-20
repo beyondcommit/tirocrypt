@@ -262,6 +262,10 @@ impl Seal for AutoSeal {
         self.inner.reload_metadata_if_sealed(metadata)
     }
 
+    async fn sync_metadata(&self, metadata: SealMetadata) -> Result<SealState, CoreError> {
+        self.inner.sync_metadata_any_phase(metadata)
+    }
+
     async fn prepare_rekey(
         &self,
         current_shares: &[SecretBytes],
