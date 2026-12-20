@@ -7,7 +7,7 @@ Strongbox Core is a pure-Rust (`#![forbid(unsafe_code)]`) cryptographic vault an
 | Crate | Purpose |
 | --- | --- |
 | `strongbox-core` | Core domain types, `CoreError`, `SecretBytes`, and trait ports (`Seal`, `CipherEngine`, `StorageBackend`, `Authenticator`, `AuditSink`, `Clock`). |
-| `strongbox-crypto` | Shamir threshold `ShamirSeal` with encrypted canary verification, HKDF-SHA-256 KDF, AEAD ciphers (`HkdfAes256Gcm`, `Aes256GcmSiv`, `XChaCha20Poly1305`), `sbx:v1:`/`SBX1` ciphertext framing, and Ed25519 audit signing. |
+| `strongbox-crypto` | Shamir threshold `ShamirSeal` with encrypted canary verification, HKDF-SHA-512 KDF, AEAD ciphers (`HkdfAes256Gcm`, `Aes256GcmSiv`, `XChaCha20Poly1305`), `sbx:v1:`/`SBX1` ciphertext framing, and Ed25519 audit signing. |
 | `strongbox-storage` | `InMemoryStorage`, `SqliteStorage` (WAL mode), and `PostgresStorage` (with `LISTEN/NOTIFY` cache invalidation). |
 | `strongbox-audit` | `JsonFileAuditSink`, `StdoutAuditSink`, `PostgresAuditSink`, `CompositeAuditSink`, and offline hash-chain/signature verification (`verify_jsonl_file`). |
 | `strongbox-auth` | `TokenAuthenticator` (HMAC-SHA-256 service tokens), `OidcAuthenticator` (JWKS/JWT), `MtlsAuthenticator`, `CompositeAuthenticator`, and `PolicyEngine`. |
@@ -47,7 +47,7 @@ See [config/strongbox.example.toml](config/strongbox.example.toml) for all confi
 
 - `strongboxd` refuses to start if `tls.cert_path` or `tls.key_path` is missing unless `--insecure-allow-plaintext` is explicitly passed.
 - `strongboxd` refuses to start if `--insecure-allow-plaintext` is combined with `auth.mtls` (`enabled = true` or non-empty `auth.mtls.rules`).
-- On `SIGINT` or `SIGTERM`, `strongboxd` drains listeners and calls `system_seal_on_shutdown()` to zeroize the root key, caches, and audit signer before exiting.
+- On `SIGINT` or `SIGTERM`, `strongboxd` immediately calls `system_seal_on_shutdown()` to zeroize the root key, caches, and audit signer before awaiting listener drain and exiting.
 
 ### Local Development Mode (Plaintext)
 

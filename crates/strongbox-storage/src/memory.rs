@@ -153,7 +153,6 @@ impl StorageBackend for InMemoryStorage {
         };
         existing.algorithm_params = spec.algorithm_params.clone();
         existing.allowed_ops = spec.allowed_ops;
-        existing.current_version = spec.current_version;
         existing.min_decryption_version = spec.min_decryption_version;
         existing.require_aad = spec.require_aad;
         existing.max_payload_bytes = spec.max_payload_bytes;
@@ -233,10 +232,14 @@ impl StorageBackend for InMemoryStorage {
             Some(spec) if spec.current_version == expected_current_version => {
                 match require_due_at {
                     None => true,
-                    Some(due_at) => spec
-                        .rotation_policy
-                        .next_rotation_at
-                        .is_some_and(|next| next <= due_at),
+                    Some(due_at) => {
+                        spec.state == KeyState::Active
+                            && spec.rotation_policy.auto_rotate
+                            && spec
+                                .rotation_policy
+                                .next_rotation_at
+                                .is_some_and(|next| next <= due_at)
+                    }
                 }
             }
             _ => false,

@@ -568,11 +568,35 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     body.insert("state".into(), json!(ks));
                 }
                 if auto_rotate.is_some() || rotation_interval_secs.is_some() {
+                    let (resolved_auto_rotate, resolved_interval_secs) =
+                        if auto_rotate.is_none() || rotation_interval_secs.is_none() {
+                            let existing = client
+                                .get_with_query(
+                                    &format!("/v1/namespaces/{namespace}/keys/{name}"),
+                                    &[],
+                                    true,
+                                )
+                                .await?;
+                            let rp = existing.get("rotation_policy");
+                            let cur_auto = rp
+                                .and_then(|v| v.get("auto_rotate"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let cur_interval = rp
+                                .and_then(|v| v.get("interval_secs"))
+                                .and_then(Value::as_u64);
+                            (
+                                auto_rotate.unwrap_or(cur_auto),
+                                rotation_interval_secs.or(cur_interval),
+                            )
+                        } else {
+                            (auto_rotate.unwrap_or(false), rotation_interval_secs)
+                        };
                     body.insert(
                         "rotation_policy".into(),
                         json!({
-                            "auto_rotate": auto_rotate.unwrap_or(false),
-                            "interval_secs": rotation_interval_secs,
+                            "auto_rotate": resolved_auto_rotate,
+                            "interval_secs": resolved_interval_secs,
                         }),
                     );
                 }

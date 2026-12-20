@@ -41,7 +41,7 @@ enabled = false
 rules = []
 # [[auth.mtls.rules]]
 # match_type = "SpiffeUri" # "SpiffeUri" | "DnsSan" | "CommonName"
-# pattern = "spiffe://prod.internal/ns/*/sa/*"
+# pattern = "spiffe://prod.internal/ns/payments/*"
 # allowed_namespaces = ["default"]
 # roles = ["app-encrypt"]
 

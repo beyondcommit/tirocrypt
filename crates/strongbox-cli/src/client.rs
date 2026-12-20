@@ -6,13 +6,25 @@ use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub base_url: String,
     pub token: Option<Zeroizing<String>>,
     pub ca_cert_path: Option<std::path::PathBuf>,
     pub client_cert_path: Option<std::path::PathBuf>,
     pub client_key_path: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("client_cert_path", &self.client_cert_path)
+            .field("client_key_path", &self.client_key_path)
+            .finish()
+    }
 }
 
 pub struct VaultClient {
@@ -80,11 +92,12 @@ impl VaultClient {
     pub async fn get_allow_503(&self, path: &str) -> Result<(StatusCode, Value), String> {
         let resp = self.send(Method::GET, path, Option::<&Value>::None, false).await?;
         let status = resp.status();
-        let body = parse_json_body(resp).await?;
+        let text = read_body_text(resp).await?;
         if status.is_success() || status == StatusCode::SERVICE_UNAVAILABLE {
+            let body = parse_json_text(&text)?;
             Ok((status, body))
         } else {
-            Err(format_api_error(status, &body))
+            Err(format_api_error_text(status, &text))
         }
     }
 
@@ -109,11 +122,11 @@ impl VaultClient {
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let body = parse_json_body(resp).await?;
+        let text = read_body_text(resp).await?;
         if status.is_success() {
-            Ok(Some(body))
+            Ok(Some(parse_json_text(&text)?))
         } else {
-            Err(format_api_error(status, &body))
+            Err(format_api_error_text(status, &text))
         }
     }
 
@@ -135,11 +148,11 @@ impl VaultClient {
             .await
             .map_err(|e| format!("request to {path} failed: {e}"))?;
         let status = resp.status();
-        let body = parse_json_body(resp).await?;
+        let text = read_body_text(resp).await?;
         if status.is_success() {
-            Ok(body)
+            parse_json_text(&text)
         } else {
-            Err(format_api_error(status, &body))
+            Err(format_api_error_text(status, &text))
         }
     }
 
@@ -152,11 +165,11 @@ impl VaultClient {
     ) -> Result<Value, String> {
         let resp = self.send(method, path, body, auth).await?;
         let status = resp.status();
-        let parsed = parse_json_body(resp).await?;
+        let text = read_body_text(resp).await?;
         if status.is_success() {
-            Ok(parsed)
+            parse_json_text(&text)
         } else {
-            Err(format_api_error(status, &parsed))
+            Err(format_api_error_text(status, &text))
         }
     }
 
@@ -187,18 +200,45 @@ fn read_file_bytes(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))
 }
 
-async fn parse_json_body(resp: Response) -> Result<Value, String> {
-    let text = resp
-        .text()
+async fn read_body_text(resp: Response) -> Result<String, String> {
+    resp.text()
         .await
-        .map_err(|e| format!("failed to read response body: {e}"))?;
+        .map_err(|e| format!("failed to read response body: {e}"))
+}
+
+fn parse_json_text(text: &str) -> Result<Value, String> {
     if text.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&text).map_err(|e| format!("failed to parse JSON response: {e}"))
+    serde_json::from_str(text).map_err(|e| format!("failed to parse JSON response: {e}"))
+}
+
+fn format_api_error_text(status: StatusCode, text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return format!("server error ({status})");
+    }
+    if let Ok(body) = serde_json::from_str::<Value>(trimmed) {
+        return format_api_error(status, &body);
+    }
+    const MAX_SNIPPET_CHARS: usize = 200;
+    let snippet: String = trimmed.chars().take(MAX_SNIPPET_CHARS).collect();
+    if trimmed.chars().count() > MAX_SNIPPET_CHARS {
+        format!("server error ({status}): {snippet}...")
+    } else {
+        format!("server error ({status}): {snippet}")
+    }
 }
 
 fn format_api_error(status: StatusCode, body: &Value) -> String {
+    let nested = body.get("error").and_then(|e| {
+        e.get("code")
+            .and_then(|v| v.as_str())
+            .zip(e.get("message").and_then(|v| v.as_str()))
+    });
+    if let Some((code, msg)) = nested {
+        return format!("server error ({status}): [{code}] {msg}");
+    }
     if let (Some(code), Some(msg)) = (
         body.get("code").and_then(|v| v.as_str()),
         body.get("message").and_then(|v| v.as_str()),
@@ -206,4 +246,40 @@ fn format_api_error(status: StatusCode, body: &Value) -> String {
         return format!("server error ({status}): [{code}] {msg}");
     }
     format!("server returned {status}: {body}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_config_debug_redacts_token() {
+        let cfg = ClientConfig {
+            base_url: "https://vault.example".into(),
+            token: Some(Zeroizing::new("sbx_tok_super_secret".into())),
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("sbx_tok_super_secret"));
+    }
+
+    #[test]
+    fn format_api_error_handles_nested_envelope_and_plain_text() {
+        let envelope = r#"{"error":{"code":"PERMISSION_DENIED","message":"permission denied"}}"#;
+        assert_eq!(
+            format_api_error_text(StatusCode::FORBIDDEN, envelope),
+            "server error (403 Forbidden): [PERMISSION_DENIED] permission denied"
+        );
+        assert_eq!(
+            format_api_error_text(StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded"),
+            "server error (413 Payload Too Large): length limit exceeded"
+        );
+        assert_eq!(
+            format_api_error_text(StatusCode::BAD_REQUEST, "   "),
+            "server error (400 Bad Request)"
+        );
+    }
 }

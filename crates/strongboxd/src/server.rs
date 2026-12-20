@@ -373,6 +373,8 @@ fn spawn_grpc_server(
     grpc_service: StrongboxGrpcService,
     listen_addr: SocketAddr,
     grpc_tls: Option<ServerTlsConfig>,
+    max_body_bytes: usize,
+    max_concurrency: usize,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<Result<(), String>>), String> {
     let std_listener = std::net::TcpListener::bind(listen_addr)
@@ -387,7 +389,7 @@ fn spawn_grpc_server(
         .map_err(|e| format!("failed to read gRPC listener local_addr: {e}"))?;
     let incoming = TcpListenerStream::new(listener);
 
-    let mut builder = TonicServer::builder();
+    let mut builder = TonicServer::builder().concurrency_limit_per_connection(max_concurrency);
     if let Some(tls) = grpc_tls {
         builder = builder
             .tls_config(tls)
@@ -396,7 +398,9 @@ fn spawn_grpc_server(
 
     let task = tokio::spawn(async move {
         builder
-            .add_service(VaultServiceServer::new(grpc_service))
+            .add_service(
+                VaultServiceServer::new(grpc_service).max_decoding_message_size(max_body_bytes),
+            )
             .serve_with_incoming_shutdown(incoming, wait_for_watch_shutdown(shutdown_rx))
             .await
             .map_err(|e| format!("gRPC server failed: {e}"))
@@ -477,6 +481,8 @@ pub async fn run(cfg: StrongboxConfig, insecure_allow_plaintext: bool) -> Result
         grpc_service,
         cfg.server.grpc_listen_addr,
         grpc_tls,
+        cfg.server.max_body_bytes,
+        cfg.server.max_concurrency,
         shutdown_rx,
     )?;
 

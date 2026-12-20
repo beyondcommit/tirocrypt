@@ -2202,3 +2202,186 @@ fn cache_epoch_rejects_stale_secret_insert_after_clear() {
     assert_eq!(cache.get_dek(spec_id, 1), Some(dek));
     assert_eq!(cache.get_token_hash_key(), Some(tok_key));
 }
+
+#[tokio::test]
+async fn policy_admin_cannot_create_or_bind_system_admin_policy() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+
+    // SystemAdmin can create a policy containing Action::SystemAdmin.
+    let sys_policy = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "r-sys-pol"),
+            CreatePolicyRequest {
+                namespace: "default".into(),
+                name: "extra-sys-admin".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::SystemAdmin],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Create a PolicyAdmin-only principal in "default".
+    let pol_admin_policy = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "r-pol-admin-def"),
+            CreatePolicyRequest {
+                namespace: "default".into(),
+                name: "policy-admin-only".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::PolicyAdmin],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let pol_admin_tok = h
+        .service
+        .create_token(
+            &ctx(admin.clone(), "r-pol-admin-tok"),
+            CreateTokenRequest {
+                namespace: "default".into(),
+                name: "policy-admin-svc".into(),
+                policy_ids: vec![pol_admin_policy.id],
+                ttl_secs: 3_600,
+            },
+        )
+        .await
+        .unwrap();
+    let pol_admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(pol_admin_tok.token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("policy-admin principal");
+
+    // PolicyAdmin cannot create a policy containing Action::SystemAdmin.
+    assert!(matches!(
+        h.service
+            .create_policy(
+                &ctx(pol_admin.clone(), "r-esc-create"),
+                CreatePolicyRequest {
+                    namespace: "default".into(),
+                    name: "escalated".into(),
+                    rules: vec![PolicyRule {
+                        effect: Effect::Allow,
+                        key_spec_pattern: "*".into(),
+                        actions: vec![Action::SystemAdmin],
+                    }],
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PermissionDenied
+    ));
+
+    // PolicyAdmin cannot bind an existing policy containing Action::SystemAdmin.
+    assert!(matches!(
+        h.service
+            .bind_policy(
+                &ctx(pol_admin.clone(), "r-esc-bind"),
+                BindPolicyRequest {
+                    namespace: "default".into(),
+                    policy_name: sys_policy.name.clone(),
+                    subject_type: SubjectType::Principal,
+                    subject_id: pol_admin.id.clone(),
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PermissionDenied
+    ));
+
+    // SystemAdmin can still bind the SystemAdmin policy.
+    h.service
+        .bind_policy(
+            &ctx(admin, "r-admin-bind"),
+            BindPolicyRequest {
+                namespace: "default".into(),
+                policy_name: sys_policy.name,
+                subject_type: SubjectType::Principal,
+                subject_id: "principal:ops-backup".into(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn extreme_rotation_interval_and_bootstrap_ttl_return_invalid_input_without_panicking() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+
+    for bad_interval in [u64::MAX, i64::MAX as u64] {
+        let mut req = default_key_req("default", "bad-rot");
+        req.rotation_policy = RotationPolicy {
+            auto_rotate: true,
+            interval_secs: Some(bad_interval),
+            next_rotation_at: None,
+        };
+        assert!(matches!(
+            h.service
+                .create_key_spec(&ctx(admin.clone(), "r-bad-rot-on"), req)
+                .await
+                .unwrap_err(),
+            CoreError::InvalidInput(_)
+        ));
+
+        let mut req_off = default_key_req("default", "bad-rot-off");
+        req_off.rotation_policy = RotationPolicy {
+            auto_rotate: false,
+            interval_secs: Some(bad_interval),
+            next_rotation_at: None,
+        };
+        assert!(matches!(
+            h.service
+                .create_key_spec(&ctx(admin.clone(), "r-bad-rot-off"), req_off)
+                .await
+                .unwrap_err(),
+            CoreError::InvalidInput(_)
+        ));
+    }
+
+    // Invalid bootstrap_token_ttl_secs must fail BEFORE seal.initialize().
+    let storage = Arc::new(InMemoryStorage::new());
+    let seal = Arc::new(ShamirSeal::new_uninitialized());
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(
+        DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+    ));
+    let cfg = ServiceConfig {
+        bootstrap_token_ttl_secs: u64::MAX,
+        ..Default::default()
+    };
+    let svc = VaultService::new(
+        cfg,
+        storage,
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit,
+        clock,
+    );
+    assert!(matches!(
+        svc.init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+    assert_eq!(seal.state().await, SealState::Uninitialized);
+}

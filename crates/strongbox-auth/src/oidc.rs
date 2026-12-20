@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use jsonwebtoken::jwk::{Jwk, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,21 @@ use strongbox_core::{AuthMethod, AuthRequest, Authenticator, Clock, CoreError, P
 use tokio::sync::RwLock;
 
 use crate::token::TOKEN_PREFIX;
+
+const FORCED_REFRESH_COOLDOWN_SECS: i64 = 30;
+
+fn jwks_refresh_ttl(secs: u64) -> Result<TimeDelta, CoreError> {
+    let signed = i64::try_from(secs)
+        .map_err(|_| CoreError::InvalidInput("jwks_refresh_secs exceeds signed 64-bit range".into()))?;
+    TimeDelta::try_seconds(signed)
+        .ok_or_else(|| CoreError::InvalidInput("jwks_refresh_secs exceeds representable duration range".into()))
+}
+
+fn can_force_refresh(fetched_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let cooldown =
+        TimeDelta::try_seconds(FORCED_REFRESH_COOLDOWN_SECS).unwrap_or(TimeDelta::MAX);
+    now.signed_duration_since(fetched_at) >= cooldown
+}
 
 /// Configuration for a trusted OIDC/JWT issuer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +107,7 @@ impl OidcAuthenticator {
         force_refresh: bool,
     ) -> Result<(JwkSet, bool), CoreError> {
         let now = self.clock.now();
-        let refresh_ttl = Duration::seconds(i64::try_from(config.jwks_refresh_secs).unwrap_or(i64::MAX));
+        let refresh_ttl = jwks_refresh_ttl(config.jwks_refresh_secs)?;
 
         {
             let guard = self.jwks_cache.read().await;
@@ -100,7 +115,11 @@ impl OidcAuthenticator {
                 if entry.is_static {
                     return Ok((entry.jwks.clone(), true));
                 }
-                if !force_refresh && now < entry.fetched_at + refresh_ttl {
+                if force_refresh {
+                    if !can_force_refresh(entry.fetched_at, now) {
+                        return Err(CoreError::Unauthenticated);
+                    }
+                } else if now.signed_duration_since(entry.fetched_at) < refresh_ttl {
                     return Ok((entry.jwks.clone(), false));
                 }
             }
@@ -361,7 +380,7 @@ impl Authenticator for OidcAuthenticator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Duration, Utc};
+    use chrono::{DateTime, TimeDelta, Utc};
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use ring::rand::SystemRandom;
     use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
@@ -475,8 +494,8 @@ mod tests {
             sub: "svc-payments".into(),
             iss: issuer.clone(),
             aud: audience.clone(),
-            exp: (now + Duration::seconds(120)).timestamp(),
-            nbf: (now - Duration::seconds(10)).timestamp(),
+            exp: (now + TimeDelta::seconds(120)).timestamp(),
+            nbf: (now - TimeDelta::seconds(10)).timestamp(),
             roles: vec!["payments-encrypt".into()],
         };
 
@@ -506,8 +525,8 @@ mod tests {
             sub: "svc".into(),
             iss: issuer.clone(),
             aud: "wrong-aud".into(),
-            exp: (now + Duration::seconds(120)).timestamp(),
-            nbf: (now - Duration::seconds(10)).timestamp(),
+            exp: (now + TimeDelta::seconds(120)).timestamp(),
+            nbf: (now - TimeDelta::seconds(10)).timestamp(),
             roles: vec![],
         };
         let mut hdr = Header::new(Algorithm::EdDSA);
@@ -527,8 +546,8 @@ mod tests {
             sub: "svc".into(),
             iss: issuer.clone(),
             aud: audience.clone(),
-            exp: (now - Duration::seconds(1)).timestamp(),
-            nbf: (now - Duration::seconds(60)).timestamp(),
+            exp: (now - TimeDelta::seconds(1)).timestamp(),
+            nbf: (now - TimeDelta::seconds(60)).timestamp(),
             roles: vec![],
         };
         let expired_jwt = encode(&hdr, &expired_claims, &ed_enc).unwrap();
@@ -546,8 +565,8 @@ mod tests {
             sub: "svc".into(),
             iss: issuer.clone(),
             aud: audience.clone(),
-            exp: (now + Duration::seconds(300)).timestamp(),
-            nbf: (now + Duration::seconds(30)).timestamp(),
+            exp: (now + TimeDelta::seconds(300)).timestamp(),
+            nbf: (now + TimeDelta::seconds(30)).timestamp(),
             roles: vec![],
         };
         let future_nbf_jwt = encode(&hdr, &future_nbf_claims, &ed_enc).unwrap();
@@ -600,5 +619,54 @@ mod tests {
             .await,
             Ok(None)
         );
+    }
+
+    #[tokio::test]
+    async fn forced_jwks_refresh_respects_cooldown_and_validates_ttl() {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!can_force_refresh(now, now));
+        assert!(!can_force_refresh(now, now + TimeDelta::seconds(29)));
+        assert!(!can_force_refresh(now, now - TimeDelta::seconds(5)));
+        assert!(can_force_refresh(now, now + TimeDelta::seconds(30)));
+        assert!(can_force_refresh(now, now + TimeDelta::seconds(60)));
+
+        assert!(matches!(
+            jwks_refresh_ttl(u64::MAX),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            jwks_refresh_ttl(i64::MAX as u64),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert_eq!(jwks_refresh_ttl(300).unwrap(), TimeDelta::seconds(300));
+
+        let clock = Arc::new(FakeClock(StdRwLock::new(now)));
+        let cfg = OidcIssuerConfig {
+            issuer: "https://idp.example.test".into(),
+            audience: "strongbox".into(),
+            jwks_url: "http://127.0.0.1:9/jwks.json".into(),
+            role_claim: "roles".into(),
+            allowed_namespaces: vec!["default".into()],
+            default_roles: vec![],
+            jwks_refresh_secs: 300,
+        };
+        let auth = OidcAuthenticator::new(vec![cfg.clone()], clock);
+        auth.jwks_cache.write().await.insert(
+            cfg.issuer.clone(),
+            CachedJwks {
+                jwks: JwkSet { keys: vec![] },
+                fetched_at: now,
+                is_static: false,
+            },
+        );
+        // Within cooldown window, forced refresh immediately fails closed with Unauthenticated.
+        assert_eq!(
+            auth.get_jwks(&cfg, true).await,
+            Err(CoreError::Unauthenticated)
+        );
+        // Non-forced call still returns cached JWKS.
+        assert!(auth.get_jwks(&cfg, false).await.is_ok());
     }
 }

@@ -459,7 +459,7 @@ impl StorageBackend for SqliteStorage {
 
         let res = sqlx::query(
             "UPDATE key_specs SET \
-                algorithm_params = ?, allowed_ops = ?, current_version = ?, \
+                algorithm_params = ?, allowed_ops = ?, \
                 min_decryption_version = ?, require_aad = ?, max_payload_bytes = ?, \
                 auto_rotate = ?, rotation_interval_secs = ?, next_rotation_at = ?, \
                 state = ?, delete_after = ?, updated_at = ? \
@@ -467,7 +467,6 @@ impl StorageBackend for SqliteStorage {
         )
         .bind(params_json)
         .bind(i64::from(spec.allowed_ops.bits()))
-        .bind(i64::from(spec.current_version))
         .bind(i64::from(spec.min_decryption_version))
         .bind(i64::from(spec.require_aad))
         .bind(i64::from(spec.max_payload_bytes))
@@ -575,7 +574,7 @@ impl StorageBackend for SqliteStorage {
                     created_at, updated_at \
              FROM key_specs \
              WHERE id = ? AND current_version = ? \
-               AND (? IS NULL OR (next_rotation_at IS NOT NULL AND next_rotation_at <= ?))",
+               AND (? IS NULL OR (state = 'Active' AND auto_rotate = 1 AND next_rotation_at IS NOT NULL AND next_rotation_at <= ?))",
         )
         .bind(&id_str)
         .bind(i64::from(expected_current_version))

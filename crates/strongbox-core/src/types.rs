@@ -260,7 +260,7 @@ pub struct CiphertextMetadata {
 }
 
 /// Typed input passed to [`crate::ports::CipherEngine`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CipherInput<'a> {
     pub namespace_id: Uuid,
     pub key_spec_id: Uuid,
@@ -271,6 +271,25 @@ pub struct CipherInput<'a> {
     pub usage: CipherUsage,
     pub explicit_version: Option<u32>,
     pub params: &'a AlgorithmParams,
+}
+
+impl std::fmt::Debug for CipherInput<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CipherInput")
+            .field("namespace_id", &self.namespace_id)
+            .field("key_spec_id", &self.key_spec_id)
+            .field("version", &self.version)
+            .field("dek", &self.dek)
+            .field("payload", &"[REDACTED]")
+            .field(
+                "aad_or_tweak",
+                &self.aad_or_tweak.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("usage", &self.usage)
+            .field("explicit_version", &self.explicit_version)
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 /// Typed encryption output returned by [`crate::ports::CipherEngine`].

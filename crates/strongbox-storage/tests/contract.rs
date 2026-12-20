@@ -522,7 +522,104 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
     assert!(store.list_due_purges(t_grace).await.unwrap().is_empty());
     assert!(!store.purge_key_spec(spec_del.id, t_grace).await.unwrap());
 
-    // 9. subscribe_invalidations returns an object-safe stream cleanly
+    // 9. Regression tests: update_key_spec preserves rotated current_version, and
+    //    try_rotate_key_spec(require_due_at = Some(..)) enforces Active + auto_rotate.
+    let (mut spec_guard, _) = make_key_spec(
+        ns_a.id,
+        "rotation-guard-key",
+        t0,
+        RotationPolicy {
+            auto_rotate: true,
+            interval_secs: Some(3_600),
+            next_rotation_at: Some(t1),
+        },
+        KeyState::Active,
+    );
+    let spec_guard_v1 = KeyVersion {
+        key_spec_id: spec_guard.id,
+        version: 1,
+        wrapped_dek: vec![0x41; 48],
+        wrap_nonce: vec![0x42; 12],
+        state: VersionState::Active,
+        created_at: t0,
+    };
+    store
+        .create_key_spec(&spec_guard, &spec_guard_v1)
+        .await
+        .unwrap();
+
+    // (b) Disabled key spec is rejected by require_due_at guard.
+    spec_guard.state = KeyState::Disabled;
+    spec_guard.updated_at = t1;
+    store.update_key_spec(&spec_guard).await.unwrap();
+    let blocked_disabled = KeyVersion {
+        key_spec_id: spec_guard.id,
+        version: 2,
+        wrapped_dek: vec![0x43; 48],
+        wrap_nonce: vec![0x44; 12],
+        state: VersionState::Active,
+        created_at: t1,
+    };
+    assert_eq!(
+        store
+            .try_rotate_key_spec(spec_guard.id, 1, Some(t1), blocked_disabled, Some(t2))
+            .await
+            .unwrap(),
+        None
+    );
+
+    // (b) Active key spec with auto_rotate = false is rejected by require_due_at guard.
+    spec_guard.state = KeyState::Active;
+    spec_guard.rotation_policy.auto_rotate = false;
+    spec_guard.rotation_policy.next_rotation_at = Some(t1);
+    store.update_key_spec(&spec_guard).await.unwrap();
+    let blocked_manual = KeyVersion {
+        key_spec_id: spec_guard.id,
+        version: 2,
+        wrapped_dek: vec![0x45; 48],
+        wrap_nonce: vec![0x46; 12],
+        state: VersionState::Active,
+        created_at: t1,
+    };
+    assert_eq!(
+        store
+            .try_rotate_key_spec(spec_guard.id, 1, Some(t1), blocked_manual, Some(t2))
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Re-enable auto_rotate and rotate from v1 -> v2.
+    spec_guard.rotation_policy.auto_rotate = true;
+    spec_guard.rotation_policy.next_rotation_at = Some(t1);
+    store.update_key_spec(&spec_guard).await.unwrap();
+    let mut stale_snapshot = spec_guard.clone();
+    assert_eq!(stale_snapshot.current_version, 1);
+
+    let guard_v2 = KeyVersion {
+        key_spec_id: spec_guard.id,
+        version: 2,
+        wrapped_dek: vec![0x47; 48],
+        wrap_nonce: vec![0x48; 12],
+        state: VersionState::Active,
+        created_at: t1,
+    };
+    let rotated = store
+        .try_rotate_key_spec(spec_guard.id, 1, Some(t1), guard_v2, Some(t2))
+        .await
+        .unwrap()
+        .expect("eligible key spec must rotate");
+    assert_eq!(rotated.current_version, 2);
+
+    // (a) Updating policy with a stale current_version = 1 must NOT roll back version 2.
+    stale_snapshot.require_aad = true;
+    stale_snapshot.updated_at = t2;
+    store.update_key_spec(&stale_snapshot).await.unwrap();
+    let after_stale_update = store.get_key_spec_by_id(spec_guard.id).await.unwrap().unwrap();
+    assert_eq!(after_stale_update.current_version, 2);
+    assert!(after_stale_update.require_aad);
+
+    // 10. subscribe_invalidations returns an object-safe stream cleanly
     let _stream = store.subscribe_invalidations().await.unwrap();
 }
 

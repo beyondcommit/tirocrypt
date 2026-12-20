@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::StreamExt;
 use rand_core::{OsRng, RngCore};
 use strongbox_auth::{generate_token_string, PolicyEngine};
@@ -164,8 +164,12 @@ pub struct CreateTokenResponse {
     pub metadata: ServiceTokenMetadata,
 }
 
+fn redacted_opt<T>(opt: &Option<T>) -> Option<&'static str> {
+    opt.as_ref().map(|_| "[REDACTED]")
+}
+
 /// Direct encryption request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncryptRequest {
     pub namespace: String,
     pub key_spec: String,
@@ -173,21 +177,53 @@ pub struct EncryptRequest {
     pub aad: Option<Vec<u8>>,
 }
 
+impl std::fmt::Debug for EncryptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptRequest")
+            .field("namespace", &self.namespace)
+            .field("key_spec", &self.key_spec)
+            .field("plaintext", &self.plaintext)
+            .field("aad", &redacted_opt(&self.aad))
+            .finish()
+    }
+}
+
 /// Direct encryption response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EncryptResponse {
     pub ciphertext: Vec<u8>,
     pub key_version: u32,
 }
 
+impl std::fmt::Debug for EncryptResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptResponse")
+            .field("ciphertext", &"[REDACTED]")
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
 /// Direct decryption request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecryptRequest {
     pub namespace: String,
     pub key_spec: String,
     pub ciphertext: Vec<u8>,
     pub aad: Option<Vec<u8>>,
     pub key_version: Option<u32>,
+}
+
+impl std::fmt::Debug for DecryptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptRequest")
+            .field("namespace", &self.namespace)
+            .field("key_spec", &self.key_spec)
+            .field("ciphertext", &"[REDACTED]")
+            .field("aad", &redacted_opt(&self.aad))
+            .field("key_version", &self.key_version)
+            .finish()
+    }
 }
 
 /// Direct decryption response.
@@ -198,7 +234,7 @@ pub struct DecryptResponse {
 }
 
 /// Ciphertext rewrap request (preserves `Direct` or `DataKey` usage domain).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RewrapRequest {
     pub namespace: String,
     pub key_spec: String,
@@ -207,38 +243,88 @@ pub struct RewrapRequest {
     pub key_version: Option<u32>,
 }
 
+impl std::fmt::Debug for RewrapRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RewrapRequest")
+            .field("namespace", &self.namespace)
+            .field("key_spec", &self.key_spec)
+            .field("ciphertext", &"[REDACTED]")
+            .field("aad", &redacted_opt(&self.aad))
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
 /// Ciphertext rewrap response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RewrapResponse {
     pub ciphertext: Vec<u8>,
     pub key_version: u32,
 }
 
+impl std::fmt::Debug for RewrapResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RewrapResponse")
+            .field("ciphertext", &"[REDACTED]")
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
 /// Single item in [`VaultService::batch_encrypt`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BatchEncryptItem {
     pub plaintext: SecretBytes,
     pub aad: Option<Vec<u8>>,
 }
 
+impl std::fmt::Debug for BatchEncryptItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchEncryptItem")
+            .field("plaintext", &self.plaintext)
+            .field("aad", &redacted_opt(&self.aad))
+            .finish()
+    }
+}
+
 /// Single item in [`VaultService::batch_decrypt`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BatchDecryptItem {
     pub ciphertext: Vec<u8>,
     pub aad: Option<Vec<u8>>,
     pub key_version: Option<u32>,
 }
 
+impl std::fmt::Debug for BatchDecryptItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchDecryptItem")
+            .field("ciphertext", &"[REDACTED]")
+            .field("aad", &redacted_opt(&self.aad))
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
 /// Single item in [`VaultService::batch_rewrap`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BatchRewrapItem {
     pub ciphertext: Vec<u8>,
     pub aad: Option<Vec<u8>>,
     pub key_version: Option<u32>,
 }
 
+impl std::fmt::Debug for BatchRewrapItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchRewrapItem")
+            .field("ciphertext", &"[REDACTED]")
+            .field("aad", &redacted_opt(&self.aad))
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
 /// Envelope data-key generation request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GenerateDataKeyRequest {
     pub namespace: String,
     pub key_spec: String,
@@ -246,22 +332,55 @@ pub struct GenerateDataKeyRequest {
     pub return_plaintext: bool,
 }
 
+impl std::fmt::Debug for GenerateDataKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerateDataKeyRequest")
+            .field("namespace", &self.namespace)
+            .field("key_spec", &self.key_spec)
+            .field("aad", &redacted_opt(&self.aad))
+            .field("return_plaintext", &self.return_plaintext)
+            .finish()
+    }
+}
+
 /// Envelope data-key generation response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GenerateDataKeyResponse {
     pub plaintext: Option<SecretBytes>,
     pub wrapped_key: Vec<u8>,
     pub key_version: u32,
 }
 
+impl std::fmt::Debug for GenerateDataKeyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerateDataKeyResponse")
+            .field("plaintext", &self.plaintext)
+            .field("wrapped_key", &"[REDACTED]")
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
 /// Envelope data-key unwrap request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecryptDataKeyRequest {
     pub namespace: String,
     pub key_spec: String,
     pub wrapped_key: Vec<u8>,
     pub aad: Option<Vec<u8>>,
     pub key_version: Option<u32>,
+}
+
+impl std::fmt::Debug for DecryptDataKeyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecryptDataKeyRequest")
+            .field("namespace", &self.namespace)
+            .field("key_spec", &self.key_spec)
+            .field("wrapped_key", &"[REDACTED]")
+            .field("aad", &redacted_opt(&self.aad))
+            .field("key_version", &self.key_version)
+            .finish()
+    }
 }
 
 /// Envelope data-key unwrap response.
@@ -297,10 +416,12 @@ fn error_code(err: &CoreError) -> &'static str {
     }
 }
 
-fn duration_from_secs(secs: u64, field: &str) -> Result<Duration, CoreError> {
+fn duration_from_secs(secs: u64, field: &str) -> Result<TimeDelta, CoreError> {
     let signed = i64::try_from(secs)
         .map_err(|_| CoreError::InvalidInput(format!("{field} exceeds signed 64-bit range")))?;
-    Ok(Duration::seconds(signed))
+    TimeDelta::try_seconds(signed).ok_or_else(|| {
+        CoreError::InvalidInput(format!("{field} exceeds representable duration range"))
+    })
 }
 
 fn aad_digest(aad: Option<&[u8]>) -> Option<String> {
@@ -613,6 +734,15 @@ impl VaultService {
     ///
     /// The node remains `Sealed` until `threshold` unseal shares are submitted.
     pub async fn init(&self, req: InitRequest) -> Result<InitResponse, CoreError> {
+        let now = self.clock.now();
+        let ttl = duration_from_secs(
+            self.config.bootstrap_token_ttl_secs,
+            "bootstrap_token_ttl_secs",
+        )?;
+        let expires_at = now
+            .checked_add_signed(ttl)
+            .ok_or_else(|| CoreError::InvalidInput("bootstrap token expiry overflow".into()))?;
+
         let init_out = self
             .seal
             .initialize(SealInitConfig {
@@ -623,7 +753,6 @@ impl VaultService {
 
         self.storage.save_seal_metadata(&init_out.metadata).await?;
 
-        let now = self.clock.now();
         let default_ns = Namespace {
             id: Uuid::now_v7(),
             name: DEFAULT_NAMESPACE.to_string(),
@@ -654,14 +783,6 @@ impl VaultService {
         // Immediately drop transient key material before persisting or auditing.
         drop(token_hash_key);
         drop(init_out.bootstrap_root_key);
-
-        let ttl = duration_from_secs(
-            self.config.bootstrap_token_ttl_secs,
-            "bootstrap_token_ttl_secs",
-        )?;
-        let expires_at = now
-            .checked_add_signed(ttl)
-            .ok_or_else(|| CoreError::InvalidInput("bootstrap token expiry overflow".into()))?;
 
         let token_record = ServiceTokenRecord {
             id: Uuid::now_v7(),
@@ -1167,7 +1288,12 @@ impl VaultService {
                 let secs = spec.rotation_policy.interval_secs.ok_or_else(|| {
                     CoreError::InvalidInput("auto_rotate requires interval_secs".into())
                 })?;
-                now.checked_add_signed(duration_from_secs(secs, "interval_secs")?)
+                Some(
+                    now.checked_add_signed(duration_from_secs(secs, "interval_secs")?)
+                        .ok_or_else(|| {
+                            CoreError::InvalidInput("next_rotation_at overflow".into())
+                        })?,
+                )
             } else {
                 None
             };
@@ -1346,6 +1472,14 @@ impl VaultService {
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, "*", Action::PolicyAdmin)
             .await?;
+        if req
+            .rules
+            .iter()
+            .any(|r| r.actions.contains(&Action::SystemAdmin))
+        {
+            self.authorize_namespace(ctx, &ns, "*", Action::SystemAdmin)
+                .await?;
+        }
 
         if req.name.trim().is_empty() {
             return Err(CoreError::InvalidInput(
@@ -1452,6 +1586,14 @@ impl VaultService {
             .get_policy_by_name(ns.id, &req.policy_name)
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("policy {}", req.policy_name)))?;
+        if policy
+            .rules
+            .iter()
+            .any(|r| r.actions.contains(&Action::SystemAdmin))
+        {
+            self.authorize_namespace(ctx, &ns, "*", Action::SystemAdmin)
+                .await?;
+        }
 
         let binding = PolicyBinding {
             id: Uuid::now_v7(),
@@ -2290,6 +2432,12 @@ impl VaultService {
         now: DateTime<Utc>,
     ) -> Result<RotationPolicy, CoreError> {
         if !policy.auto_rotate {
+            if let Some(interval_secs) = policy.interval_secs {
+                let delta = duration_from_secs(interval_secs, "interval_secs")?;
+                now.checked_add_signed(delta).ok_or_else(|| {
+                    CoreError::InvalidInput("interval_secs exceeds representable date range".into())
+                })?;
+            }
             return Ok(RotationPolicy {
                 auto_rotate: false,
                 interval_secs: policy.interval_secs,

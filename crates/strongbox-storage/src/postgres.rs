@@ -543,16 +543,15 @@ impl StorageBackend for PostgresStorage {
         let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
         let row = sqlx::query(
             "UPDATE key_specs SET \
-                algorithm_params = $1, allowed_ops = $2, current_version = $3, \
-                min_decryption_version = $4, require_aad = $5, max_payload_bytes = $6, \
-                auto_rotate = $7, rotation_interval_secs = $8, next_rotation_at = $9, \
-                state = $10, delete_after = $11, updated_at = $12 \
-             WHERE id = $13 \
+                algorithm_params = $1, allowed_ops = $2, \
+                min_decryption_version = $3, require_aad = $4, max_payload_bytes = $5, \
+                auto_rotate = $6, rotation_interval_secs = $7, next_rotation_at = $8, \
+                state = $9, delete_after = $10, updated_at = $11 \
+             WHERE id = $12 \
              RETURNING namespace_id",
         )
         .bind(Json(&spec.algorithm_params))
         .bind(i16::from(spec.allowed_ops.bits()))
-        .bind(i64::from(spec.current_version))
         .bind(i64::from(spec.min_decryption_version))
         .bind(spec.require_aad)
         .bind(i64::from(spec.max_payload_bytes))
@@ -662,7 +661,7 @@ impl StorageBackend for PostgresStorage {
                     created_at, updated_at \
              FROM key_specs \
              WHERE id = $1 AND current_version = $2 \
-               AND ($3::timestamptz IS NULL OR (next_rotation_at IS NOT NULL AND next_rotation_at <= $3)) \
+               AND ($3::timestamptz IS NULL OR (state = 'Active' AND auto_rotate = TRUE AND next_rotation_at IS NOT NULL AND next_rotation_at <= $3)) \
              FOR UPDATE SKIP LOCKED",
         )
         .bind(key_spec_id)

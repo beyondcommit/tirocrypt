@@ -197,6 +197,9 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
     let mut origins: Vec<HeaderValue> = Vec::with_capacity(allowed_origins.len());
     for raw in allowed_origins {
         let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if trimmed == "*" {
             tracing::warn!(
                 "ignoring wildcard '*' in cors_allowed_origins; explicit origin allowlist is required"
@@ -422,12 +425,20 @@ struct InitBody {
 }
 
 #[derive(Serialize)]
+struct SealMetadataBody {
+    seal_type: String,
+    threshold: u8,
+    shares: u8,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Serialize)]
 struct InitResponseBody {
     shares: Vec<SecretBase64>,
     bootstrap_token: SecretTokenString,
     default_namespace_id: Uuid,
     system_admin_policy_id: Uuid,
-    metadata: strongbox_core::SealMetadata,
+    metadata: SealMetadataBody,
 }
 
 async fn sys_init(State(state): State<AppState>, Json(body): Json<InitBody>) -> Response {
@@ -454,7 +465,12 @@ async fn sys_init(State(state): State<AppState>, Json(body): Json<InitBody>) -> 
             bootstrap_token,
             default_namespace_id: resp.default_namespace_id,
             system_admin_policy_id: resp.system_admin_policy_id,
-            metadata: resp.metadata,
+            metadata: SealMetadataBody {
+                seal_type: resp.metadata.seal_type,
+                threshold: resp.metadata.threshold,
+                shares: resp.metadata.shares,
+                created_at: resp.metadata.created_at,
+            },
         }),
     )
         .into_response()

@@ -35,7 +35,8 @@ fn init_tracing() {
         .unwrap_or_else(|_| EnvFilter::new("strongboxd=info,strongbox_service=info,strongbox_api=info"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_ansi(std::io::stdout().is_terminal())
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
         .with_target(true)
         .try_init();
 }

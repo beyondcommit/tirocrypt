@@ -221,9 +221,13 @@ pub struct KeyCache {
 impl KeyCache {
     /// Creates a new bounded TTL cache driven by `clock`.
     pub fn new(ttl_secs: u64, max_entries: usize, clock: Arc<dyn Clock>) -> Self {
-        let clamped_secs = i64::try_from(ttl_secs).unwrap_or(i64::MAX / 2);
+        let max_ttl_secs = i64::from(i32::MAX);
+        let clamped_secs = i64::try_from(ttl_secs)
+            .unwrap_or(max_ttl_secs)
+            .min(max_ttl_secs);
+        let ttl = chrono::TimeDelta::try_seconds(clamped_secs).unwrap_or_else(chrono::TimeDelta::zero);
         Self {
-            ttl: Duration::seconds(clamped_secs),
+            ttl,
             max_entries,
             clock,
             state: RwLock::new(CacheState::default()),
