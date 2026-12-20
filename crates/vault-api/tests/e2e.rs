@@ -737,6 +737,7 @@ async fn grpc_full_lifecycle() {
                 namespace: "payments".into(),
                 name: "card-vault".into(),
                 algorithm: ProtoCipherAlgorithm::HkdfAes256Gcm as i32,
+                ff1_format: None,
                 allowed_ops: None,
                 require_aad: false,
                 max_payload_bytes: None,
@@ -800,6 +801,47 @@ async fn grpc_full_lifecycle() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::PermissionDenied);
+
+    let ff1 = client
+        .create_key_spec(with_bearer(
+            proto::CreateKeySpecRequest {
+                namespace: "payments".into(),
+                name: "card-token".into(),
+                algorithm: ProtoCipherAlgorithm::FpeFf1 as i32,
+                ff1_format: Some("pan".into()),
+                ..Default::default()
+            },
+            &bootstrap_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(ff1.require_aad);
+    assert_eq!(ff1.ff1_format.as_deref(), Some("pan"));
+    let request = proto::EncryptRequest {
+        namespace: "payments".into(),
+        key_spec: ff1.name,
+        plaintext: b"4111111111111111".to_vec(),
+        aad: Some(b"tenant01".to_vec()),
+    };
+    let token = client
+        .encrypt(with_bearer(request.clone(), &app_token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(token.ciphertext.len(), 16);
+    assert!(token.ciphertext.iter().all(u8::is_ascii_digit));
+    let mut recover = proto::DecryptRequest {
+        namespace: request.namespace,
+        key_spec: request.key_spec,
+        ciphertext: token.ciphertext,
+        aad: request.aad,
+        key_version: None,
+    };
+    assert!(client.decrypt(with_bearer(recover.clone(), &app_token)).await.is_err());
+    recover.key_version = Some(token.key_version);
+    let recovered = client.decrypt(with_bearer(recover, &app_token)).await.unwrap().into_inner();
+    assert_eq!(recovered.plaintext, request.plaintext);
 
     // Encrypt / Decrypt raw binary bytes
     let plaintext = b"grpc-secret-payload".to_vec();
@@ -1679,6 +1721,7 @@ async fn grpc_rekey_day2_pagination_auth_audit_and_rate_limit() {
                     namespace: "ns1".into(),
                     name: k.into(),
                     algorithm: ProtoCipherAlgorithm::HkdfAes256Gcm as i32,
+                    ff1_format: None,
                     allowed_ops: None,
                     require_aad: false,
                     max_payload_bytes: None,

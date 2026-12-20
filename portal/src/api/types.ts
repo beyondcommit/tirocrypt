@@ -47,9 +47,10 @@ export const ALL_ACTIONS: readonly Action[] = [
 export type CipherAlgorithm =
   | 'HkdfAes256Gcm'
   | 'Aes256GcmSiv'
-  | 'XChaCha20Poly1305';
+  | 'XChaCha20Poly1305'
+  | 'FpeFf1';
 
-export type AlgorithmParams = 'None';
+export type AlgorithmParams = 'None' | { Ff1: { format: string } };
 
 export const KeyUsageBit = {
   ENCRYPT: 1 << 0,
@@ -241,6 +242,7 @@ export interface KeyVersionMetadata {
 export interface CreateKeySpecRequest {
   name: string;
   algorithm?: CipherAlgorithm;
+  ff1_format?: string;
   allowed_ops?: number;
   require_aad?: boolean;
   max_payload_bytes?: number;

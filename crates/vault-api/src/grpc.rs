@@ -278,6 +278,7 @@ fn to_proto_algorithm(a: CipherAlgorithm) -> i32 {
     match a {
         CipherAlgorithm::HkdfAes256Gcm => proto::CipherAlgorithm::HkdfAes256Gcm as i32,
         CipherAlgorithm::Aes256GcmSiv => proto::CipherAlgorithm::Aes256GcmSiv as i32,
+        CipherAlgorithm::FpeFf1 => proto::CipherAlgorithm::FpeFf1 as i32,
         CipherAlgorithm::XChaCha20Poly1305 => proto::CipherAlgorithm::Xchacha20Poly1305 as i32,
     }
 }
@@ -287,6 +288,7 @@ fn from_proto_algorithm(val: i32) -> Result<CipherAlgorithm, CoreError> {
         Ok(proto::CipherAlgorithm::Unspecified)
         | Ok(proto::CipherAlgorithm::HkdfAes256Gcm) => Ok(CipherAlgorithm::HkdfAes256Gcm),
         Ok(proto::CipherAlgorithm::Aes256GcmSiv) => Ok(CipherAlgorithm::Aes256GcmSiv),
+        Ok(proto::CipherAlgorithm::FpeFf1) => Ok(CipherAlgorithm::FpeFf1),
         Ok(proto::CipherAlgorithm::Xchacha20Poly1305) => Ok(CipherAlgorithm::XChaCha20Poly1305),
         Err(_) => Err(CoreError::InvalidInput("unknown cipher algorithm".into())),
     }
@@ -451,6 +453,10 @@ fn to_proto_key_spec(spec: KeySpec) -> proto::KeySpec {
         namespace_id: spec.namespace_id.to_string(),
         name: spec.name,
         algorithm: to_proto_algorithm(spec.algorithm),
+        ff1_format: match spec.algorithm_params {
+            vault_core::AlgorithmParams::Ff1 { format } => Some(format),
+            _ => None,
+        },
         allowed_ops: u32::from(spec.allowed_ops.bits()),
         current_version: spec.current_version,
         min_decryption_version: spec.min_decryption_version,
@@ -980,6 +986,7 @@ impl TonicVaultService for GrpcVaultService {
                 Ok(flags) => flags,
                 Err(err) => return self.finish("key_create", started, Err(to_tonic_status(err))),
             },
+            None if algorithm == CipherAlgorithm::FpeFf1 => KeyUsageFlags::DIRECT,
             None => KeyUsageFlags::ALL,
         };
         let max_payload_bytes = req
@@ -993,6 +1000,7 @@ impl TonicVaultService for GrpcVaultService {
                     namespace: req.namespace,
                     name: req.name,
                     algorithm,
+                    ff1_format: req.ff1_format,
                     allowed_ops,
                     require_aad: req.require_aad,
                     max_payload_bytes,

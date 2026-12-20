@@ -343,6 +343,10 @@ export function PlaygroundPage() {
   const usingTextKeyInput =
     keysForbidden || customKeyMode || (!keysQuery.isLoading && availableKeys.length === 0);
   const activeKeyName = (usingTextKeyInput ? customKeyName : selectedKey).trim();
+  const isFf1 = availableKeys.some(k => k.name === activeKeyName && k.algorithm === 'FpeFf1');
+  useEffect(() => {
+    if (isFf1 && activeTab === 'datakey') setActiveTab('encrypt');
+  }, [isFf1, activeTab]);
 
   const resolveKeyNameOrThrow = (): string => {
     if (!activeKeyName) {
@@ -545,7 +549,7 @@ export function PlaygroundPage() {
     return { display: decoded.text, validUtf8: decoded.validUtf8 };
   })();
 
-  const ciphertextPlaceholder = `${config.ciphertextPrefix}1:...`;
+  const ciphertextPlaceholder = isFf1 ? 'Paste the formatted token' : `${config.ciphertextPrefix}1:...`;
 
   return (
     <div className="space-y-6">
@@ -640,6 +644,10 @@ export function PlaygroundPage() {
         </CardContent>
       </Card>
 
+      {isFf1 && (
+        <p role="note">FF1 preserves format and reveals repeated values. Use 8–64 bytes of AAD as the tweak.
+          Save the tweak and key version for decryption. FF1 cannot detect tampering or a wrong tweak.</p>
+      )}
       {/* Operation Tabs */}
       <div
         role="tablist"
@@ -654,6 +662,7 @@ export function PlaygroundPage() {
             { id: 'datakey', label: 'DataKey', icon: KeyRound },
           ] as const
         ).map((tab) => {
+          if (isFf1 && tab.id === 'datakey') return null;
           const Icon = tab.icon;
           const active = activeTab === tab.id;
           return (
@@ -725,7 +734,7 @@ export function PlaygroundPage() {
                     htmlFor={encryptAadId}
                     className="text-xs font-medium text-[var(--tc-text-muted)]"
                   >
-                    Additional Authenticated Data (AAD, optional)
+                    {isFf1 ? 'Tweak (required)' : 'Additional Authenticated Data (AAD, optional)'}
                   </label>
                   <EncodingToggle
                     value={encryptAadEncoding}
@@ -773,6 +782,7 @@ export function PlaygroundPage() {
                       size="sm"
                       onClick={() => {
                         setDecryptCiphertext(encryptResult.ciphertext);
+                        setDecryptKeyVersion(String(encryptResult.key_version));
                         setDecryptAad(encryptAad);
                         setDecryptAadEncoding(encryptAadEncoding);
                         setActiveTab('decrypt');
@@ -834,7 +844,7 @@ export function PlaygroundPage() {
                       htmlFor={decryptAadId}
                       className="text-xs font-medium text-[var(--tc-text-muted)]"
                     >
-                      AAD (optional)
+                      {isFf1 ? 'Tweak (required)' : 'AAD (optional)'}
                     </label>
                     <EncodingToggle
                       value={decryptAadEncoding}
@@ -863,7 +873,7 @@ export function PlaygroundPage() {
                     htmlFor={decryptVersionId}
                     className="block text-xs font-medium text-[var(--tc-text-muted)]"
                   >
-                    Key Version (optional)
+                    {isFf1 ? 'Source key version (required)' : 'Key Version (optional)'}
                   </label>
                   <input
                     id={decryptVersionId}
@@ -960,7 +970,7 @@ export function PlaygroundPage() {
                       htmlFor={rewrapAadId}
                       className="text-xs font-medium text-[var(--tc-text-muted)]"
                     >
-                      AAD (optional)
+                      {isFf1 ? 'Tweak (required)' : 'AAD (optional)'}
                     </label>
                     <EncodingToggle
                       value={rewrapAadEncoding}
@@ -989,7 +999,7 @@ export function PlaygroundPage() {
                     htmlFor={rewrapVersionId}
                     className="block text-xs font-medium text-[var(--tc-text-muted)]"
                   >
-                    Target Key Version (optional)
+                    {isFf1 ? 'Source key version (required)' : 'Target Key Version (optional)'}
                   </label>
                   <input
                     id={rewrapVersionId}

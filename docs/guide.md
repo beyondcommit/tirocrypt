@@ -210,3 +210,44 @@ To rebrand the product:
 3. Update packaging, config, CI, and docs (`config/tirocrypt.example.toml`, `Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`, `README.md`, `LICENSE`, `SECURITY.md`).
 
 Note: changing `CIPHERTEXT_PREFIX`, `TOKEN_PREFIX`, or `INVALIDATION_CHANNEL` affects wire/token prefixes and Postgres `LISTEN/NOTIFY` channels for live deployments; keep them stable if backward compatibility with existing clients is required.
+
+## Format-preserving tokens with AES-256 FF1 (experimental)
+
+Create a separate key for each format and purpose. With the CLI authenticated,
+try this synthetic SSN and save the returned ciphertext and key version.
+
+```sh
+tirocrypt-cli key create demo-ssn --algorithm ff1 --ff1-format ssn
+tirocrypt-cli encrypt demo-ssn 123-45-6789 --aad tenant01
+tirocrypt-cli decrypt demo-ssn "$TOKEN" --aad tenant01 --key-version "$VERSION"
+```
+
+Set TOKEN and VERSION from the encrypt response. In the Portal, select
+FpeFf1 when creating the key and use the Playground. REST accepts
+`{"name":"demo-ssn","algorithm":"FpeFf1","ff1_format":"ssn"}` at the
+namespace keys endpoint. Encrypt with standard base64 plaintext and AAD.
+The response contains raw ASCII ciphertext without an envelope. Send that
+string, the original AAD and the returned key_version to decrypt or rewrap.
+gRPC uses raw bytes. Only direct operations are supported.
+
+| Format | Behavior |
+| --- | --- |
+| decimal (default) | Decimal digits including leading zeros |
+| pan | 12–19 digits, validates and regenerates the Luhn digit |
+| ssn | Nine digits, optionally formatted as 123-45-6789 |
+| iban | 15–34 uppercase alphanumeric characters, retains letters and regenerates mod-97 check digits |
+| custom:ABC012 | Uses the given ordered alphabet of distinct printable ASCII characters excluding space and colon |
+
+Formats preserve syntax. They do not validate issuance or national account
+rules. Only transformed positions count toward the minimum domain of one
+million values. Input is limited to 64 bytes and each numeral half to a
+radix power of at most 2^96. For decimal this allows 6–56 transformed digits.
+
+**FF1 provides no authentication.** A wrong tweak, version or modified token
+can yield plausible data. Protect the token and its metadata with an external
+integrity check. AAD supplies a required 8–64 byte tweak. Reusing a tweak
+under the same key version reveals equality. Keep the original tweak for
+recovery and use distinct contexts for unrelated fields. Use synthetic data
+during evaluation. Independent review is pending.
+
+The primitive tests use [NIST FF1 examples 7–9](https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/FF1samples.pdf).

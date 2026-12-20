@@ -167,6 +167,7 @@ pub struct CreateKeySpecRequest {
     pub namespace: String,
     pub name: String,
     pub algorithm: CipherAlgorithm,
+    pub ff1_format: Option<String>,
     pub allowed_ops: KeyUsageFlags,
     pub require_aad: bool,
     pub max_payload_bytes: u32,
@@ -246,6 +247,7 @@ impl std::fmt::Debug for EncryptRequest {
 /// Direct encryption response.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EncryptResponse {
+    pub algorithm: CipherAlgorithm,
     pub ciphertext: Vec<u8>,
     pub key_version: u32,
 }
@@ -313,6 +315,7 @@ impl std::fmt::Debug for RewrapRequest {
 /// Ciphertext rewrap response.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RewrapResponse {
+    pub algorithm: CipherAlgorithm,
     pub ciphertext: Vec<u8>,
     pub key_version: u32,
 }
@@ -1625,6 +1628,20 @@ impl VaultService {
         }
         self.validate_max_payload_bytes(req.max_payload_bytes)?;
         let _ = self.ciphers.get(req.algorithm)?;
+        let ff1 = req.algorithm == CipherAlgorithm::FpeFf1;
+        let algorithm_params = if ff1 {
+            if req.allowed_ops.contains(KeyUsageFlags::ENVELOPE) {
+                return Err(CoreError::InvalidInput("FF1 only supports direct operations".into()));
+            }
+            let format = req.ff1_format.unwrap_or_else(|| "decimal".into());
+            vault_crypto::ff1::alphabet(&format)?;
+            vault_core::AlgorithmParams::Ff1 { format }
+        } else {
+            if req.ff1_format.is_some() {
+                return Err(CoreError::InvalidInput("ff1_format requires FF1".into()));
+            }
+            vault_core::AlgorithmParams::None
+        };
 
         let now = self.clock.now();
         let rotation_policy = self.validate_rotation_policy(&req.rotation_policy, now)?;
@@ -1642,11 +1659,11 @@ impl VaultService {
             namespace_id: ns.id,
             name: req.name,
             algorithm: req.algorithm,
-            algorithm_params: vault_core::AlgorithmParams::None,
+            algorithm_params,
             allowed_ops: req.allowed_ops,
             current_version: 1,
             min_decryption_version: 1,
-            require_aad: req.require_aad,
+            require_aad: ff1 || req.require_aad,
             max_payload_bytes: req.max_payload_bytes,
             rotation_policy,
             state: KeyState::Active,
@@ -1813,6 +1830,9 @@ impl VaultService {
                 ));
             }
             spec.state = new_state;
+        }
+        if spec.algorithm == CipherAlgorithm::FpeFf1 && (!spec.require_aad || spec.allowed_ops.contains(KeyUsageFlags::ENVELOPE)) {
+            return Err(CoreError::InvalidInput("FF1 requires a tweak and direct operations".into()));
         }
         spec.updated_at = now;
 
@@ -2519,6 +2539,7 @@ impl VaultService {
         .await?;
 
         Ok(EncryptResponse {
+            algorithm: spec.algorithm,
             ciphertext: out.bytes,
             key_version: out.key_version,
         })
@@ -2740,6 +2761,7 @@ impl VaultService {
         .await?;
 
         Ok(RewrapResponse {
+            algorithm: spec.algorithm,
             ciphertext: out.bytes,
             key_version: out.key_version,
         })
@@ -2821,6 +2843,7 @@ impl VaultService {
                     params: &spec.algorithm_params,
                 })?;
                 Ok(EncryptResponse {
+                    algorithm: spec.algorithm,
                     ciphertext: out.bytes,
                     key_version: out.key_version,
                 })
@@ -3076,6 +3099,7 @@ impl VaultService {
                     params: &spec.algorithm_params,
                 })?;
                 Ok::<_, CoreError>(RewrapResponse {
+                    algorithm: spec.algorithm,
                     ciphertext: out.bytes,
                     key_version: out.key_version,
                 })

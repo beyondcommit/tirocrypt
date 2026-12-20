@@ -38,6 +38,7 @@ fn expected_nonce_len(alg: CipherAlgorithm) -> usize {
     match alg {
         CipherAlgorithm::HkdfAes256Gcm | CipherAlgorithm::Aes256GcmSiv => 12,
         CipherAlgorithm::XChaCha20Poly1305 => 24,
+        CipherAlgorithm::FpeFf1 => panic!("FF1 has no nonce"),
     }
 }
 

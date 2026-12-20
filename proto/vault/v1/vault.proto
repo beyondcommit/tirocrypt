@@ -78,6 +78,7 @@ enum CipherAlgorithm {
   CIPHER_ALGORITHM_HKDF_AES_256_GCM = 1;
   CIPHER_ALGORITHM_AES_256_GCM_SIV = 2;
   CIPHER_ALGORITHM_XCHACHA20_POLY1305 = 3;
+  CIPHER_ALGORITHM_FPE_FF1 = 4;
 }
 
 enum KeyStateKind {
@@ -311,6 +312,7 @@ message KeySpec {
   google.protobuf.Timestamp delete_after = 12;
   google.protobuf.Timestamp created_at = 13;
   google.protobuf.Timestamp updated_at = 14;
+  optional string ff1_format = 15;
 }
 
 message CreateKeySpecRequest {
@@ -321,6 +323,7 @@ message CreateKeySpecRequest {
   bool require_aad = 5;
   optional uint32 max_payload_bytes = 6;
   RotationPolicy rotation_policy = 7;
+  optional string ff1_format = 8;
 }
 
 message ListKeySpecsRequest {

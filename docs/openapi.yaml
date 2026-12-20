@@ -3,7 +3,7 @@ info:
   title: TiroCrypt REST API
   version: 0.1.0
   description: >-
-    Plaintext, AAD and shares use standard base64. Ciphertext and wrapped keys use the tc:v1: prefix and unpadded base64url. Treat returned tokens, shares and
+    Plaintext, AAD and shares use standard base64. FF1 ciphertext is raw ASCII and requires key_version and an 8–64 byte tweak in aad for recovery. AEAD ciphertext and wrapped keys use the tc:v1: prefix and unpadded base64url. Treat returned tokens, shares and
     plaintext as secrets. Use TLS outside isolated development.
 security:
 - Bearer: []
@@ -1306,6 +1306,11 @@ components:
       type: mutualTLS
   schemas:
     Ciphertext:
+      oneOf:
+      - $ref: '#/components/schemas/WrappedCiphertext'
+      - type: string
+        pattern: '^[!-9;-~]{2,64}$'
+    WrappedCiphertext:
       type: string
       pattern: '^tc:v1:[A-Za-z0-9_-]+$'
     Action:
@@ -1372,6 +1377,7 @@ components:
       - HkdfAes256Gcm
       - Aes256GcmSiv
       - XChaCha20Poly1305
+      - FpeFf1
     KeyState:
       oneOf:
       - type: string
@@ -1614,6 +1620,9 @@ components:
           type: string
         algorithm:
           $ref: '#/components/schemas/CipherAlgorithm'
+        ff1_format:
+          type: string
+          description: FF1 only. Defaults to decimal. Supports pan, ssn, iban or custom followed by a colon and a distinct ASCII alphabet.
         allowed_ops:
           anyOf:
           - type: integer
@@ -1885,7 +1894,7 @@ components:
             contentEncoding: base64
           - type: 'null'
         wrapped_key:
-          $ref: '#/components/schemas/Ciphertext'
+          $ref: '#/components/schemas/WrappedCiphertext'
         key_version:
           type: integer
           minimum: 0
@@ -1897,7 +1906,7 @@ components:
       type: object
       properties:
         wrapped_key:
-          $ref: '#/components/schemas/Ciphertext'
+          $ref: '#/components/schemas/WrappedCiphertext'
         aad:
           anyOf:
           - type: string
@@ -1976,7 +1985,17 @@ components:
         algorithm:
           $ref: '#/components/schemas/CipherAlgorithm'
         algorithm_params:
-          type: string
+          oneOf:
+          - const: None
+          - type: object
+            required: [Ff1]
+            properties:
+              Ff1:
+                type: object
+                required: [format]
+                properties:
+                  format:
+                    type: string
         allowed_ops:
           type: integer
           minimum: 0

@@ -32,6 +32,7 @@ fn nonce_len_for(algorithm: CipherAlgorithm) -> usize {
     match algorithm {
         CipherAlgorithm::HkdfAes256Gcm | CipherAlgorithm::Aes256GcmSiv => STANDARD_NONCE_LEN,
         CipherAlgorithm::XChaCha20Poly1305 => XCHACHA_NONCE_LEN,
+        CipherAlgorithm::FpeFf1 => 0,
     }
 }
 
@@ -115,6 +116,7 @@ fn aead_encrypt(
                 .encrypt(AesGcmSivNonce::from_slice(nonce), payload)
                 .map_err(|_| CoreError::CryptoError("AES-256-GCM-SIV encryption failed".into()))
         }
+        CipherAlgorithm::FpeFf1 => Err(CoreError::InvalidInput("FF1 does not use AEAD envelopes".into())),
         CipherAlgorithm::XChaCha20Poly1305 => {
             let cipher = XChaCha20Poly1305::new_from_slice(k_enc.as_bytes()).map_err(|_| {
                 CoreError::CryptoError("invalid XChaCha20-Poly1305 key length".into())
@@ -152,6 +154,7 @@ fn aead_decrypt(
                 .decrypt(AesGcmSivNonce::from_slice(nonce), payload)
                 .map_err(|_| CoreError::CryptoError("AES-256-GCM-SIV decryption failed".into()))
         }
+        CipherAlgorithm::FpeFf1 => Err(CoreError::InvalidInput("FF1 does not use AEAD envelopes".into())),
         CipherAlgorithm::XChaCha20Poly1305 => {
             let cipher = XChaCha20Poly1305::new_from_slice(k_enc.as_bytes()).map_err(|_| {
                 CoreError::CryptoError("invalid XChaCha20-Poly1305 key length".into())
@@ -395,6 +398,7 @@ impl CipherRegistry {
         let mut registry = Self {
             engines: HashMap::new(),
         };
+        registry.register(Arc::new(crate::ff1::Ff1Engine));
         registry.register(Arc::new(HkdfAes256GcmEngine));
         registry.register(Arc::new(Aes256GcmSivEngine));
         registry.register(Arc::new(XChaCha20Poly1305Engine));

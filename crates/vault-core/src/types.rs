@@ -87,6 +87,7 @@ pub enum CipherAlgorithm {
     HkdfAes256Gcm = 1,
     Aes256GcmSiv = 2,
     XChaCha20Poly1305 = 3,
+    FpeFf1 = 4,
 }
 
 impl CipherAlgorithm {
@@ -101,6 +102,7 @@ impl CipherAlgorithm {
             1 => Ok(Self::HkdfAes256Gcm),
             2 => Ok(Self::Aes256GcmSiv),
             3 => Ok(Self::XChaCha20Poly1305),
+            4 => Ok(Self::FpeFf1),
             other => Err(CoreError::InvalidInput(format!(
                 "unknown cipher algorithm id: {other}"
             ))),
@@ -134,12 +136,13 @@ impl CipherUsage {
     }
 }
 
-/// Algorithm-specific parameters (reserved for future FPE extensions).
+/// Algorithm-specific parameters.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AlgorithmParams {
     #[default]
     None,
+    Ff1 { format: String },
 }
 
 /// Bitflag set restricting which cryptographic operations a [`KeySpec`] permits.
@@ -150,6 +153,7 @@ impl KeyUsageFlags {
     pub const ENCRYPT: Self = Self(1 << 0);
     pub const DECRYPT: Self = Self(1 << 1);
     pub const REWRAP: Self = Self(1 << 2);
+    pub const DIRECT: Self = Self(Self::ENCRYPT.0 | Self::DECRYPT.0 | Self::REWRAP.0);
     pub const ENVELOPE: Self = Self(1 << 3);
     pub const ALL: Self =
         Self(Self::ENCRYPT.0 | Self::DECRYPT.0 | Self::REWRAP.0 | Self::ENVELOPE.0);

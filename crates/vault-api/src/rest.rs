@@ -194,6 +194,21 @@ fn decode_std_base64_opt(encoded: Option<&str>, field: &str) -> Result<Option<Ve
     Ok(Some(bytes))
 }
 
+fn encode_direct(algorithm: CipherAlgorithm, bytes: &[u8]) -> String {
+    if algorithm == CipherAlgorithm::FpeFf1 {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        encode_rest(bytes)
+    }
+}
+
+fn decode_direct(s: &str, version: Option<u32>) -> Result<Vec<u8>, CoreError> {
+    if version.is_some() && (2..=64).contains(&s.len()) && !s.contains(':') && s.as_bytes().iter().all(u8::is_ascii_graphic) {
+        return Ok(s.as_bytes().to_vec());
+    }
+    decode_rest_ciphertext_safe(s, "ciphertext")
+}
+
 fn decode_rest_ciphertext_safe(s: &str, field: &str) -> Result<Vec<u8>, CoreError> {
     decode_rest(s).map_err(|_| {
         CoreError::InvalidInput(format!(
@@ -1070,6 +1085,7 @@ struct CreateKeySpecBody {
     name: String,
     #[serde(default)]
     algorithm: CipherAlgorithm,
+    ff1_format: Option<String>,
     allowed_ops: Option<u8>,
     #[serde(default)]
     require_aad: bool,
@@ -1111,6 +1127,7 @@ async fn create_key_spec(
                 );
             }
         },
+        None if body.algorithm == CipherAlgorithm::FpeFf1 => KeyUsageFlags::DIRECT,
         None => KeyUsageFlags::ALL,
     };
     let resp = match state
@@ -1121,6 +1138,7 @@ async fn create_key_spec(
                 namespace: ns,
                 name: body.name,
                 algorithm: body.algorithm,
+                ff1_format: body.ff1_format,
                 allowed_ops,
                 require_aad: body.require_aad,
                 max_payload_bytes: body.max_payload_bytes,
@@ -1968,7 +1986,7 @@ async fn encrypt(
         Ok(resp) => (
             StatusCode::OK,
             Json(EncryptBodyResponse {
-                ciphertext: encode_rest(&resp.ciphertext),
+                ciphertext: encode_direct(resp.algorithm, &resp.ciphertext),
                 key_version: resp.key_version,
             }),
         )
@@ -2011,7 +2029,7 @@ async fn decrypt(
         Ok(c) => c,
         Err(err) => return finish(&state, "decrypt", started, to_http_response(err)),
     };
-    let ciphertext = match decode_rest_ciphertext_safe(&body.ciphertext, "ciphertext") {
+    let ciphertext = match decode_direct(&body.ciphertext, body.key_version) {
         Ok(c) => c,
         Err(err) => return finish(&state, "decrypt", started, to_http_response(err)),
     };
@@ -2079,7 +2097,7 @@ async fn rewrap(
         Ok(c) => c,
         Err(err) => return finish(&state, "rewrap", started, to_http_response(err)),
     };
-    let ciphertext = match decode_rest_ciphertext_safe(&body.ciphertext, "ciphertext") {
+    let ciphertext = match decode_direct(&body.ciphertext, body.key_version) {
         Ok(c) => c,
         Err(err) => return finish(&state, "rewrap", started, to_http_response(err)),
     };
@@ -2104,7 +2122,7 @@ async fn rewrap(
         Ok(resp) => (
             StatusCode::OK,
             Json(RewrapBodyResponse {
-                ciphertext: encode_rest(&resp.ciphertext),
+                ciphertext: encode_direct(resp.algorithm, &resp.ciphertext),
                 key_version: resp.key_version,
             }),
         )
@@ -2192,7 +2210,7 @@ async fn batch_encrypt(
             Some(err_body) => BatchItemResult::Error(err_body),
             None => match svc_iter.next() {
                 Some(Ok(ok)) => BatchItemResult::Ok(EncryptBodyResponse {
-                    ciphertext: encode_rest(&ok.ciphertext),
+                    ciphertext: encode_direct(ok.algorithm, &ok.ciphertext),
                     key_version: ok.key_version,
                 }),
                 Some(Err(err)) => BatchItemResult::Error(to_error_body(&err)),
@@ -2253,7 +2271,7 @@ async fn batch_decrypt(
     let mut pre_errors: Vec<Option<ErrorBody>> = Vec::with_capacity(body.items.len());
     let mut valid_items: Vec<BatchDecryptItem> = Vec::with_capacity(body.items.len());
     for item in body.items {
-        let parsed = decode_rest_ciphertext_safe(&item.ciphertext, "ciphertext").and_then(
+        let parsed = decode_direct(&item.ciphertext, item.key_version).and_then(
             |ciphertext| {
                 let aad = decode_std_base64_opt(item.aad.as_deref(), "aad")?;
                 Ok(BatchDecryptItem {
@@ -2344,7 +2362,7 @@ async fn batch_rewrap(
     let mut pre_errors: Vec<Option<ErrorBody>> = Vec::with_capacity(body.items.len());
     let mut valid_items: Vec<BatchRewrapItem> = Vec::with_capacity(body.items.len());
     for item in body.items {
-        let parsed = decode_rest_ciphertext_safe(&item.ciphertext, "ciphertext").and_then(
+        let parsed = decode_direct(&item.ciphertext, item.key_version).and_then(
             |ciphertext| {
                 let aad = decode_std_base64_opt(item.aad.as_deref(), "aad")?;
                 Ok(BatchRewrapItem {
@@ -2374,7 +2392,7 @@ async fn batch_rewrap(
             Some(err_body) => BatchItemResult::Error(err_body),
             None => match svc_iter.next() {
                 Some(Ok(ok)) => BatchItemResult::Ok(RewrapBodyResponse {
-                    ciphertext: encode_rest(&ok.ciphertext),
+                    ciphertext: encode_direct(ok.algorithm, &ok.ciphertext),
                     key_version: ok.key_version,
                 }),
                 Some(Err(err)) => BatchItemResult::Error(to_error_body(&err)),

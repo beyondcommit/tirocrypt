@@ -20,6 +20,8 @@ pub enum AlgorithmArg {
     Aes256GcmSiv,
     #[value(name = "xchacha20-poly1305")]
     XChaCha20Poly1305,
+    #[value(name = "ff1")]
+    FpeFf1,
 }
 
 impl From<AlgorithmArg> for CipherAlgorithm {
@@ -27,6 +29,7 @@ impl From<AlgorithmArg> for CipherAlgorithm {
         match value {
             AlgorithmArg::HkdfAes256Gcm => CipherAlgorithm::HkdfAes256Gcm,
             AlgorithmArg::Aes256GcmSiv => CipherAlgorithm::Aes256GcmSiv,
+            AlgorithmArg::FpeFf1 => CipherAlgorithm::FpeFf1,
             AlgorithmArg::XChaCha20Poly1305 => CipherAlgorithm::XChaCha20Poly1305,
         }
     }
@@ -199,6 +202,8 @@ pub enum KeyCommand {
         name: String,
         #[arg(long, value_enum, default_value_t = AlgorithmArg::HkdfAes256Gcm)]
         algorithm: AlgorithmArg,
+        #[arg(long)]
+        ff1_format: Option<String>,
         #[arg(long)]
         allowed_ops: Option<u8>,
         #[arg(long, default_value_t = false)]
@@ -672,6 +677,7 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
             KeyCommand::Create {
                 name,
                 algorithm,
+                ff1_format,
                 allowed_ops,
                 require_aad,
                 max_payload_bytes,
@@ -682,6 +688,7 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 let mut body = json!({
                     "name": name,
                     "algorithm": alg,
+                    "ff1_format": ff1_format,
                     "require_aad": require_aad,
                     "rotation_policy": {
                         "auto_rotate": auto_rotate,

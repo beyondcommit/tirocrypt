@@ -46,6 +46,7 @@ const ALGORITHMS: readonly CipherAlgorithm[] = [
   'HkdfAes256Gcm',
   'Aes256GcmSiv',
   'XChaCha20Poly1305',
+  'FpeFf1',
 ];
 
 const USAGE_OPTIONS: readonly { bit: number; label: string; description: string }[] = [
@@ -498,7 +499,7 @@ function KeyDetailDrawer({
                     Allowed Operations
                   </legend>
                   <div className="grid grid-cols-2 gap-2">
-                    {USAGE_OPTIONS.map((opt) => (
+                    {USAGE_OPTIONS.filter(opt => keySpec.algorithm !== 'FpeFf1' || opt.bit !== KeyUsageBit.ENVELOPE).map((opt) => (
                       <label
                         key={opt.bit}
                         className="flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--tc-border)] bg-[var(--tc-bg)] px-3 py-2 text-xs text-[var(--tc-text)]"
@@ -582,7 +583,7 @@ function KeyDetailDrawer({
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-[var(--tc-text)]">
                       <input
                         type="checkbox"
-                        checked={requireAad}
+                        checked={requireAad} disabled={keySpec.algorithm === 'FpeFf1'}
                         onChange={(e) => setRequireAad(e.target.checked)}
                         className="h-4 w-4 rounded accent-[var(--tc-accent)]"
                       />
@@ -770,6 +771,8 @@ export function KeysPage() {
   const [newName, setNewName] = useState('');
   const [newNameTouched, setNewNameTouched] = useState(false);
   const [newAlgorithm, setNewAlgorithm] = useState<CipherAlgorithm>('HkdfAes256Gcm');
+  const [newFormat, setNewFormat] = useState('decimal');
+  const isFf1 = newAlgorithm === 'FpeFf1';
   const [newAllowedOps, setNewAllowedOps] = useState<number>(KeyUsageBit.ALL);
   const [newRequireAad, setNewRequireAad] = useState(false);
   const [newMaxPayloadBytes, setNewMaxPayloadBytes] = useState(
@@ -798,6 +801,7 @@ export function KeysPage() {
       setNewName('');
       setNewNameTouched(false);
       setNewAlgorithm('HkdfAes256Gcm');
+      setNewFormat('decimal');
       setNewAllowedOps(KeyUsageBit.ALL);
       setNewRequireAad(false);
       setNewMaxPayloadBytes(String(DEFAULT_MAX_PAYLOAD_BYTES));
@@ -850,8 +854,9 @@ export function KeysPage() {
       const created = await api.createKeySpec(namespace, {
         name: newName,
         algorithm: newAlgorithm,
-        allowed_ops: newAllowedOps,
-        require_aad: newRequireAad,
+        ...(isFf1 ? { ff1_format: newFormat } : {}),
+        allowed_ops: isFf1 ? newAllowedOps & ~KeyUsageBit.ENVELOPE : newAllowedOps,
+        require_aad: isFf1 || newRequireAad,
         max_payload_bytes: maxBytes,
         rotation_policy: {
           auto_rotate: newAutoRotate,
@@ -1129,12 +1134,23 @@ export function KeysPage() {
             </div>
           </div>
 
+          {isFf1 && (
+            <label className="block text-sm">
+              FF1 format
+              <input list="ff1-formats" required value={newFormat} onChange={e => setNewFormat(e.target.value)}
+                className="my-2 block w-full rounded border bg-[var(--tc-bg)] p-2" />
+              <datalist id="ff1-formats">
+                {['decimal', 'pan', 'ssn', 'iban'].map(f => <option key={f} value={f} />)}
+              </datalist>
+              Choose a preset or enter custom: followed by a unique ASCII alphabet.
+            </label>
+          )}
           <fieldset className="space-y-2">
             <legend className="text-xs font-medium text-[var(--tc-text-muted)]">
               Allowed Operations (bitmask)
             </legend>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {USAGE_OPTIONS.map((opt) => (
+              {USAGE_OPTIONS.filter(opt => !isFf1 || opt.bit !== KeyUsageBit.ENVELOPE).map((opt) => (
                 <label
                   key={opt.bit}
                   className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--tc-border)] bg-[var(--tc-bg)] px-3 py-2 text-xs text-[var(--tc-text)]"
@@ -1178,7 +1194,7 @@ export function KeysPage() {
               <label className="flex cursor-pointer items-center gap-2 text-sm text-[var(--tc-text)]">
                 <input
                   type="checkbox"
-                  checked={newRequireAad}
+                  checked={isFf1 || newRequireAad} disabled={isFf1}
                   onChange={(e) => setNewRequireAad(e.target.checked)}
                   className="h-4 w-4 rounded accent-[var(--tc-accent)]"
                 />

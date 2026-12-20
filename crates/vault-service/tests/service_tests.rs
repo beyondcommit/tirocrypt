@@ -216,6 +216,7 @@ fn default_key_req(ns: &str, name: &str) -> CreateKeySpecRequest {
         namespace: ns.into(),
         name: name.into(),
         algorithm: CipherAlgorithm::HkdfAes256Gcm,
+        ff1_format: None,
         allowed_ops: KeyUsageFlags::ALL,
         require_aad: false,
         max_payload_bytes: 65_536,

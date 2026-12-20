@@ -3,6 +3,7 @@
 pub mod aead;
 pub mod audit_signer;
 pub mod envelope;
+pub mod ff1;
 pub mod gf256;
 pub mod kdf;
 pub mod seal;
