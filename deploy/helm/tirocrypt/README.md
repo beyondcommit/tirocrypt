@@ -25,3 +25,26 @@ HTTPS port 8200. The ordinary service routes to ready pods only. Avoid Helm
 `--wait` until operators can unseal the pod. After restarts, unseal again.
 Restrict operator and workload traffic using cluster network policy. The
 operator service provides discovery of unready pods, not access control.
+
+## Local macOS test with Minikube
+
+Install Docker, Minikube, kubectl, Helm, OpenSSL 3 and Python 3. Run from
+the repository root with Docker running. Keep the test profile and
+kubeconfig separate from your usual cluster contexts.
+
+```sh
+export MINIKUBE_HOME="$(mktemp -d)"
+export KUBECONFIG="$MINIKUBE_HOME/config"
+minikube start -p tiro-local --driver=docker --cpus=2 --memory=3072
+docker build -t tirocrypt:minikube-test .
+minikube -p tiro-local image load tirocrypt:minikube-test
+python3 scripts/check-minikube.py
+minikube stop -p tiro-local
+```
+
+The script installs the chart in a temporary namespace, checks TLS and sealed
+readiness, submits two of three shares, and uses the bootstrap token to encrypt
+synthetic data. It restarts the test pod, repeats unseal, verifies AEAD and
+FF1 recovery from persistent storage, then requests namespace deletion.
+This exercises the vault workload. It does not configure the Kubernetes
+API server to encrypt etcd through a KMS provider.
