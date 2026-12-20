@@ -1,6 +1,7 @@
 //! High-level vault orchestration service (`VaultService`).
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -470,6 +471,7 @@ fn error_code(err: &CoreError) -> &'static str {
         CoreError::AadRequired => "AAD_REQUIRED",
         CoreError::CryptoError(_) => "CRYPTO_ERROR",
         CoreError::AuditUnavailable(_) => "AUDIT_UNAVAILABLE",
+        CoreError::SealUnavailable(_) => "SEAL_UNAVAILABLE",
         CoreError::StorageError(_) => "STORAGE_ERROR",
         CoreError::Conflict(_) => "CONFLICT",
         CoreError::RateLimited { .. } => "RATE_LIMITED",
@@ -652,8 +654,29 @@ fn clear_rekey_session(slot: &mut Option<RekeySession>) {
     }
 }
 
+struct InFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl InFlightGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                flag: Arc::clone(flag),
+            })
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 struct LifecycleState {
     rekey_session: Option<RekeySession>,
+    rekey_or_migrate_in_flight: Arc<AtomicBool>,
     epoch: u64,
 }
 
@@ -721,6 +744,7 @@ impl VaultService {
             audit_chain,
             lifecycle_lock: Mutex::new(LifecycleState {
                 rekey_session: None,
+                rekey_or_migrate_in_flight: Arc::new(AtomicBool::new(false)),
                 epoch: 0,
             }),
             shutdown_tx,
@@ -1119,22 +1143,36 @@ impl VaultService {
         match self.seal.state().await {
             SealState::Uninitialized => return Err(CoreError::Uninitialized),
             SealState::Unsealed => {
-                if let Some(status) = self.confirm_unsealed_attached().await {
-                    return Ok(status);
-                }
+                let details = self.seal.metadata().as_ref().map(auto_unseal_audit_details);
+                self.attach_unsealed_runtime("sys.auto_unseal_complete", details)
+                    .await?;
+                return Ok(self.seal_status().await);
             }
             SealState::Sealed => {}
         }
 
-        let loaded_meta = match self.storage.get_seal_metadata().await? {
+        let storage_meta = match self.storage.get_seal_metadata().await {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.record_auto_unseal_failed(&err, None).await;
+                return Err(err);
+            }
+        };
+        let loaded_meta = match storage_meta {
             Some(meta) => {
                 if let Err(err) = self.seal.reload_metadata(meta.clone()).await {
                     if matches!(err, CoreError::Conflict(_))
                         && self.seal.state().await == SealState::Unsealed
                     {
-                        if let Some(status) = self.confirm_unsealed_attached().await {
-                            return Ok(status);
-                        }
+                        let details = self
+                            .seal
+                            .metadata()
+                            .as_ref()
+                            .or(Some(&meta))
+                            .map(auto_unseal_audit_details);
+                        self.attach_unsealed_runtime("sys.auto_unseal_complete", details)
+                            .await?;
+                        return Ok(self.seal_status().await);
                     }
                     self.record_auto_unseal_failed(&err, Some(auto_unseal_audit_details(&meta)))
                         .await;
@@ -1161,15 +1199,6 @@ impl VaultService {
             .await?;
 
         Ok(self.seal_status().await)
-    }
-
-    async fn confirm_unsealed_attached(&self) -> Option<SealStatusResponse> {
-        let lifecycle = self.lifecycle_lock.lock().await;
-        if self.seal.state().await == SealState::Unsealed && self.audit_chain.has_keypair().await {
-            drop(lifecycle);
-            return Some(self.seal_status().await);
-        }
-        None
     }
 
     async fn rollback_locked(&self, lifecycle: &mut LifecycleState) {
@@ -1415,6 +1444,11 @@ impl VaultService {
                 SealState::Sealed => return Err(CoreError::Sealed),
                 SealState::Unsealed => {}
             }
+            if lifecycle.rekey_or_migrate_in_flight.load(Ordering::Acquire) {
+                return Err(CoreError::Conflict(
+                    "a rekey or seal migration is already in progress".into(),
+                ));
+            }
             if lifecycle.rekey_session.is_some() {
                 return Err(CoreError::Conflict("a rekey session is already active".into()));
             }
@@ -1490,7 +1524,10 @@ impl VaultService {
 
         let status = {
             let mut lifecycle = self.lifecycle_lock.lock().await;
-            lifecycle.clear_rekey_session();
+            if lifecycle.rekey_session.is_some() {
+                lifecycle.clear_rekey_session();
+                lifecycle.bump_epoch();
+            }
             self.inactive_rekey_status().await
         };
 
@@ -1508,141 +1545,181 @@ impl VaultService {
         &self,
         req: RekeyUpdateRequest,
     ) -> Result<RekeyUpdateResponse, CoreError> {
-        let mut lifecycle = self.lifecycle_lock.lock().await;
-        match self.seal.state().await {
-            SealState::Uninitialized => {
-                lifecycle.clear_rekey_session();
-                return Err(CoreError::Uninitialized);
+        let (in_flight, snapshot_epoch, collected, expected_gen, new_config) = {
+            let mut lifecycle = self.lifecycle_lock.lock().await;
+            match self.seal.state().await {
+                SealState::Uninitialized => {
+                    lifecycle.clear_rekey_session();
+                    return Err(CoreError::Uninitialized);
+                }
+                SealState::Sealed => {
+                    lifecycle.clear_rekey_session();
+                    return Err(CoreError::Sealed);
+                }
+                SealState::Unsealed => {}
             }
-            SealState::Sealed => {
-                lifecycle.clear_rekey_session();
-                return Err(CoreError::Sealed);
+            if lifecycle.rekey_or_migrate_in_flight.load(Ordering::Acquire) {
+                return Err(CoreError::Conflict(
+                    "a rekey or seal migration is already in progress".into(),
+                ));
             }
-            SealState::Unsealed => {}
-        }
 
-        let current_meta = self.current_seal_metadata().await?;
-        let Some(session) = lifecycle.rekey_session.as_mut() else {
-            drop(lifecycle);
-            let err = CoreError::InvalidInput("no active rekey session".into());
-            self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
-            return Err(err);
-        };
-
-        if !ct_eq(session.nonce.as_bytes(), req.nonce.as_bytes()) {
-            drop(lifecycle);
-            let err = CoreError::InvalidInput("invalid rekey nonce".into());
-            self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
-            return Err(err);
-        }
-
-        let share_bytes = req.share.as_bytes();
-        if share_bytes.len() != REKEY_SHARE_LEN
-            || share_bytes[0] == 0
-            || share_bytes[0] > current_meta.shares
-        {
-            drop(lifecycle);
-            let err = CoreError::InvalidShare;
-            self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
-            return Err(err);
-        }
-
-        let share_id = share_bytes[0];
-        session.pending_shares.entry(share_id).or_insert(req.share);
-
-        let progress = session.pending_shares.len() as u8;
-        if progress < session.required_threshold {
-            let status = RekeyStatus {
-                active: true,
-                progress,
-                required_threshold: session.required_threshold,
-                new_shares: session.new_shares,
-                new_threshold: session.new_threshold,
-                generation: session.expected_generation,
+            let current_meta = self.current_seal_metadata().await?;
+            let Some(session) = lifecycle.rekey_session.as_mut() else {
+                drop(lifecycle);
+                let err = CoreError::InvalidInput("no active rekey session".into());
+                self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
+                return Err(err);
             };
-            drop(lifecycle);
-            self.audit_chain
-                .record(AuditEventDraft {
-                    request_id: Uuid::now_v7().to_string(),
-                    namespace_id: None,
-                    principal_id: None,
-                    auth_method: None,
-                    action: "sys.rekey_update".into(),
-                    resource_key_spec: None,
-                    resource_key_version: None,
-                    outcome: AuditOutcome::Success,
-                    error_code: None,
-                    aad_sha256: None,
-                    client_addr: None,
-                })
-                .await?;
-            return Ok(RekeyUpdateResponse {
-                complete: false,
-                status,
-                shares: None,
-                audit_warning: None,
-            });
-        }
 
-        let collected: Vec<SecretBytes> = session.pending_shares.values().cloned().collect();
-        let expected_gen = session.expected_generation;
-        let new_config = SealInitConfig {
-            threshold: session.new_threshold,
-            shares: session.new_shares,
+            if !ct_eq(session.nonce.as_bytes(), req.nonce.as_bytes()) {
+                drop(lifecycle);
+                let err = CoreError::InvalidInput("invalid rekey nonce".into());
+                self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
+                return Err(err);
+            }
+
+            let share_bytes = req.share.as_bytes();
+            if share_bytes.len() != REKEY_SHARE_LEN
+                || share_bytes[0] == 0
+                || share_bytes[0] > current_meta.shares
+            {
+                drop(lifecycle);
+                let err = CoreError::InvalidShare;
+                self.audit_rekey_error(AuditOutcome::Denied, &err).await?;
+                return Err(err);
+            }
+
+            let share_id = share_bytes[0];
+            session.pending_shares.entry(share_id).or_insert(req.share);
+
+            let progress = session.pending_shares.len() as u8;
+            if progress < session.required_threshold {
+                let status = RekeyStatus {
+                    active: true,
+                    progress,
+                    required_threshold: session.required_threshold,
+                    new_shares: session.new_shares,
+                    new_threshold: session.new_threshold,
+                    generation: session.expected_generation,
+                };
+                drop(lifecycle);
+                self.audit_chain
+                    .record(AuditEventDraft {
+                        request_id: Uuid::now_v7().to_string(),
+                        namespace_id: None,
+                        principal_id: None,
+                        auth_method: None,
+                        action: "sys.rekey_update".into(),
+                        resource_key_spec: None,
+                        resource_key_version: None,
+                        outcome: AuditOutcome::Success,
+                        error_code: None,
+                        aad_sha256: None,
+                        client_addr: None,
+                    })
+                    .await?;
+                return Ok(RekeyUpdateResponse {
+                    complete: false,
+                    status,
+                    shares: None,
+                    audit_warning: None,
+                });
+            }
+
+            let collected: Vec<SecretBytes> = session.pending_shares.values().cloned().collect();
+            let expected_gen = session.expected_generation;
+            let new_config = SealInitConfig {
+                threshold: session.new_threshold,
+                shares: session.new_shares,
+            };
+            let Some(in_flight) =
+                InFlightGuard::try_acquire(&lifecycle.rekey_or_migrate_in_flight)
+            else {
+                return Err(CoreError::Conflict(
+                    "a rekey or seal migration is already in progress".into(),
+                ));
+            };
+            let snapshot_epoch = lifecycle.epoch;
+            (in_flight, snapshot_epoch, collected, expected_gen, new_config)
         };
 
-        let mut prepared = match self.seal.prepare_rekey(&collected, new_config).await {
+        // Release `lifecycle_lock` across the external KMS/HSM wrap-and-verify round-trip so
+        // emergency `POST /v1/sys/seal` and shutdown sealing are never stalled.
+        let prepare_res = self.seal.prepare_rekey(&collected, new_config).await;
+        drop(collected);
+
+        let mut prepared = match prepare_res {
             Ok(out) => out,
             Err(err) => {
-                drop(collected);
-                lifecycle.clear_rekey_session();
-                drop(lifecycle);
-                let outcome = match err {
-                    CoreError::InvalidShare | CoreError::CanaryMismatch => AuditOutcome::Denied,
-                    _ => AuditOutcome::Error,
+                let is_unsealed = {
+                    let mut lifecycle = self.lifecycle_lock.lock().await;
+                    let _in_flight = in_flight;
+                    if lifecycle.epoch == snapshot_epoch {
+                        lifecycle.clear_rekey_session();
+                    }
+                    self.seal.state().await == SealState::Unsealed
                 };
-                self.audit_rekey_error(outcome, &err).await?;
+                if is_unsealed {
+                    let outcome = match err {
+                        CoreError::InvalidShare | CoreError::CanaryMismatch => AuditOutcome::Denied,
+                        _ => AuditOutcome::Error,
+                    };
+                    self.audit_rekey_error(outcome, &err).await?;
+                }
                 return Err(err);
             }
         };
-        drop(collected);
 
-        if let Err(err) = self
-            .storage
-            .update_seal_metadata(expected_gen, &prepared.metadata)
-            .await
-        {
-            drop(prepared);
-            lifecycle.clear_rekey_session();
-            drop(lifecycle);
-            self.audit_rekey_error(AuditOutcome::Error, &err).await?;
-            return Err(err);
-        }
-
-        let commit_warning = match self
-            .seal
-            .commit_rekey_metadata(prepared.metadata.clone())
-            .await
-        {
-            Ok(()) => None,
-            Err(err) => {
-                // Storage has already irreversibly committed generation N+1; never drop
-                // the only copy of new_shares on an in-memory commit failure.
-                tracing::error!(
-                    generation = prepared.metadata.generation,
-                    error = %err,
-                    "seal metadata persisted at new generation but in-memory commit failed; returning new shares to prevent lockout"
-                );
-                Some(format!(
-                    "in-memory seal metadata commit failed after storage persisted generation {}: {err}",
-                    prepared.metadata.generation
-                ))
+        let commit_warning = {
+            let mut lifecycle = self.lifecycle_lock.lock().await;
+            let _in_flight = in_flight;
+            if lifecycle.epoch != snapshot_epoch || self.seal.state().await != SealState::Unsealed {
+                drop(prepared);
+                lifecycle.clear_rekey_session();
+                return Err(CoreError::Conflict(
+                    "vault was sealed or modified during operation".into(),
+                ));
             }
-        };
 
-        // Zeroize session and transient bootstrap root key immediately after commit.
-        lifecycle.clear_rekey_session();
-        drop(lifecycle);
+            if let Err(err) = self
+                .storage
+                .update_seal_metadata(expected_gen, &prepared.metadata)
+                .await
+            {
+                drop(prepared);
+                lifecycle.clear_rekey_session();
+                drop(_in_flight);
+                drop(lifecycle);
+                self.audit_rekey_error(AuditOutcome::Error, &err).await?;
+                return Err(err);
+            }
+
+            let commit_warning = match self
+                .seal
+                .commit_rekey_metadata(prepared.metadata.clone())
+                .await
+            {
+                Ok(()) => None,
+                Err(err) => {
+                    // Storage has already irreversibly committed generation N+1; never drop
+                    // the only copy of new_shares on an in-memory commit failure.
+                    tracing::error!(
+                        generation = prepared.metadata.generation,
+                        error = %err,
+                        "seal metadata persisted at new generation but in-memory commit failed; returning new shares to prevent lockout"
+                    );
+                    Some(format!(
+                        "in-memory seal metadata commit failed after storage persisted generation {}: {err}",
+                        prepared.metadata.generation
+                    ))
+                }
+            };
+
+            // Zeroize session and transient bootstrap root key immediately after commit.
+            lifecycle.clear_rekey_session();
+            commit_warning
+        };
         let new_shares = std::mem::take(&mut prepared.shares);
         let new_meta = prepared.metadata;
         drop(prepared.bootstrap_root_key);
@@ -1718,7 +1795,7 @@ impl VaultService {
         self.ensure_unsealed().await?;
         self.authorize_system(ctx, Action::SystemAdmin).await?;
 
-        let (new_meta, target_label) = {
+        let (in_flight, snapshot_epoch, current_gen) = {
             let lifecycle = self.lifecycle_lock.lock().await;
             match self.seal.state().await {
                 SealState::Uninitialized => return Err(CoreError::Uninitialized),
@@ -1730,10 +1807,32 @@ impl VaultService {
                     "cannot migrate seal while a rekey is in progress".into(),
                 ));
             }
+            let Some(in_flight) =
+                InFlightGuard::try_acquire(&lifecycle.rekey_or_migrate_in_flight)
+            else {
+                return Err(CoreError::Conflict(
+                    "a rekey or seal migration is already in progress".into(),
+                ));
+            };
 
             let current_gen = self.current_seal_metadata().await?.generation;
-            let new_meta = self.seal.prepare_seal_migration(&shares, target).await?;
-            drop(shares);
+            let snapshot_epoch = lifecycle.epoch;
+            (in_flight, snapshot_epoch, current_gen)
+        };
+
+        // Release `lifecycle_lock` across the external KMS/HSM wrap-and-verify round-trip so
+        // emergency `POST /v1/sys/seal` and shutdown sealing are never stalled.
+        let new_meta = self.seal.prepare_seal_migration(&shares, target).await?;
+        drop(shares);
+
+        let target_label = {
+            let lifecycle = self.lifecycle_lock.lock().await;
+            let _in_flight = in_flight;
+            if lifecycle.epoch != snapshot_epoch || self.seal.state().await != SealState::Unsealed {
+                return Err(CoreError::Conflict(
+                    "vault was sealed or modified during operation".into(),
+                ));
+            }
 
             self.storage
                 .update_seal_metadata(current_gen, &new_meta)
@@ -1749,11 +1848,10 @@ impl VaultService {
                 return Err(err);
             }
 
-            let target_label = match target {
+            match target {
                 SealMigrationTarget::Shamir => "shamir",
                 SealMigrationTarget::Auto => "auto",
-            };
-            (new_meta, target_label)
+            }
         };
 
         let mut details = serde_json::Map::new();

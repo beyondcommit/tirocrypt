@@ -2405,11 +2405,15 @@ async fn extreme_rotation_interval_and_bootstrap_ttl_return_invalid_input_withou
 struct ConflictRekeyStorage {
     inner: Arc<InMemoryStorage>,
     fail_rekey_update: AtomicBool,
+    fail_get_seal_metadata: AtomicBool,
 }
 
 #[async_trait]
 impl StorageBackend for ConflictRekeyStorage {
     async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
+        if self.fail_get_seal_metadata.load(Ordering::SeqCst) {
+            return Err(CoreError::StorageError("injected get_seal_metadata failure".into()));
+        }
         self.inner.get_seal_metadata().await
     }
     async fn save_seal_metadata(&self, metadata: &SealMetadata) -> Result<(), CoreError> {
@@ -2846,6 +2850,7 @@ async fn rekey_stale_generation_cas_conflict_leaves_seal_metadata_unchanged() {
     let storage = Arc::new(ConflictRekeyStorage {
         inner,
         fail_rekey_update: AtomicBool::new(true),
+        fail_get_seal_metadata: AtomicBool::new(false),
     });
     let seal = Arc::new(ShamirSeal::new_uninitialized());
     let audit = Arc::new(FaultableAuditSink::new());
@@ -4909,4 +4914,415 @@ async fn auto_unseal_stale_storage_metadata_conflict_stays_sealed_and_audits() {
             "key_id": "stale-key",
         }))
     );
+}
+
+struct BarrierRootKeyWrapper {
+    inner: MockRootKeyWrapper,
+    arm_wrap_barrier: AtomicBool,
+    wrap_entered: tokio::sync::Notify,
+    wrap_release: tokio::sync::Notify,
+}
+
+impl BarrierRootKeyWrapper {
+    fn new(seal_type: &'static str, key_id: &str, key_byte: u8) -> Self {
+        Self {
+            inner: MockRootKeyWrapper::new(seal_type, key_id, key_byte),
+            arm_wrap_barrier: AtomicBool::new(false),
+            wrap_entered: tokio::sync::Notify::new(),
+            wrap_release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl RootKeyWrapper for BarrierRootKeyWrapper {
+    fn seal_type(&self) -> &'static str {
+        self.inner.seal_type()
+    }
+
+    fn key_id(&self) -> &str {
+        self.inner.key_id()
+    }
+
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
+        if self.arm_wrap_barrier.swap(false, Ordering::SeqCst) {
+            self.wrap_entered.notify_waiters();
+            self.wrap_release.notified().await;
+        }
+        self.inner.wrap(plaintext, aad).await
+    }
+
+    async fn unwrap(&self, blob: &WrappedKeyBlob, aad: &[u8]) -> Result<SecretBytes, CoreError> {
+        self.inner.unwrap(blob, aad).await
+    }
+}
+
+#[tokio::test]
+async fn rekey_update_releases_lifecycle_lock_and_aborts_on_emergency_seal() {
+    let wrapper = Arc::new(BarrierRootKeyWrapper::new("mock_kms", "barrier-key", 0x5A));
+    let storage = Arc::new(InMemoryStorage::new());
+    let seal = Arc::new(AutoSeal::new_uninitialized(Some(
+        wrapper.clone() as Arc<dyn RootKeyWrapper>,
+    )));
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = Arc::new(VaultService::new(
+        ServiceConfig {
+            node_id: "node-rekey-barrier".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit,
+        clock.clone(),
+    ));
+    let auth = TokenAuthenticator::new(storage.clone(), seal.clone(), clock);
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let rekey = service
+        .rekey_init(
+            &ctx(admin.clone(), "r-rekey-init"),
+            RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    let p1 = service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rekey.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    assert!(!p1.complete);
+
+    wrapper.arm_wrap_barrier.store(true, Ordering::SeqCst);
+    let entered = wrapper.wrap_entered.notified();
+    let svc_bg = service.clone();
+    let nonce_bg = rekey.nonce.clone();
+    let share_bg = init.shares[1].clone();
+    let handle = tokio::spawn(async move {
+        svc_bg
+            .rekey_update(RekeyUpdateRequest {
+                nonce: nonce_bg,
+                share: share_bg,
+            })
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("rekey_update must enter wrapper.wrap()");
+
+    // Concurrent rekey_init / migrate_seal are rejected while the external wrap is in flight.
+    assert!(matches!(
+        service
+            .rekey_init(
+                &ctx(admin.clone(), "r-rekey-busy"),
+                RekeyInitRequest {
+                    new_shares: 3,
+                    new_threshold: 2,
+                },
+            )
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        service
+            .migrate_seal(
+                &ctx(admin.clone(), "r-migrate-busy"),
+                SealMigrationTarget::Shamir,
+                init.shares[..2].to_vec(),
+            )
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Emergency seal must NOT stall behind the blocked KMS wrap.
+    let seal_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        service.seal(&ctx(admin.clone(), "r-emergency-seal")),
+    )
+    .await
+    .expect("emergency seal must complete immediately while wrap is blocked")
+    .unwrap();
+    assert!(seal_resp.sealed);
+    assert_eq!(service.seal_status().await.state, SealState::Sealed);
+
+    // Release the slow wrap; the stale rekey_update must abort cleanly without overwriting metadata.
+    wrapper.wrap_release.notify_waiters();
+    let rekey_err = handle.await.unwrap().unwrap_err();
+    assert!(
+        matches!(rekey_err, CoreError::Conflict(_)),
+        "expected Conflict after concurrent seal, got: {rekey_err:?}"
+    );
+    assert_eq!(
+        storage.get_seal_metadata().await.unwrap().unwrap().generation,
+        1
+    );
+    assert_eq!(seal.metadata().unwrap().generation, 1);
+    assert_eq!(service.seal_status().await.state, SealState::Sealed);
+
+    // Re-unsealing and running a fresh migration confirms the in-flight guard did not leak.
+    service.auto_unseal().await.unwrap();
+    let migrated = service
+        .migrate_seal(
+            &ctx(admin, "r-migrate-after"),
+            SealMigrationTarget::Shamir,
+            init.shares[..2].to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(migrated.generation, 2);
+}
+
+#[tokio::test]
+async fn migrate_seal_releases_lifecycle_lock_and_aborts_on_emergency_seal() {
+    let wrapper = Arc::new(BarrierRootKeyWrapper::new("mock_kms", "barrier-key", 0x6B));
+    let storage = Arc::new(InMemoryStorage::new());
+    let seal = Arc::new(AutoSeal::new_uninitialized(Some(
+        wrapper.clone() as Arc<dyn RootKeyWrapper>,
+    )));
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = Arc::new(VaultService::new(
+        ServiceConfig {
+            node_id: "node-migrate-barrier".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit,
+        clock.clone(),
+    ));
+    let auth = TokenAuthenticator::new(storage.clone(), seal.clone(), clock);
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    wrapper.arm_wrap_barrier.store(true, Ordering::SeqCst);
+    let entered = wrapper.wrap_entered.notified();
+    let svc_bg = service.clone();
+    let admin_bg = admin.clone();
+    let shares_bg = init.shares[..2].to_vec();
+    let handle = tokio::spawn(async move {
+        svc_bg
+            .migrate_seal(
+                &ctx(admin_bg, "r-migrate-slow"),
+                SealMigrationTarget::Auto,
+                shares_bg,
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("migrate_seal must enter wrapper.wrap()");
+
+    // Concurrent rekey_init / migrate_seal are rejected while the external wrap is in flight.
+    assert!(matches!(
+        service
+            .rekey_init(
+                &ctx(admin.clone(), "r-rekey-during-migrate"),
+                RekeyInitRequest {
+                    new_shares: 3,
+                    new_threshold: 2,
+                },
+            )
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        service
+            .migrate_seal(
+                &ctx(admin.clone(), "r-migrate-dup"),
+                SealMigrationTarget::Shamir,
+                init.shares[..2].to_vec(),
+            )
+            .await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    // Emergency seal must complete immediately while wrap is blocked.
+    let seal_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        service.seal(&ctx(admin.clone(), "r-seal-during-migrate")),
+    )
+    .await
+    .expect("emergency seal must complete immediately while wrap is blocked")
+    .unwrap();
+    assert!(seal_resp.sealed);
+
+    // Release the slow wrap; stale migration must abort cleanly without overwriting metadata.
+    wrapper.wrap_release.notify_waiters();
+    let migrate_err = handle.await.unwrap().unwrap_err();
+    assert!(
+        matches!(migrate_err, CoreError::Conflict(_)),
+        "expected Conflict after concurrent seal, got: {migrate_err:?}"
+    );
+    assert_eq!(
+        storage.get_seal_metadata().await.unwrap().unwrap().generation,
+        1
+    );
+    assert_eq!(seal.metadata().unwrap().generation, 1);
+
+    // Re-unsealing and migrating confirms the in-flight guard did not leak.
+    service.auto_unseal().await.unwrap();
+    let migrated = service
+        .migrate_seal(
+            &ctx(admin, "r-migrate-ok"),
+            SealMigrationTarget::Shamir,
+            init.shares[..2].to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(migrated.generation, 2);
+}
+
+#[tokio::test]
+async fn auto_unseal_attaches_runtime_when_already_unsealed_without_duplicate_audit() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "attach-key", 0x7C));
+    let storage = Arc::new(InMemoryStorage::new());
+    let bootstrap_seal = AutoSeal::new_uninitialized(Some(wrapper.clone() as Arc<dyn RootKeyWrapper>));
+    let init_out = bootstrap_seal
+        .initialize(SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    storage.save_seal_metadata(&init_out.metadata).await.unwrap();
+
+    // Simulate a race where `seal` transitioned to `Unsealed` before `attach_unsealed_runtime`.
+    let seal = Arc::new(AutoSeal::new_sealed(
+        init_out.metadata,
+        Some(wrapper as Arc<dyn RootKeyWrapper>),
+    ));
+    seal.auto_unseal().await.unwrap();
+    assert_eq!(seal.state().await, SealState::Unsealed);
+
+    let audit = Arc::new(FaultableAuditSink::new());
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-attach-race".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage,
+        seal,
+        Arc::new(CipherRegistry::new_default()),
+        audit.clone(),
+        Arc::new(MockClock::new(start_time())),
+    );
+
+    let status = service.auto_unseal().await.unwrap();
+    assert_eq!(status.state, SealState::Unsealed);
+    assert!(service.audit_pubkey().await.is_some());
+    assert_eq!(
+        audit
+            .events()
+            .iter()
+            .filter(|e| e.action == "sys.auto_unseal_complete")
+            .count(),
+        1
+    );
+    assert!(audit
+        .events()
+        .iter()
+        .all(|e| e.action != "sys.auto_unseal_failed"));
+
+    // Calling again once attached emits no duplicate completion audit.
+    assert_eq!(service.auto_unseal().await.unwrap().state, SealState::Unsealed);
+    assert_eq!(
+        audit
+            .events()
+            .iter()
+            .filter(|e| e.action == "sys.auto_unseal_complete")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn auto_unseal_storage_read_error_emits_failed_audit_event() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "storage-err-key", 0x91));
+    let inner = Arc::new(InMemoryStorage::new());
+    let bootstrap_seal = AutoSeal::new_uninitialized(Some(wrapper.clone() as Arc<dyn RootKeyWrapper>));
+    let init_out = bootstrap_seal
+        .initialize(SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    inner.save_seal_metadata(&init_out.metadata).await.unwrap();
+
+    let storage = Arc::new(ConflictRekeyStorage {
+        inner,
+        fail_rekey_update: AtomicBool::new(false),
+        fail_get_seal_metadata: AtomicBool::new(true),
+    });
+    let seal = Arc::new(AutoSeal::new_sealed(
+        init_out.metadata,
+        Some(wrapper as Arc<dyn RootKeyWrapper>),
+    ));
+    let audit = Arc::new(FaultableAuditSink::new());
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-storage-err".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage,
+        seal,
+        Arc::new(CipherRegistry::new_default()),
+        audit.clone(),
+        Arc::new(MockClock::new(start_time())),
+    );
+
+    let err = service.auto_unseal().await.unwrap_err();
+    assert!(matches!(err, CoreError::StorageError(_)));
+    assert_eq!(service.seal_status().await.state, SealState::Sealed);
+
+    let events = audit.events();
+    let failed = events
+        .iter()
+        .find(|e| e.action == "sys.auto_unseal_failed")
+        .expect("expected sys.auto_unseal_failed audit event");
+    assert_eq!(failed.outcome, AuditOutcome::Error);
+    assert_eq!(failed.error_code.as_deref(), Some("STORAGE_ERROR"));
+    assert_eq!(failed.details, None);
 }

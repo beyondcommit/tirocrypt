@@ -2030,7 +2030,7 @@ impl RootKeyWrapper for MockAutoSealWrapper {
 
     async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
         if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(CoreError::StorageError("mock wrapper offline".into()));
+            return Err(CoreError::SealUnavailable("mock wrapper offline".into()));
         }
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let ct = id.to_be_bytes().to_vec();
@@ -2052,7 +2052,7 @@ impl RootKeyWrapper for MockAutoSealWrapper {
 
     async fn unwrap(&self, blob: &WrappedKeyBlob, aad: &[u8]) -> Result<SecretBytes, CoreError> {
         if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(CoreError::StorageError("mock wrapper offline".into()));
+            return Err(CoreError::SealUnavailable("mock wrapper offline".into()));
         }
         if blob.seal_type != self.seal_type {
             return Err(CoreError::CryptoError("seal_type mismatch".into()));
@@ -2223,7 +2223,7 @@ async fn rest_auto_unseal_recovery_and_seal_migration() {
         .send()
         .await
         .unwrap();
-    assert!(!retry_fail.status().is_success());
+    assert_eq!(retry_fail.status(), StatusCode::SERVICE_UNAVAILABLE);
     let still_sealed: Value = client
         .get(format!("{base}/v1/sys/seal-status"))
         .send()
@@ -2451,7 +2451,7 @@ async fn grpc_auto_unseal_recovery_and_seal_migration() {
         .auto_unseal(proto::AutoUnsealRequest {})
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::Internal);
+    assert_eq!(err.code(), Code::Unavailable);
     for share in shares.iter().take(2) {
         client
             .unseal(proto::UnsealRequest {

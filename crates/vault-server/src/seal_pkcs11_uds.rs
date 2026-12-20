@@ -87,7 +87,7 @@ fn verify_owner_uid(_socket_uid: u32, _parent_uid: u32) -> Result<(), CoreError>
 #[cfg(unix)]
 fn verify_socket_security(path: &Path) -> Result<(), CoreError> {
     let meta = std::fs::symlink_metadata(path)
-        .map_err(|_| CoreError::Internal("pkcs11_uds socket is unavailable".into()))?;
+        .map_err(|_| CoreError::SealUnavailable("pkcs11_uds socket is unavailable".into()))?;
     if meta.file_type().is_symlink() {
         return Err(CoreError::Internal(
             "pkcs11_uds socket path must not be a symlink".into(),
@@ -233,30 +233,27 @@ impl Pkcs11UdsWrapper {
         let socket_path = self.socket_path.clone();
         let fut = async move {
             verify_socket_security(&socket_path)?;
-            let mut stream = UnixStream::connect(&socket_path)
-                .await
-                .map_err(|_| CoreError::Internal("failed to connect to pkcs11_uds socket".into()))?;
+            let mut stream = UnixStream::connect(&socket_path).await.map_err(|_| {
+                CoreError::SealUnavailable("failed to connect to pkcs11_uds socket".into())
+            })?;
 
-            stream
-                .write_all(&frame)
-                .await
-                .map_err(|_| CoreError::Internal("failed to write pkcs11_uds request".into()))?;
-            stream
-                .flush()
-                .await
-                .map_err(|_| CoreError::Internal("failed to flush pkcs11_uds request".into()))?;
+            stream.write_all(&frame).await.map_err(|_| {
+                CoreError::SealUnavailable("failed to write pkcs11_uds request".into())
+            })?;
+            stream.flush().await.map_err(|_| {
+                CoreError::SealUnavailable("failed to flush pkcs11_uds request".into())
+            })?;
 
             let mut resp_buf = Zeroizing::new(Vec::new());
             let mut chunk = Zeroizing::new([0u8; 4096]);
             let mut total_bytes = 0usize;
 
             loop {
-                let n = stream
-                    .read(chunk.as_mut())
-                    .await
-                    .map_err(|_| CoreError::Internal("failed to read pkcs11_uds response".into()))?;
+                let n = stream.read(chunk.as_mut()).await.map_err(|_| {
+                    CoreError::SealUnavailable("failed to read pkcs11_uds response".into())
+                })?;
                 if n == 0 {
-                    return Err(CoreError::Internal(
+                    return Err(CoreError::SealUnavailable(
                         "pkcs11_uds helper closed connection before completing response".into(),
                     ));
                 }
@@ -293,7 +290,7 @@ impl Pkcs11UdsWrapper {
 
         tokio::time::timeout(self.timeout, fut)
             .await
-            .map_err(|_| CoreError::Internal(format!("pkcs11_uds {op} request timed out")))?
+            .map_err(|_| CoreError::SealUnavailable(format!("pkcs11_uds {op} request timed out")))?
     }
 }
 
@@ -709,10 +706,22 @@ mod tests {
             });
 
             let eof_wrapper = Pkcs11UdsWrapper::new(&cfg_for(sock)).unwrap();
-            let err_eof = eof_wrapper.wrap(&rk, b"aad").await.unwrap_err().to_string();
+            let err_eof = eof_wrapper.wrap(&rk, b"aad").await.unwrap_err();
+            assert!(
+                matches!(err_eof, CoreError::SealUnavailable(_)),
+                "expected SealUnavailable for EOF, got: {err_eof:?}"
+            );
+            let err_eof = err_eof.to_string();
             assert!(
                 err_eof.contains("closed connection"),
                 "unexpected error: {err_eof}"
+            );
+
+            let missing_wrapper = Pkcs11UdsWrapper::new(&cfg_for(dir.0.join("missing.sock"))).unwrap();
+            let err_missing = missing_wrapper.wrap(&rk, b"aad").await.unwrap_err();
+            assert!(
+                matches!(err_missing, CoreError::SealUnavailable(_)),
+                "expected SealUnavailable for missing socket, got: {err_missing:?}"
             );
 
             server.abort();

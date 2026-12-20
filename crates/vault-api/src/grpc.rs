@@ -814,6 +814,10 @@ impl TonicVaultService for GrpcVaultService {
     ) -> Result<Response<proto::SealStatusResponse>, Status> {
         let started = Instant::now();
         if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::Unseal) {
+            let mut req = request.into_inner();
+            for s in &mut req.shares {
+                s.zeroize();
+            }
             return self.finish("seal_migrate", started, Err(status));
         }
         let ctx = match self.authenticate(&request).await {

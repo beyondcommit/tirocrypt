@@ -378,16 +378,20 @@ impl HttpKmsWrapper {
             } else {
                 "transport error"
             };
-            CoreError::Internal(format!("http_kms {op} failed: {kind}"))
+            CoreError::SealUnavailable(format!("http_kms {op} failed: {kind}"))
         })?;
 
         let status = resp.status();
         if !status.is_success() {
             // Never echo the remote HTTP body because it may contain sensitive details.
-            return Err(CoreError::Internal(format!(
-                "http_kms {op} failed with HTTP {}",
-                status.as_u16()
-            )));
+            let msg = format!("http_kms {op} failed with HTTP {}", status.as_u16());
+            return Err(
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    CoreError::SealUnavailable(msg)
+                } else {
+                    CoreError::Internal(msg)
+                },
+            );
         }
 
         read_bounded_body(op, resp).await
@@ -410,7 +414,7 @@ async fn read_bounded_body(op: &str, mut resp: Response) -> Result<Zeroizing<Vec
         } else {
             "read error"
         };
-        CoreError::Internal(format!("http_kms {op} response {kind}"))
+        CoreError::SealUnavailable(format!("http_kms {op} response {kind}"))
     })? {
         if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err(CoreError::Internal(format!(
@@ -892,7 +896,12 @@ mod tests {
             mechanism: "http-generic".into(),
             ciphertext: vec![1, 2, 3],
         };
-        let err_500 = wrapper.unwrap(&blob, b"aad").await.unwrap_err().to_string();
+        let err_500 = wrapper.unwrap(&blob, b"aad").await.unwrap_err();
+        assert!(
+            matches!(err_500, CoreError::SealUnavailable(_)),
+            "expected SealUnavailable, got: {err_500:?}"
+        );
+        let err_500 = err_500.to_string();
         assert!(err_500.contains("HTTP 500"), "unexpected error: {err_500}");
         assert!(!err_500.contains("INTERNAL_LEAK_SECRET_VALUE"));
 
@@ -1033,7 +1042,12 @@ mod tests {
             mechanism: "http-generic".into(),
             ciphertext: vec![1, 2, 3],
         };
-        let err_redirect = wrapper.unwrap(&blob, b"aad").await.unwrap_err().to_string();
+        let err_redirect = wrapper.unwrap(&blob, b"aad").await.unwrap_err();
+        assert!(
+            matches!(err_redirect, CoreError::Internal(_)),
+            "expected Internal for HTTP 302, got: {err_redirect:?}"
+        );
+        let err_redirect = err_redirect.to_string();
         assert!(
             err_redirect.contains("HTTP 302"),
             "unexpected error: {err_redirect}"

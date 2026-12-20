@@ -57,6 +57,9 @@ pub enum CoreError {
     #[error("audit subsystem unavailable: {0}")]
     AuditUnavailable(String),
 
+    #[error("seal wrapper unavailable: {0}")]
+    SealUnavailable(String),
+
     #[error("storage error: {0}")]
     StorageError(String),
 

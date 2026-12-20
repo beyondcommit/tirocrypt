@@ -41,6 +41,7 @@ pub fn error_code(err: &CoreError) -> &'static str {
         CoreError::AadRequired => "AAD_REQUIRED",
         CoreError::CryptoError(_) => "CRYPTO_ERROR",
         CoreError::AuditUnavailable(_) => "AUDIT_UNAVAILABLE",
+        CoreError::SealUnavailable(_) => "SEAL_UNAVAILABLE",
         CoreError::StorageError(_) => "STORAGE_ERROR",
         CoreError::Conflict(_) => "CONFLICT",
         CoreError::RateLimited { .. } => "RATE_LIMITED",
@@ -50,8 +51,8 @@ pub fn error_code(err: &CoreError) -> &'static str {
 
 /// Maps a [`CoreError`] to `(HTTP status, gRPC code, error code, sanitized message)`.
 ///
-/// Internal subsystem details (`StorageError`, `AuditUnavailable`, `CryptoError`,
-/// and `Internal`) are logged server-side and replaced with generic messages so
+/// Internal subsystem details (`StorageError`, `AuditUnavailable`, `SealUnavailable`,
+/// `CryptoError`, and `Internal`) are logged server-side and replaced with generic messages so
 /// secrets and infrastructure internals never leak to callers.
 pub fn error_parts(err: &CoreError) -> (StatusCode, Code, &'static str, String) {
     let code_str = error_code(err);
@@ -166,6 +167,15 @@ pub fn error_parts(err: &CoreError) -> (StatusCode, Code, &'static str, String) 
                 Code::Unavailable,
                 code_str,
                 "audit subsystem unavailable".into(),
+            )
+        }
+        CoreError::SealUnavailable(detail) => {
+            tracing::error!(code = code_str, detail = %detail, "seal wrapper unavailable");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Code::Unavailable,
+                code_str,
+                "seal wrapper unavailable".into(),
             )
         }
         CoreError::Sealed => (
