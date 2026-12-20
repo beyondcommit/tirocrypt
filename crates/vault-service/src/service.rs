@@ -1,7 +1,7 @@
 //! High-level vault orchestration service (`VaultService`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -691,7 +691,16 @@ impl LifecycleState {
     }
 }
 
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 /// Core orchestration service coordinating seal, storage, ciphers, RBAC, cache, and audit.
+#[derive(Clone)]
 pub struct VaultService {
     config: ServiceConfig,
     storage: Arc<dyn StorageBackend>,
@@ -702,7 +711,9 @@ pub struct VaultService {
     metrics: Arc<VaultMetrics>,
     cache: Arc<KeyCache>,
     audit_chain: Arc<AuditChainCoordinator>,
-    lifecycle_lock: Mutex<LifecycleState>,
+    lifecycle_lock: Arc<Mutex<LifecycleState>>,
+    manual_seal_count: Arc<AtomicU64>,
+    auto_join_in_flight: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -742,11 +753,13 @@ impl VaultService {
             metrics,
             cache,
             audit_chain,
-            lifecycle_lock: Mutex::new(LifecycleState {
+            lifecycle_lock: Arc::new(Mutex::new(LifecycleState {
                 rekey_session: None,
                 rekey_or_migrate_in_flight: Arc::new(AtomicBool::new(false)),
                 epoch: 0,
-            }),
+            })),
+            manual_seal_count: Arc::new(AtomicU64::new(0)),
+            auto_join_in_flight: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
         }
     }
@@ -759,6 +772,11 @@ impl VaultService {
     /// Returns a shared handle to the Prometheus metrics registry.
     pub fn metrics(&self) -> Arc<VaultMetrics> {
         self.metrics.clone()
+    }
+
+    /// Returns the monotonic count of manual emergency `sys.seal` calls on this node.
+    pub fn manual_seal_count(&self) -> u64 {
+        self.manual_seal_count.load(Ordering::Acquire)
     }
 
     /// Reopens underlying audit sink handles/transports (e.g. after `SIGHUP` log rotation).
@@ -827,9 +845,139 @@ impl VaultService {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Synchronizes persisted [`SealMetadata`] from storage into this node's seal state.
+    ///
+    /// Spawns a bounded, deduplicated, shutdown- and manual-seal-cancellable auto-join task
+    /// **only** when transitioning from `Uninitialized` to `Sealed` on an auto-unseal node.
+    pub async fn sync_seal_metadata_from_storage(&self) -> Result<(), CoreError> {
+        let Some(meta) = self.storage.get_seal_metadata().await? else {
+            return Ok(());
+        };
+        let snapshot_manual_seal = self.manual_seal_count();
+        let meta_seal_type = meta.seal_type.clone();
+        let meta_has_auto_blob = meta.auto_seal_ciphertext.is_some();
+        let previous = self.seal.sync_metadata(meta).await?;
+
+        if previous == SealState::Uninitialized {
+            if self.seal.auto_unseal_enabled() {
+                if let Some(guard) = InFlightGuard::try_acquire(&self.auto_join_in_flight) {
+                    let svc = self.clone();
+                    let mut shutdown_rx = self.shutdown_tx.subscribe();
+                    let total_attempts = self.config.auto_unseal_startup_retries.saturating_add(1);
+                    let retry_delay =
+                        StdDuration::from_secs(self.config.auto_unseal_retry_delay_secs);
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        svc.run_auto_join_loop(
+                            total_attempts,
+                            retry_delay,
+                            snapshot_manual_seal,
+                            &mut shutdown_rx,
+                        )
+                        .await;
+                    });
+                }
+            } else if meta_seal_type != self.seal.seal_type() && meta_has_auto_blob {
+                tracing::warn!(
+                    persisted_seal_type = %meta_seal_type,
+                    configured_seal_type = %self.seal.seal_type(),
+                    "synced seal metadata does not match configured seal type; staying Sealed (unseal with recovery shares or update [seal] config)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn run_auto_join_loop(
+        &self,
+        total_attempts: u32,
+        retry_delay: StdDuration,
+        snapshot_manual_seal: u64,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) {
+        for attempt in 1..=total_attempts {
+            if *shutdown_rx.borrow() {
+                tracing::info!("peer auto-join cancelled by shutdown signal");
+                return;
+            }
+            if self.manual_seal_count() != snapshot_manual_seal {
+                tracing::info!("peer auto-join cancelled after manual seal");
+                return;
+            }
+            if self.seal.state().await != SealState::Sealed {
+                return;
+            }
+
+            let outcome = tokio::select! {
+                res = self.auto_unseal() => res,
+                _ = wait_for_shutdown(shutdown_rx) => {
+                    tracing::info!("peer auto-join cancelled by shutdown signal");
+                    return;
+                }
+            };
+
+            match outcome {
+                Ok(status) => {
+                    tracing::info!(
+                        seal_type = %status.seal_type,
+                        generation = status.generation,
+                        attempt,
+                        "peer auto-join succeeded"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    if self.seal.state().await == SealState::Unsealed {
+                        return;
+                    }
+                    if self.manual_seal_count() != snapshot_manual_seal {
+                        tracing::info!("peer auto-join cancelled after manual seal");
+                        return;
+                    }
+                    if matches!(err, CoreError::InvalidInput(_) | CoreError::Conflict(_)) {
+                        tracing::warn!(
+                            error = %err,
+                            "peer auto-join encountered non-retryable configuration mismatch; staying Sealed"
+                        );
+                        return;
+                    }
+                    if attempt < total_attempts {
+                        tracing::warn!(
+                            attempt,
+                            total_attempts,
+                            retry_delay_secs = retry_delay.as_secs(),
+                            error = %err,
+                            "peer auto-join attempt failed; retrying"
+                        );
+                        if !retry_delay.is_zero() {
+                            tokio::select! {
+                                _ = tokio::time::sleep(retry_delay) => {}
+                                _ = wait_for_shutdown(shutdown_rx) => {
+                                    tracing::info!("peer auto-join cancelled by shutdown signal");
+                                    return;
+                                }
+                            }
+                        }
+                        if self.manual_seal_count() != snapshot_manual_seal {
+                            tracing::info!("peer auto-join cancelled after manual seal");
+                            return;
+                        }
+                    } else {
+                        tracing::error!(
+                            attempts = total_attempts,
+                            error = %err,
+                            "peer auto-join exhausted retries; staying Sealed (use Shamir recovery shares or POST /v1/sys/unseal/auto)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Spawns the HA cache-invalidation listener (with `FullFlush` on reconnect)
     /// and optionally the [`RotationScheduler`] when `config.enable_scheduler` is enabled.
     pub fn start_background_tasks(&self) -> JoinHandle<()> {
+        let service = self.clone();
         let storage = self.storage.clone();
         let cache = self.cache.clone();
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -845,15 +993,22 @@ impl VaultService {
                 }
                 match storage.subscribe_invalidations().await {
                     Ok(mut stream) => {
+                        if let Err(err) = service.sync_seal_metadata_from_storage().await {
+                            tracing::warn!(
+                                error = %err,
+                                "initial seal metadata sync after subscribe failed"
+                            );
+                        }
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                         loop {
                             tokio::select! {
-                                changed = shutdown_rx.changed() => {
-                                    if changed.is_err() || *shutdown_rx.borrow() {
-                                        if let Some(handle) = sched_handle {
-                                            let _ = handle.await;
-                                        }
-                                        return;
+                                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                                    if let Some(handle) = sched_handle {
+                                        let _ = handle.await;
                                     }
+                                    return;
                                 }
                                 maybe_event = stream.next() => {
                                     match maybe_event {
@@ -868,8 +1023,21 @@ impl VaultService {
                                         }
                                         Some(InvalidationEvent::FullFlush) => {
                                             cache.clear_and_zeroize();
+                                            if let Err(err) = service.sync_seal_metadata_from_storage().await {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "seal metadata sync on FullFlush failed"
+                                                );
+                                            }
                                         }
-                                        Some(InvalidationEvent::SealMetadataChanged) => {}
+                                        Some(InvalidationEvent::SealMetadataChanged) => {
+                                            if let Err(err) = service.sync_seal_metadata_from_storage().await {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "seal metadata sync on SealMetadataChanged failed"
+                                                );
+                                            }
+                                        }
                                         None => {
                                             cache.clear_and_zeroize();
                                             break;
@@ -886,10 +1054,8 @@ impl VaultService {
                 }
 
                 tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        break;
                     }
                     _ = tokio::time::sleep(StdDuration::from_secs(INVALIDATION_RECONNECT_DELAY_SECS)) => {
                         // Flush again right before re-subscribing so missed events cannot linger.
@@ -1042,6 +1208,10 @@ impl VaultService {
                 client_addr: None,
             })
             .await?;
+
+        if let Err(err) = self.storage.notify_seal_metadata_changed().await {
+            tracing::warn!(error = %err, "failed to notify peers of initial seal metadata");
+        }
 
         let mut auto_unseal_warning = None;
         if should_auto_unseal
@@ -1376,6 +1546,9 @@ impl VaultService {
             let mut lifecycle = self.lifecycle_lock.lock().await;
             lifecycle.clear_rekey_session();
             lifecycle.bump_epoch();
+            if action == "sys.seal" {
+                self.manual_seal_count.fetch_add(1, Ordering::Release);
+            }
             if let Err(err) = self.seal.seal().await {
                 tracing::error!(error = %err, "seal transition returned error during fail-safe seal");
             }

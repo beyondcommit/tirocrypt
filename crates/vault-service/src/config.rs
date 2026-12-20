@@ -17,6 +17,18 @@ pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 10_000;
 /// Default background rotation and purge scheduler poll interval in seconds.
 pub const DEFAULT_SCHEDULER_POLL_SECS: u64 = 30;
 
+/// Default retry count for peer auto-unseal join after `Uninitialized -> Sealed`.
+pub const DEFAULT_AUTO_UNSEAL_STARTUP_RETRIES: u32 = 3;
+
+/// Maximum permitted retry count for auto-unseal startup and peer auto-join.
+pub const MAX_AUTO_UNSEAL_STARTUP_RETRIES: u32 = 20;
+
+/// Default delay in seconds between auto-unseal startup / peer auto-join retries.
+pub const DEFAULT_AUTO_UNSEAL_RETRY_DELAY_SECS: u64 = 2;
+
+/// Maximum permitted delay in seconds between auto-unseal startup / peer auto-join retries.
+pub const MAX_AUTO_UNSEAL_RETRY_DELAY_SECS: u64 = 3_600;
+
 /// Runtime configuration for [`crate::VaultService`], [`crate::KeyCache`], and [`crate::RotationScheduler`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceConfig {
@@ -33,6 +45,8 @@ pub struct ServiceConfig {
     pub cache_max_entries: usize,
     pub scheduler_poll_secs: u64,
     pub enable_scheduler: bool,
+    pub auto_unseal_startup_retries: u32,
+    pub auto_unseal_retry_delay_secs: u64,
 }
 
 impl Default for ServiceConfig {
@@ -51,6 +65,8 @@ impl Default for ServiceConfig {
             cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
             scheduler_poll_secs: DEFAULT_SCHEDULER_POLL_SECS,
             enable_scheduler: true,
+            auto_unseal_startup_retries: DEFAULT_AUTO_UNSEAL_STARTUP_RETRIES,
+            auto_unseal_retry_delay_secs: DEFAULT_AUTO_UNSEAL_RETRY_DELAY_SECS,
         }
     }
 }
@@ -97,6 +113,16 @@ impl ServiceConfig {
             return Err(CoreError::InvalidInput(
                 "scheduler_poll_secs must be > 0".into(),
             ));
+        }
+        if self.auto_unseal_startup_retries > MAX_AUTO_UNSEAL_STARTUP_RETRIES {
+            return Err(CoreError::InvalidInput(format!(
+                "auto_unseal_startup_retries must be <= {MAX_AUTO_UNSEAL_STARTUP_RETRIES}"
+            )));
+        }
+        if self.auto_unseal_retry_delay_secs > MAX_AUTO_UNSEAL_RETRY_DELAY_SECS {
+            return Err(CoreError::InvalidInput(format!(
+                "auto_unseal_retry_delay_secs must be <= {MAX_AUTO_UNSEAL_RETRY_DELAY_SECS}"
+            )));
         }
         Ok(())
     }

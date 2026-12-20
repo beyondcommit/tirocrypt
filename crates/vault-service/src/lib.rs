@@ -10,8 +10,9 @@ pub mod service;
 pub use audit_chain::{sha256_hex, truncate_to_micros, AuditChainCoordinator, AuditEventDraft};
 pub use cache::KeyCache;
 pub use config::{
-    ServiceConfig, DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_CACHE_MAX_ENTRIES,
-    DEFAULT_SCHEDULER_POLL_SECS,
+    ServiceConfig, DEFAULT_AUTO_UNSEAL_RETRY_DELAY_SECS, DEFAULT_AUTO_UNSEAL_STARTUP_RETRIES,
+    DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_SCHEDULER_POLL_SECS,
+    MAX_AUTO_UNSEAL_RETRY_DELAY_SECS, MAX_AUTO_UNSEAL_STARTUP_RETRIES,
 };
 pub use metrics::VaultMetrics;
 pub use scheduler::RotationScheduler;

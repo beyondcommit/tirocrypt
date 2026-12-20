@@ -589,10 +589,15 @@ async fn attempt_startup_auto_unseal(
     retry_delay: Duration,
     shutdown_rx: watch::Receiver<bool>,
 ) -> bool {
+    let initial_manual_seal = service.manual_seal_count();
     let total_attempts = retries.saturating_add(1);
     for attempt in 1..=total_attempts {
         if *shutdown_rx.borrow() {
             tracing::info!("startup auto-unseal cancelled by shutdown signal");
+            return false;
+        }
+        if service.manual_seal_count() != initial_manual_seal {
+            tracing::info!("startup auto-unseal cancelled after manual seal");
             return false;
         }
         if service.health().await.seal_state != vault_core::SealState::Sealed {
@@ -618,6 +623,10 @@ async fn attempt_startup_auto_unseal(
                 return true;
             }
             Err(err) => {
+                if service.manual_seal_count() != initial_manual_seal {
+                    tracing::info!("startup auto-unseal cancelled after manual seal");
+                    return false;
+                }
                 if service.health().await.seal_state == vault_core::SealState::Unsealed {
                     return true;
                 }
@@ -637,6 +646,10 @@ async fn attempt_startup_auto_unseal(
                                 return false;
                             }
                         }
+                    }
+                    if service.manual_seal_count() != initial_manual_seal {
+                        tracing::info!("startup auto-unseal cancelled after manual seal");
+                        return false;
                     }
                 } else {
                     tracing::error!(
@@ -1277,5 +1290,84 @@ mod tests {
             .unwrap();
         assert!(!res);
         assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_auto_unseal_stops_retrying_after_manual_seal() {
+        let storage = Arc::new(InMemoryStorage::new());
+        let wrapper = Arc::new(FlakyWrapper {
+            fail_unwraps: std::sync::atomic::AtomicU32::new(0),
+            attempts: std::sync::atomic::AtomicU32::new(0),
+        });
+        let init_seal = Arc::new(AutoSeal::new_uninitialized(Some(wrapper.clone())));
+        let audit = Arc::new(StdoutAuditSink::new());
+        let clock = Arc::new(SystemClock);
+        let init_service = VaultService::new(
+            ServerConfig::default().to_service_config(),
+            storage.clone(),
+            init_seal,
+            Arc::new(CipherRegistry::new_default()),
+            audit.clone(),
+            clock.clone(),
+        );
+        let init_resp = init_service
+            .init(vault_service::InitRequest {
+                shares: 2,
+                threshold: 2,
+            })
+            .await
+            .unwrap();
+
+        wrapper
+            .attempts
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        wrapper
+            .fail_unwraps
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let meta = storage.get_seal_metadata().await.unwrap().unwrap();
+        let sealed = Arc::new(AutoSeal::new_sealed(meta, Some(wrapper.clone())));
+        let svc = Arc::new(VaultService::new(
+            ServerConfig::default().to_service_config(),
+            storage,
+            sealed,
+            Arc::new(CipherRegistry::new_default()),
+            audit,
+            clock,
+        ));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let svc_task = svc.clone();
+        let task = tokio::spawn(async move {
+            attempt_startup_auto_unseal(&svc_task, 3, Duration::from_millis(200), shutdown_rx)
+                .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "attempt 1 never ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let admin_ctx = vault_service::RequestContext {
+            principal: vault_core::Principal {
+                id: "operator".into(),
+                auth_method: vault_core::AuthMethod::Mtls,
+                namespace_scope: None,
+                allowed_namespaces: vec!["default".into()],
+                roles: vec!["admin".into()],
+                direct_policy_ids: vec![init_resp.system_admin_policy_id],
+            },
+            request_id: "req-manual-seal".into(),
+            client_addr: None,
+        };
+        svc.seal(&admin_ctx).await.unwrap();
+        assert_eq!(svc.manual_seal_count(), 1);
+
+        let unsealed = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("startup auto-unseal did not exit after retry sleep")
+            .unwrap();
+        assert!(!unsealed);
+        assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(svc.health().await.seal_state, vault_core::SealState::Sealed);
     }
 }

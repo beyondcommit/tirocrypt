@@ -942,6 +942,8 @@ impl ServerConfig {
             cache_max_entries: self.service.cache_max_entries,
             scheduler_poll_secs: self.service.scheduler_poll_secs,
             enable_scheduler: self.service.enable_scheduler,
+            auto_unseal_startup_retries: self.seal.startup_retries,
+            auto_unseal_retry_delay_secs: self.seal.startup_retry_delay_secs,
         }
     }
 }

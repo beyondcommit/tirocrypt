@@ -5326,3 +5326,970 @@ async fn auto_unseal_storage_read_error_emits_failed_audit_event() {
     assert_eq!(failed.error_code.as_deref(), Some("STORAGE_ERROR"));
     assert_eq!(failed.details, None);
 }
+
+// ---------------------------------------------------------------------------
+// Cross-Node Seal Metadata Sync & Peer Auto-Join Tests (Task 2)
+// ---------------------------------------------------------------------------
+
+struct SyncTestStorage {
+    inner: Arc<InMemoryStorage>,
+    calls: Arc<RwLock<Vec<&'static str>>>,
+    fail_notify: AtomicBool,
+    audit_snapshot_on_notify: Option<Arc<FaultableAuditSink>>,
+    sys_init_seen_on_notify: AtomicBool,
+    hide_metadata: AtomicBool,
+    invalidation_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<InvalidationEvent>>>,
+}
+
+impl SyncTestStorage {
+    fn new(
+        inner: Arc<InMemoryStorage>,
+    ) -> (Self, tokio::sync::mpsc::UnboundedSender<InvalidationEvent>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                inner,
+                calls: Arc::new(RwLock::new(Vec::new())),
+                fail_notify: AtomicBool::new(false),
+                audit_snapshot_on_notify: None,
+                sys_init_seen_on_notify: AtomicBool::new(false),
+                hide_metadata: AtomicBool::new(false),
+                invalidation_rx: tokio::sync::Mutex::new(Some(rx)),
+            },
+            tx,
+        )
+    }
+
+    fn with_audit_check(mut self, audit: Arc<FaultableAuditSink>) -> Self {
+        self.audit_snapshot_on_notify = Some(audit);
+        self
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.read().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl StorageBackend for SyncTestStorage {
+    async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
+        if self.hide_metadata.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.get_seal_metadata().await
+    }
+    async fn save_seal_metadata(&self, metadata: &SealMetadata) -> Result<(), CoreError> {
+        self.calls.write().unwrap().push("save_seal_metadata");
+        self.inner.save_seal_metadata(metadata).await
+    }
+    async fn update_seal_metadata(
+        &self,
+        expected_generation: u32,
+        metadata: &SealMetadata,
+    ) -> Result<(), CoreError> {
+        self.inner
+            .update_seal_metadata(expected_generation, metadata)
+            .await
+    }
+    async fn notify_seal_metadata_changed(&self) -> Result<(), CoreError> {
+        self.calls
+            .write()
+            .unwrap()
+            .push("notify_seal_metadata_changed");
+        if let Some(audit) = &self.audit_snapshot_on_notify {
+            let saw_init = audit.events().iter().any(|e| e.action == "sys.init");
+            self.sys_init_seen_on_notify
+                .store(saw_init, Ordering::SeqCst);
+        }
+        if self.fail_notify.load(Ordering::SeqCst) {
+            return Err(CoreError::StorageError("injected notify failure".into()));
+        }
+        Ok(())
+    }
+    async fn create_namespace(&self, ns: &Namespace) -> Result<(), CoreError> {
+        self.calls.write().unwrap().push("create_namespace");
+        self.inner.create_namespace(ns).await
+    }
+    async fn get_namespace_by_name(&self, name: &str) -> Result<Option<Namespace>, CoreError> {
+        self.inner.get_namespace_by_name(name).await
+    }
+    async fn get_namespace_by_id(&self, id: Uuid) -> Result<Option<Namespace>, CoreError> {
+        self.inner.get_namespace_by_id(id).await
+    }
+    async fn list_namespaces(&self) -> Result<Vec<Namespace>, CoreError> {
+        self.inner.list_namespaces().await
+    }
+    async fn create_key_spec(
+        &self,
+        spec: &KeySpec,
+        initial_version: &KeyVersion,
+    ) -> Result<(), CoreError> {
+        self.inner.create_key_spec(spec, initial_version).await
+    }
+    async fn get_key_spec_by_name(
+        &self,
+        namespace_id: Uuid,
+        name: &str,
+    ) -> Result<Option<KeySpec>, CoreError> {
+        self.inner.get_key_spec_by_name(namespace_id, name).await
+    }
+    async fn get_key_spec_by_id(&self, id: Uuid) -> Result<Option<KeySpec>, CoreError> {
+        self.inner.get_key_spec_by_id(id).await
+    }
+    async fn list_key_specs(&self, namespace_id: Uuid) -> Result<Vec<KeySpec>, CoreError> {
+        self.inner.list_key_specs(namespace_id).await
+    }
+    async fn update_key_spec(&self, spec: &KeySpec) -> Result<(), CoreError> {
+        self.inner.update_key_spec(spec).await
+    }
+    async fn get_key_version(
+        &self,
+        key_spec_id: Uuid,
+        version: u32,
+    ) -> Result<Option<KeyVersion>, CoreError> {
+        self.inner.get_key_version(key_spec_id, version).await
+    }
+    async fn list_key_versions(&self, key_spec_id: Uuid) -> Result<Vec<KeyVersion>, CoreError> {
+        self.inner.list_key_versions(key_spec_id).await
+    }
+    async fn list_due_rotations(
+        &self,
+        now: OffsetDateTime,
+    ) -> Result<Vec<RotationCandidate>, CoreError> {
+        self.inner.list_due_rotations(now).await
+    }
+    async fn try_rotate_key_spec(
+        &self,
+        key_spec_id: Uuid,
+        expected_current_version: u32,
+        require_due_at: Option<OffsetDateTime>,
+        new_version: KeyVersion,
+        next_rotation_at: Option<OffsetDateTime>,
+    ) -> Result<Option<KeySpec>, CoreError> {
+        self.inner
+            .try_rotate_key_spec(
+                key_spec_id,
+                expected_current_version,
+                require_due_at,
+                new_version,
+                next_rotation_at,
+            )
+            .await
+    }
+    async fn list_due_purges(&self, now: OffsetDateTime) -> Result<Vec<PurgeCandidate>, CoreError> {
+        self.inner.list_due_purges(now).await
+    }
+    async fn purge_key_spec(&self, key_spec_id: Uuid, now: OffsetDateTime) -> Result<bool, CoreError> {
+        self.inner.purge_key_spec(key_spec_id, now).await
+    }
+    async fn purge_old_versions(
+        &self,
+        key_spec_id: Uuid,
+        below_version: u32,
+    ) -> Result<u64, CoreError> {
+        self.inner
+            .purge_old_versions(key_spec_id, below_version)
+            .await
+    }
+    async fn create_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        self.calls.write().unwrap().push("create_policy");
+        self.inner.create_policy(policy).await
+    }
+    async fn update_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        self.inner.update_policy(policy).await
+    }
+    async fn get_policy_by_name(
+        &self,
+        namespace_id: Uuid,
+        name: &str,
+    ) -> Result<Option<Policy>, CoreError> {
+        self.inner.get_policy_by_name(namespace_id, name).await
+    }
+    async fn get_policy_by_id(&self, id: Uuid) -> Result<Option<Policy>, CoreError> {
+        self.inner.get_policy_by_id(id).await
+    }
+    async fn list_policies(&self, namespace_id: Uuid) -> Result<Vec<Policy>, CoreError> {
+        self.inner.list_policies(namespace_id).await
+    }
+    async fn delete_policy(&self, namespace_id: Uuid, name: &str) -> Result<(), CoreError> {
+        self.inner.delete_policy(namespace_id, name).await
+    }
+    async fn create_policy_binding(&self, binding: &PolicyBinding) -> Result<(), CoreError> {
+        self.inner.create_policy_binding(binding).await
+    }
+    async fn delete_policy_binding(
+        &self,
+        namespace_id: Uuid,
+        binding_id: Uuid,
+    ) -> Result<(), CoreError> {
+        self.inner
+            .delete_policy_binding(namespace_id, binding_id)
+            .await
+    }
+    async fn list_bindings_for_policy(
+        &self,
+        policy_id: Uuid,
+    ) -> Result<Vec<PolicyBinding>, CoreError> {
+        self.inner.list_bindings_for_policy(policy_id).await
+    }
+    async fn list_policies_for_principal(
+        &self,
+        namespace_id: Uuid,
+        subject_ids: &[String],
+    ) -> Result<Vec<Policy>, CoreError> {
+        self.inner
+            .list_policies_for_principal(namespace_id, subject_ids)
+            .await
+    }
+    async fn create_token(&self, token: &ServiceTokenRecord) -> Result<(), CoreError> {
+        self.calls.write().unwrap().push("create_token");
+        self.inner.create_token(token).await
+    }
+    async fn get_token_by_hash(
+        &self,
+        hash: &[u8; 32],
+    ) -> Result<Option<ServiceTokenRecord>, CoreError> {
+        self.inner.get_token_by_hash(hash).await
+    }
+    async fn get_token_by_id(
+        &self,
+        namespace_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<ServiceTokenRecord>, CoreError> {
+        self.inner.get_token_by_id(namespace_id, id).await
+    }
+    async fn revoke_token(
+        &self,
+        namespace_id: Uuid,
+        id: Uuid,
+        revoked_at: OffsetDateTime,
+    ) -> Result<bool, CoreError> {
+        self.inner.revoke_token(namespace_id, id, revoked_at).await
+    }
+    async fn list_tokens(&self, namespace_id: Uuid) -> Result<Vec<ServiceTokenMetadata>, CoreError> {
+        self.inner.list_tokens(namespace_id).await
+    }
+    async fn subscribe_invalidations(
+        &self,
+    ) -> Result<BoxStream<'static, InvalidationEvent>, CoreError> {
+        let rx = self.invalidation_rx.lock().await.take();
+        match rx {
+            Some(rx) => Ok(Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|evt| (evt, rx))
+            }))),
+            None => Ok(Box::pin(futures_util::stream::pending())),
+        }
+    }
+}
+
+struct FlakyAutoJoinWrapper {
+    inner: MockRootKeyWrapper,
+    fail_unwraps_remaining: std::sync::atomic::AtomicUsize,
+    unwrap_attempts: std::sync::atomic::AtomicUsize,
+    unwrap_attempted: tokio::sync::Notify,
+}
+
+impl FlakyAutoJoinWrapper {
+    fn new(seal_type: &'static str, key_id: &str, key_byte: u8, fail_count: usize) -> Self {
+        Self {
+            inner: MockRootKeyWrapper::new(seal_type, key_id, key_byte),
+            fail_unwraps_remaining: std::sync::atomic::AtomicUsize::new(fail_count),
+            unwrap_attempts: std::sync::atomic::AtomicUsize::new(0),
+            unwrap_attempted: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.unwrap_attempts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl RootKeyWrapper for FlakyAutoJoinWrapper {
+    fn seal_type(&self) -> &'static str {
+        self.inner.seal_type()
+    }
+
+    fn key_id(&self) -> &str {
+        self.inner.key_id()
+    }
+
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
+        self.inner.wrap(plaintext, aad).await
+    }
+
+    async fn unwrap(&self, blob: &WrappedKeyBlob, aad: &[u8]) -> Result<SecretBytes, CoreError> {
+        self.unwrap_attempts.fetch_add(1, Ordering::SeqCst);
+        let mut fail = false;
+        let mut cur = self.fail_unwraps_remaining.load(Ordering::SeqCst);
+        while cur > 0 {
+            match self.fail_unwraps_remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    fail = true;
+                    break;
+                }
+                Err(next) => cur = next,
+            }
+        }
+        let res = if fail {
+            Err(CoreError::SealUnavailable("transient KMS outage".into()))
+        } else {
+            self.inner.unwrap(blob, aad).await
+        };
+        self.unwrap_attempted.notify_waiters();
+        res
+    }
+}
+
+#[tokio::test]
+async fn init_notifies_seal_metadata_changed_only_after_bootstrap_rows() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let audit = Arc::new(FaultableAuditSink::new());
+    let (recording, _tx) = SyncTestStorage::new(inner);
+    let storage = Arc::new(recording.with_audit_check(audit.clone()));
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "init-order-key", 0x31));
+    let seal = Arc::new(AutoSeal::new_uninitialized(Some(
+        wrapper as Arc<dyn RootKeyWrapper>,
+    )));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-init-order".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal,
+        Arc::new(CipherRegistry::new_default()),
+        audit,
+        Arc::new(MockClock::new(start_time())),
+    );
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    assert!(init.auto_unseal_warning.is_none());
+    assert_eq!(
+        storage.calls(),
+        vec![
+            "save_seal_metadata",
+            "create_namespace",
+            "create_policy",
+            "create_token",
+            "notify_seal_metadata_changed",
+        ]
+    );
+    assert!(storage.sys_init_seen_on_notify.load(Ordering::SeqCst));
+
+    // A notification failure must never fail init() or lose credentials.
+    let inner2 = Arc::new(InMemoryStorage::new());
+    let (recording2, _tx2) = SyncTestStorage::new(inner2);
+    recording2.fail_notify.store(true, Ordering::SeqCst);
+    let storage2 = Arc::new(recording2);
+    let service2 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-init-notify-fail".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage2.clone(),
+        Arc::new(ShamirSeal::new_uninitialized()),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    let init2 = service2
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    assert_eq!(init2.shares.len(), 3);
+    assert!(!init2.bootstrap_token.as_bytes().is_empty());
+    assert_eq!(
+        storage2.calls().last().copied(),
+        Some("notify_seal_metadata_changed")
+    );
+}
+
+#[tokio::test]
+async fn sync_seal_metadata_uninitialized_auto_joins_and_retries_without_blocking_listener() {
+    let shared_inner = Arc::new(InMemoryStorage::new());
+    let init_wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "auto-join-key", 0x42));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        shared_inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            init_wrapper as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+
+    // Hide metadata during initial subscribe so auto-join is triggered specifically by
+    // InvalidationEvent::SealMetadataChanged.
+    let (peer_storage, tx) = SyncTestStorage::new(shared_inner.clone());
+    peer_storage.hide_metadata.store(true, Ordering::SeqCst);
+    let peer_storage = Arc::new(peer_storage);
+    let flaky = Arc::new(FlakyAutoJoinWrapper::new(
+        "mock_kms",
+        "auto-join-key",
+        0x42,
+        1,
+    ));
+    let peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            auto_unseal_startup_retries: 2,
+            auto_unseal_retry_delay_secs: 1,
+            ..ServiceConfig::default()
+        },
+        peer_storage.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            flaky.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+
+    // Pre-populate a cached KeySpec so we can prove KeySpecChanged invalidates while retry sleeps.
+    let ns_id = Uuid::now_v7();
+    let spec_id = Uuid::now_v7();
+    let cached_spec = KeySpec {
+        id: spec_id,
+        namespace_id: ns_id,
+        name: "live-cache-check".into(),
+        algorithm: CipherAlgorithm::HkdfAes256Gcm,
+        algorithm_params: vault_core::AlgorithmParams::None,
+        current_version: 1,
+        min_decryption_version: 1,
+        allowed_ops: KeyUsageFlags::ALL,
+        require_aad: false,
+        max_payload_bytes: 65_536,
+        rotation_policy: RotationPolicy::default(),
+        state: KeyState::Active,
+        created_at: start_time(),
+        updated_at: start_time(),
+    };
+    peer.cache().insert_key_spec(cached_spec);
+    assert!(peer.cache().get_key_spec_by_id(spec_id).is_some());
+
+    let bg = peer.start_background_tasks();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(peer.seal_status().await.state, SealState::Uninitialized);
+
+    let notified = flaky.unwrap_attempted.notified();
+    peer_storage.hide_metadata.store(false, Ordering::SeqCst);
+    tx.send(InvalidationEvent::SealMetadataChanged).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+        .await
+        .expect("attempt 1 must fire on SealMetadataChanged");
+    assert_eq!(flaky.attempts(), 1);
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+
+    // Send KeySpecChanged during the 1s retry sleep; listener must process it immediately.
+    tx.send(InvalidationEvent::KeySpecChanged {
+        namespace_id: ns_id,
+        key_spec_id: spec_id,
+    })
+    .unwrap();
+    let cache_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+    while peer.cache().get_key_spec_by_id(spec_id).is_some() {
+        assert!(
+            tokio::time::Instant::now() < cache_deadline,
+            "KeySpecChanged was blocked by auto-join retry sleep"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Retry attempt 2 completes and auto-joins the peer cleanly.
+    let unseal_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while peer.seal_status().await.state != SealState::Unsealed {
+        assert!(
+            tokio::time::Instant::now() < unseal_deadline,
+            "peer did not auto-unseal on retry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(flaky.attempts(), 2);
+    assert!(peer.audit_pubkey().await.is_some());
+
+    peer.shutdown_background_tasks();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bg).await;
+}
+
+#[tokio::test]
+async fn sync_seal_metadata_after_manual_seal_stays_sealed() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper0 = Arc::new(MockRootKeyWrapper::new("mock_kms", "manual-seal-key", 0x53));
+    let clock = Arc::new(MockClock::new(start_time()));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper0 as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock.clone(),
+    );
+    let init = node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = Principal {
+        id: "admin-op".into(),
+        auth_method: AuthMethod::Mtls,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec!["admin".into()],
+        namespace_scope: None,
+        direct_policy_ids: vec![init.system_admin_policy_id],
+    };
+    let (peer_storage, tx) = SyncTestStorage::new(inner.clone());
+    let peer_wrapper = Arc::new(FlakyAutoJoinWrapper::new(
+        "mock_kms",
+        "manual-seal-key",
+        0x53,
+        0,
+    ));
+    let peer_meta = inner.get_seal_metadata().await.unwrap().unwrap();
+    let peer_seal = Arc::new(AutoSeal::new_sealed(
+        peer_meta,
+        Some(peer_wrapper.clone() as Arc<dyn RootKeyWrapper>),
+    ));
+    let peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            auto_unseal_startup_retries: 2,
+            auto_unseal_retry_delay_secs: 1,
+            ..ServiceConfig::default()
+        },
+        Arc::new(peer_storage),
+        peer_seal,
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock,
+    );
+    peer.auto_unseal().await.unwrap();
+    assert_eq!(peer.seal_status().await.state, SealState::Unsealed);
+    assert_eq!(peer_wrapper.attempts(), 1);
+
+    peer.seal(&ctx(admin.clone(), "r-manual-seal"))
+        .await
+        .unwrap();
+    assert_eq!(peer.manual_seal_count(), 1);
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+
+    // Peer rekey advances generation in storage to 2.
+    let rekey = node0
+        .rekey_init(
+            &ctx(admin.clone(), "r-rk-init"),
+            RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    node0
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rekey.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    node0
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rekey.nonce,
+            share: init.shares[1].clone(),
+        })
+        .await
+        .unwrap();
+
+    let bg = peer.start_background_tasks();
+    tx.send(InvalidationEvent::SealMetadataChanged).unwrap();
+    tx.send(InvalidationEvent::FullFlush).unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while peer.seal_status().await.generation != 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Sealed peer did not refresh metadata generation"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+    assert_eq!(peer_wrapper.attempts(), 1);
+
+    peer.shutdown_background_tasks();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bg).await;
+}
+
+#[tokio::test]
+async fn manual_seal_cancels_in_flight_auto_join_retry_task() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper0 = Arc::new(MockRootKeyWrapper::new("mock_kms", "cancel-join-key", 0x64));
+    let clock = Arc::new(MockClock::new(start_time()));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper0 as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock.clone(),
+    );
+    let init = node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = Principal {
+        id: "admin-op".into(),
+        auth_method: AuthMethod::Mtls,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec!["admin".into()],
+        namespace_scope: None,
+        direct_policy_ids: vec![init.system_admin_policy_id],
+    };
+
+    let flaky = Arc::new(FlakyAutoJoinWrapper::new(
+        "mock_kms",
+        "cancel-join-key",
+        0x64,
+        1,
+    ));
+    let peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            auto_unseal_startup_retries: 2,
+            auto_unseal_retry_delay_secs: 1,
+            ..ServiceConfig::default()
+        },
+        inner,
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            flaky.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock,
+    );
+
+    let notified = flaky.unwrap_attempted.notified();
+    peer.sync_seal_metadata_from_storage().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), notified)
+        .await
+        .expect("auto-join attempt 1 must run");
+    assert_eq!(flaky.attempts(), 1);
+
+    // Operator calls manual seal during the 1s retry sleep.
+    peer.seal(&ctx(admin, "r-cancel-auto-join")).await.unwrap();
+    assert_eq!(peer.manual_seal_count(), 1);
+
+    // Wait past the 1s retry delay; wrapper must NOT be called again and peer stays Sealed.
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+    assert_eq!(flaky.attempts(), 1);
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+}
+
+#[tokio::test]
+async fn sync_seal_metadata_on_initial_subscribe_closes_boot_init_race() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "boot-race-key", 0x75));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+
+    // InMemoryStorage::subscribe_invalidations returns stream::pending() — zero notifications.
+    let peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            auto_unseal_startup_retries: 2,
+            auto_unseal_retry_delay_secs: 0,
+            ..ServiceConfig::default()
+        },
+        inner,
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    assert_eq!(peer.seal_status().await.state, SealState::Uninitialized);
+
+    let bg = peer.start_background_tasks();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while peer.seal_status().await.state != SealState::Unsealed {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer did not auto-join on initial subscribe sync"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(peer.audit_pubkey().await.is_some());
+
+    peer.shutdown_background_tasks();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bg).await;
+}
+
+#[tokio::test]
+async fn sync_seal_metadata_updates_unsealed_peer_after_rekey_and_migrate() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "peer-rekey-key", 0x86));
+    let clock = Arc::new(MockClock::new(start_time()));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock.clone(),
+    );
+    let init = node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = Principal {
+        id: "admin-op".into(),
+        auth_method: AuthMethod::Mtls,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec!["admin".into()],
+        namespace_scope: None,
+        direct_policy_ids: vec![init.system_admin_policy_id],
+    };
+
+    let meta = inner.get_seal_metadata().await.unwrap().unwrap();
+    let node1 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_sealed(
+            meta,
+            Some(wrapper as Arc<dyn RootKeyWrapper>),
+        )),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock,
+    );
+    node1.auto_unseal().await.unwrap();
+    assert_eq!(node1.seal_status().await.generation, 1);
+    assert_eq!(node1.seal_status().await.seal_type, "mock_kms");
+
+    // Rekey on node-0 (gen 1 -> 2).
+    let rk = node0
+        .rekey_init(
+            &ctx(admin.clone(), "r-rk-init"),
+            RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    node0
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rk.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    let rk_done = node0
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rk.nonce,
+            share: init.shares[1].clone(),
+        })
+        .await
+        .unwrap();
+    let shares_v2 = rk_done.shares.unwrap();
+
+    node1.sync_seal_metadata_from_storage().await.unwrap();
+    let s1 = node1.seal_status().await;
+    assert_eq!(s1.state, SealState::Unsealed);
+    assert_eq!(s1.generation, 2);
+    assert_eq!(s1.seal_type, "mock_kms");
+
+    // Migrate to shamir (gen 2 -> 3).
+    node0
+        .migrate_seal(
+            &ctx(admin.clone(), "r-mig-shamir"),
+            SealMigrationTarget::Shamir,
+            shares_v2[..2].to_vec(),
+        )
+        .await
+        .unwrap();
+    node1.sync_seal_metadata_from_storage().await.unwrap();
+    let s2 = node1.seal_status().await;
+    assert_eq!(s2.state, SealState::Unsealed);
+    assert_eq!(s2.generation, 3);
+    assert_eq!(s2.seal_type, "shamir");
+
+    // Migrate back to auto (gen 3 -> 4).
+    node0
+        .migrate_seal(
+            &ctx(admin, "r-mig-auto"),
+            SealMigrationTarget::Auto,
+            shares_v2[..2].to_vec(),
+        )
+        .await
+        .unwrap();
+    node1.sync_seal_metadata_from_storage().await.unwrap();
+    let s3 = node1.seal_status().await;
+    assert_eq!(s3.state, SealState::Unsealed);
+    assert_eq!(s3.generation, 4);
+    assert_eq!(s3.seal_type, "mock_kms");
+}
+
+#[tokio::test]
+async fn sync_seal_metadata_config_shamir_mismatch_logs_and_stays_sealed() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "mismatch-key", 0x97));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+
+    // Shamir-configured node (no wrapper) receives mock_kms metadata.
+    let (peer_storage, tx) = SyncTestStorage::new(inner);
+    let shamir_peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-shamir".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        Arc::new(peer_storage),
+        Arc::new(AutoSeal::new_uninitialized(None)),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+
+    let bg = shamir_peer.start_background_tasks();
+    tx.send(InvalidationEvent::SealMetadataChanged).unwrap();
+    tx.send(InvalidationEvent::FullFlush).unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while shamir_peer.seal_status().await.state != SealState::Sealed {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shamir peer did not transition Uninitialized -> Sealed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let status = shamir_peer.seal_status().await;
+    assert_eq!(status.state, SealState::Sealed);
+    assert!(status.auto_unseal_enabled);
+    assert_eq!(status.seal_type, "mock_kms");
+    shamir_peer.sync_seal_metadata_from_storage().await.unwrap();
+    assert_eq!(shamir_peer.seal_status().await.state, SealState::Sealed);
+
+    shamir_peer.shutdown_background_tasks();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bg).await;
+}
+
+#[test]
+fn service_config_validates_auto_unseal_retry_bounds() {
+    let mut cfg = ServiceConfig::default();
+    assert_eq!(cfg.auto_unseal_startup_retries, 3);
+    assert_eq!(cfg.auto_unseal_retry_delay_secs, 2);
+    assert!(cfg.validate().is_ok());
+
+    cfg.auto_unseal_startup_retries = 20;
+    cfg.auto_unseal_retry_delay_secs = 3_600;
+    assert!(cfg.validate().is_ok());
+
+    cfg.auto_unseal_startup_retries = 21;
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidInput(_))));
+
+    cfg.auto_unseal_startup_retries = 3;
+    cfg.auto_unseal_retry_delay_secs = 3_601;
+    assert!(matches!(cfg.validate(), Err(CoreError::InvalidInput(_))));
+}
