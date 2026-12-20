@@ -1,0 +1,77 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --tc-bg: #0b0f14;
+  --tc-surface: #121821;
+  --tc-surface-elevated: #192230;
+  --tc-surface-hover: #202b3c;
+  --tc-border: #253244;
+  --tc-border-strong: #34465f;
+  --tc-text: #e6edf5;
+  --tc-text-muted: #93a4b8;
+  --tc-text-subtle: #68798e;
+  --tc-accent: #38bdf8;
+  --tc-accent-hover: #7dd3fc;
+  --tc-accent-muted: rgba(56, 189, 248, 0.14);
+  --tc-success: #34d399;
+  --tc-success-muted: rgba(52, 211, 153, 0.14);
+  --tc-warning: #fbbf24;
+  --tc-warning-muted: rgba(251, 191, 36, 0.14);
+  --tc-danger: #f87171;
+  --tc-danger-hover: #fca5a5;
+  --tc-danger-muted: rgba(248, 113, 113, 0.14);
+  --tc-info: #818cf8;
+  --tc-info-muted: rgba(129, 140, 248, 0.14);
+  --tc-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --tc-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --tc-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --tc-bg: #f4f7fa;
+  --tc-surface: #ffffff;
+  --tc-surface-elevated: #f8fafc;
+  --tc-surface-hover: #eef2f6;
+  --tc-border: #d7e0ea;
+  --tc-border-strong: #b6c4d5;
+  --tc-text: #0f172a;
+  --tc-text-muted: #475569;
+  --tc-text-subtle: #64748b;
+  --tc-accent: #0284c7;
+  --tc-accent-hover: #0369a1;
+  --tc-accent-muted: rgba(2, 132, 199, 0.1);
+  --tc-success: #059669;
+  --tc-success-muted: rgba(5, 150, 105, 0.1);
+  --tc-warning: #b45309;
+  --tc-warning-muted: rgba(180, 83, 9, 0.1);
+  --tc-danger: #dc2626;
+  --tc-danger-hover: #b91c1c;
+  --tc-danger-muted: rgba(220, 38, 38, 0.1);
+  --tc-info: #4f46e5;
+  --tc-info-muted: rgba(79, 70, 229, 0.1);
+  --tc-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--tc-bg);
+    color: var(--tc-text);
+    font-family: var(--tc-font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--tc-font-mono);
+  }
+}
