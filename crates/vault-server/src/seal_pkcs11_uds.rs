@@ -334,7 +334,7 @@ impl RootKeyWrapper for Pkcs11UdsWrapper {
         let key_id = resp
             .key_id
             .as_deref()
-            .filter(|k| !k.trim().is_empty() && self.is_allowed_key_id(k))
+            .filter(|k| *k == self.key_id)
             .ok_or_else(|| {
                 CoreError::CryptoError("pkcs11_uds wrap returned unexpected key_id".into())
             })?
@@ -630,6 +630,92 @@ mod tests {
             let rk = SecretBytes::from_slice(&[0x77u8; ROOT_KEY_LEN]);
             let err = wrapper.wrap(&rk, b"aad").await.unwrap_err().to_string();
             assert!(err.contains("parent directory"), "unexpected error: {err}");
+        }
+
+        #[tokio::test]
+        async fn wrap_rejects_previous_or_unexpected_key_id_and_unwrap_rejects_wrong_type() {
+            let dir = TempSocketDir::new(0o700);
+            let sock = dir.0.join("pkcs11.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let server = tokio::spawn(async move {
+                for returned_key in ["hsm-v1", "unexpected-key"] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = serde_json::json!({
+                        "ok": true,
+                        "ciphertext_b64": STANDARD.encode(b"ct"),
+                        "key_id": returned_key,
+                        "mechanism": "aes-gcm"
+                    });
+                    let mut out = serde_json::to_vec(&resp).unwrap();
+                    out.push(b'\n');
+                    let _ = stream.write_all(&out).await;
+                }
+            });
+
+            let wrapper = Pkcs11UdsWrapper::new(&cfg_for(sock)).unwrap();
+            let rk = SecretBytes::from_slice(&[0x88u8; ROOT_KEY_LEN]);
+
+            assert!(matches!(
+                wrapper.wrap(&rk, b"aad").await,
+                Err(CoreError::CryptoError(_))
+            ));
+            assert!(matches!(
+                wrapper.wrap(&rk, b"aad").await,
+                Err(CoreError::CryptoError(_))
+            ));
+
+            let wrong_type = WrappedKeyBlob {
+                seal_type: "http_kms".into(),
+                key_id: "hsm-v2".into(),
+                mechanism: "aes-gcm".into(),
+                ciphertext: vec![1, 2, 3],
+            };
+            assert!(matches!(
+                wrapper.unwrap(&wrong_type, b"aad").await,
+                Err(CoreError::CryptoError(_))
+            ));
+
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn rejects_regular_file_and_eof_before_newline() {
+            let dir = TempSocketDir::new(0o700);
+            let regular = dir.0.join("not-a-socket");
+            std::fs::write(&regular, b"hello").unwrap();
+            std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let rk = SecretBytes::from_slice(&[0x99u8; ROOT_KEY_LEN]);
+            let file_wrapper = Pkcs11UdsWrapper::new(&cfg_for(regular)).unwrap();
+            let err_file = file_wrapper.wrap(&rk, b"aad").await.unwrap_err().to_string();
+            assert!(
+                err_file.contains("Unix domain socket"),
+                "unexpected error: {err_file}"
+            );
+
+            let sock = dir.0.join("eof.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(br#"{"ok":true}"#).await;
+                // Close without trailing '\n'.
+            });
+
+            let eof_wrapper = Pkcs11UdsWrapper::new(&cfg_for(sock)).unwrap();
+            let err_eof = eof_wrapper.wrap(&rk, b"aad").await.unwrap_err().to_string();
+            assert!(
+                err_eof.contains("closed connection"),
+                "unexpected error: {err_eof}"
+            );
+
+            server.abort();
         }
     }
 }

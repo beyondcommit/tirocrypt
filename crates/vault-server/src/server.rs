@@ -587,10 +587,27 @@ async fn attempt_startup_auto_unseal(
     service: &VaultService,
     retries: u32,
     retry_delay: Duration,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> bool {
     let total_attempts = retries.saturating_add(1);
     for attempt in 1..=total_attempts {
-        match service.auto_unseal().await {
+        if *shutdown_rx.borrow() {
+            tracing::info!("startup auto-unseal cancelled by shutdown signal");
+            return false;
+        }
+        if service.health().await.seal_state != vault_core::SealState::Sealed {
+            return true;
+        }
+
+        let outcome = tokio::select! {
+            res = service.auto_unseal() => res,
+            _ = wait_for_watch_shutdown(shutdown_rx.clone()) => {
+                tracing::info!("startup auto-unseal cancelled by shutdown signal");
+                return false;
+            }
+        };
+
+        match outcome {
             Ok(status) => {
                 tracing::info!(
                     seal_type = %status.seal_type,
@@ -601,6 +618,9 @@ async fn attempt_startup_auto_unseal(
                 return true;
             }
             Err(err) => {
+                if service.health().await.seal_state == vault_core::SealState::Unsealed {
+                    return true;
+                }
                 if attempt < total_attempts {
                     tracing::warn!(
                         attempt,
@@ -610,7 +630,13 @@ async fn attempt_startup_auto_unseal(
                         "startup auto-unseal attempt failed; retrying"
                     );
                     if !retry_delay.is_zero() {
-                        tokio::time::sleep(retry_delay).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(retry_delay) => {}
+                            _ = wait_for_watch_shutdown(shutdown_rx.clone()) => {
+                                tracing::info!("startup auto-unseal cancelled by shutdown signal");
+                                return false;
+                            }
+                        }
                     }
                 } else {
                     tracing::error!(
@@ -712,15 +738,6 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -
         None
     };
 
-    if should_auto_unseal {
-        let _ = attempt_startup_auto_unseal(
-            &service,
-            cfg.seal.startup_retries,
-            Duration::from_secs(cfg.seal.startup_retry_delay_secs),
-        )
-        .await;
-    }
-
     let authenticator = wire_authenticator(&cfg, storage, seal, clock);
 
     let bg_handle = service.start_background_tasks();
@@ -768,10 +785,24 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -
     )?;
     let (metrics_addr, mut metrics_task) = match dedicated_metrics_addr {
         Some(addr) => {
-            let (bound, task) = spawn_metrics_server(service.clone(), addr, shutdown_rx)?;
+            let (bound, task) = spawn_metrics_server(service.clone(), addr, shutdown_rx.clone())?;
             (Some(bound), Some(task))
         }
         None => (None, None),
+    };
+
+    // Run startup auto-unseal after binding listeners so health probes, Shamir recovery,
+    // and SIGTERM remain responsive during an external KMS/HSM outage.
+    let mut startup_unseal_task = if should_auto_unseal {
+        let svc = service.clone();
+        let retries = cfg.seal.startup_retries;
+        let delay = Duration::from_secs(cfg.seal.startup_retry_delay_secs);
+        let rx = shutdown_rx;
+        Some(tokio::spawn(async move {
+            let _ = attempt_startup_auto_unseal(&svc, retries, delay, rx).await;
+        }))
+    } else {
+        None
     };
 
     if let Some(secret) = dev_token {
@@ -862,6 +893,15 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -
     }
 
     let _ = shutdown_tx.send(true);
+    if let Some(task) = startup_unseal_task.take() {
+        let abort_handle = task.abort_handle();
+        if tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, task)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
+        }
+    }
     let seal_resp = service.system_seal_on_shutdown().await;
     if let Some(warning) = seal_resp.audit_warning {
         tracing::warn!(warning = %warning, "shutdown seal completed with audit warning");
@@ -1176,7 +1216,10 @@ mod tests {
             audit.clone(),
             clock.clone(),
         );
-        assert!(!attempt_startup_auto_unseal(&svc_down, 2, Duration::ZERO).await);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        assert!(
+            !attempt_startup_auto_unseal(&svc_down, 2, Duration::ZERO, shutdown_rx.clone()).await
+        );
         assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             svc_down.health().await.seal_state,
@@ -1190,20 +1233,49 @@ mod tests {
         wrapper
             .fail_unwraps
             .store(2, std::sync::atomic::Ordering::SeqCst);
-        let sealed_recover = Arc::new(AutoSeal::new_sealed(meta, Some(wrapper.clone())));
+        let sealed_recover = Arc::new(AutoSeal::new_sealed(meta.clone(), Some(wrapper.clone())));
         let svc_recover = VaultService::new(
             ServerConfig::default().to_service_config(),
-            storage,
+            storage.clone(),
             sealed_recover,
             Arc::new(CipherRegistry::new_default()),
-            audit,
-            clock,
+            audit.clone(),
+            clock.clone(),
         );
-        assert!(attempt_startup_auto_unseal(&svc_recover, 2, Duration::ZERO).await);
+        assert!(attempt_startup_auto_unseal(&svc_recover, 2, Duration::ZERO, shutdown_rx).await);
         assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             svc_recover.health().await.seal_state,
             vault_core::SealState::Unsealed
         );
+
+        // Case 3: Shutdown signal cancels retry delay promptly.
+        wrapper
+            .attempts
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        wrapper
+            .fail_unwraps
+            .store(10, std::sync::atomic::Ordering::SeqCst);
+        let sealed_cancel = Arc::new(AutoSeal::new_sealed(meta, Some(wrapper.clone())));
+        let svc_cancel = VaultService::new(
+            ServerConfig::default().to_service_config(),
+            storage,
+            sealed_cancel,
+            Arc::new(CipherRegistry::new_default()),
+            audit,
+            clock,
+        );
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let cancel_task = tokio::spawn(async move {
+            attempt_startup_auto_unseal(&svc_cancel, 5, Duration::from_secs(60), cancel_rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_tx.send(true).unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), cancel_task)
+            .await
+            .expect("startup auto-unseal did not cancel promptly")
+            .unwrap();
+        assert!(!res);
+        assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

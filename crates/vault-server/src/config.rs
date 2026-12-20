@@ -18,10 +18,11 @@ use vault_service::{
 };
 use zeroize::Zeroizing;
 
-use crate::seal_http::{is_valid_path_segment, validate_endpoint};
+use crate::seal_http::{is_valid_path_segment, normalize_optional_path, validate_endpoint};
 use crate::seal_pkcs11_uds::validate_pkcs11_key_id;
 
 pub const DEFAULT_SEAL_STARTUP_RETRIES: u32 = 3;
+pub const MAX_SEAL_STARTUP_RETRIES: u32 = 20;
 pub const DEFAULT_SEAL_STARTUP_RETRY_DELAY_SECS: u64 = 2;
 pub const DEFAULT_SEAL_TIMEOUT_SECS: u64 = 10;
 pub const MAX_SEAL_TIMEOUT_SECS: u64 = 60;
@@ -840,6 +841,11 @@ impl ServerConfig {
     }
 
     fn validate_seal_config(&self) -> Result<(), String> {
+        if self.seal.startup_retries > MAX_SEAL_STARTUP_RETRIES {
+            return Err(format!(
+                "seal.startup_retries must be <= {MAX_SEAL_STARTUP_RETRIES}"
+            ));
+        }
         if self.seal.startup_retry_delay_secs > 3600 {
             return Err("seal.startup_retry_delay_secs must be <= 3600".into());
         }
@@ -862,9 +868,7 @@ impl ServerConfig {
                         );
                     }
                 }
-                if (http.profile == HttpKmsProfile::Transit || !http.mount.is_empty())
-                    && !is_valid_path_segment(&http.mount)
-                {
+                if http.profile == HttpKmsProfile::Transit && !is_valid_path_segment(&http.mount) {
                     return Err(
                         "seal.http_kms.mount must match ^[a-zA-Z0-9._-]+$ without '..'".into(),
                     );
@@ -877,27 +881,17 @@ impl ServerConfig {
                         );
                     }
                 }
-                if let Some(tok_file) = &http.token_file {
-                    if tok_file.as_os_str().is_empty() {
-                        return Err("seal.http_kms.token_file must not be empty".into());
-                    }
-                }
-                match (&http.client_cert_path, &http.client_key_path) {
-                    (Some(cert), Some(key)) => {
-                        if cert.as_os_str().is_empty() || key.as_os_str().is_empty() {
-                            return Err(
-                                "seal.http_kms.client_cert_path and client_key_path must not be empty"
-                                    .into(),
-                            );
-                        }
-                    }
+                match (
+                    normalize_optional_path(http.client_cert_path.as_deref()),
+                    normalize_optional_path(http.client_key_path.as_deref()),
+                ) {
+                    (Some(_), Some(_)) | (None, None) => {}
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(
                             "seal.http_kms.client_cert_path and client_key_path must both be set together"
                                 .into(),
                         );
                     }
-                    (None, None) => {}
                 }
                 if http.timeout_secs == 0 || http.timeout_secs > MAX_SEAL_TIMEOUT_SECS {
                     return Err(format!(
@@ -1208,5 +1202,34 @@ timeout_secs = 15
 
         p11_cfg.seal.pkcs11_uds.socket_path = Some(PathBuf::from("relative/pkcs11.sock"));
         assert!(p11_cfg.validate(true).is_err());
+
+        // Empty/whitespace-only optional paths in TOML are treated as unset.
+        let empty_paths_toml = r#"
+[seal]
+type = "http_kms"
+startup_retries = 20
+
+[seal.http_kms]
+profile = "generic"
+endpoint = "https://kms.internal:8443"
+key_id = "root-v2"
+mount = ""
+token_file = "   "
+ca_cert_path = ""
+client_cert_path = ""
+client_key_path = "   "
+"#;
+        let mut empty_paths_cfg = ServerConfig::from_toml_str(empty_paths_toml).unwrap();
+        assert!(empty_paths_cfg.validate(true).is_ok());
+
+        // startup_retries above cap rejected.
+        empty_paths_cfg.seal.startup_retries = MAX_SEAL_STARTUP_RETRIES + 1;
+        assert!(empty_paths_cfg.validate(true).is_err());
+        empty_paths_cfg.seal.startup_retries = 0;
+
+        // Unpaired non-empty cert with whitespace-only key still rejected.
+        empty_paths_cfg.seal.http_kms.client_cert_path =
+            Some(PathBuf::from("/etc/ssl/client.crt"));
+        assert!(empty_paths_cfg.validate(true).is_err());
     }
 }

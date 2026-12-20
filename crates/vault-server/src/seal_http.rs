@@ -74,6 +74,11 @@ pub(crate) fn validate_endpoint(endpoint: &str, allow_insecure_http: bool) -> Re
     Ok((parsed.as_str().trim_end_matches('/').to_string(), is_http))
 }
 
+/// Normalizes optional filesystem paths by treating empty or whitespace-only values as unset.
+pub(crate) fn normalize_optional_path(path: Option<&std::path::Path>) -> Option<&std::path::Path> {
+    path.filter(|p| !p.as_os_str().is_empty() && p.to_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
 fn read_file_bytes(path: &std::path::Path, label: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path)
         .map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))
@@ -226,28 +231,29 @@ impl HttpKmsWrapper {
             .redirect(Policy::none())
             .timeout(Duration::from_secs(cfg.timeout_secs));
 
-        if let Some(ca_path) = &cfg.ca_cert_path {
-            if !ca_path.as_os_str().is_empty() {
-                let ca_pem = read_file_bytes(ca_path, "seal.http_kms.ca_cert_path")?;
-                let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|e| {
-                    format!(
-                        "failed to parse seal.http_kms.ca_cert_path '{}': {e}",
-                        ca_path.display()
-                    )
-                })?;
-                if certs.is_empty() {
-                    return Err(format!(
-                        "no certificates found in seal.http_kms.ca_cert_path '{}'",
-                        ca_path.display()
-                    ));
-                }
-                for cert in certs {
-                    builder = builder.add_root_certificate(cert);
-                }
+        if let Some(ca_path) = normalize_optional_path(cfg.ca_cert_path.as_deref()) {
+            let ca_pem = read_file_bytes(ca_path, "seal.http_kms.ca_cert_path")?;
+            let certs = Certificate::from_pem_bundle(&ca_pem).map_err(|e| {
+                format!(
+                    "failed to parse seal.http_kms.ca_cert_path '{}': {e}",
+                    ca_path.display()
+                )
+            })?;
+            if certs.is_empty() {
+                return Err(format!(
+                    "no certificates found in seal.http_kms.ca_cert_path '{}'",
+                    ca_path.display()
+                ));
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
             }
         }
 
-        match (&cfg.client_cert_path, &cfg.client_key_path) {
+        match (
+            normalize_optional_path(cfg.client_cert_path.as_deref()),
+            normalize_optional_path(cfg.client_key_path.as_deref()),
+        ) {
             (Some(cert_path), Some(key_path)) => {
                 let mut combined =
                     Zeroizing::new(read_file_bytes(cert_path, "seal.http_kms.client_cert_path")?);
@@ -275,10 +281,8 @@ impl HttpKmsWrapper {
             .build()
             .map_err(|e| format!("failed to construct http_kms HTTP client: {e}"))?;
 
-        let token_file = cfg
-            .token_file
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty());
+        let token_file =
+            normalize_optional_path(cfg.token_file.as_deref()).map(std::path::Path::to_path_buf);
         let static_token = cfg
             .token
             .as_ref()
@@ -304,11 +308,12 @@ impl HttpKmsWrapper {
 
     async fn load_token(&self) -> Result<Option<Zeroizing<String>>, CoreError> {
         if let Some(path) = self.token_file.clone() {
-            let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
-                .await
-                .map_err(|_| CoreError::Internal("failed to read http_kms token file".into()))?
-                .map_err(|_| CoreError::Internal("failed to read http_kms token file".into()))?;
-            let raw = Zeroizing::new(raw);
+            let raw = tokio::task::spawn_blocking(move || {
+                std::fs::read_to_string(path).map(Zeroizing::new)
+            })
+            .await
+            .map_err(|_| CoreError::Internal("failed to read http_kms token file".into()))?
+            .map_err(|_| CoreError::Internal("failed to read http_kms token file".into()))?;
             let trimmed = Zeroizing::new(raw.trim().to_string());
             if trimmed.is_empty() {
                 return Err(CoreError::Internal("http_kms token file is empty".into()));
@@ -470,8 +475,7 @@ impl RootKeyWrapper for HttpKmsWrapper {
                 let parsed: GenericWrapResponse = serde_json::from_slice(&resp_bytes).map_err(
                     |_| CoreError::CryptoError("http_kms wrap returned invalid JSON".into()),
                 )?;
-                if !is_valid_path_segment(&parsed.key_id) || !self.is_allowed_key_id(&parsed.key_id)
-                {
+                if parsed.key_id != self.key_id {
                     return Err(CoreError::CryptoError(
                         "http_kms wrap returned unexpected key_id".into(),
                     ));
@@ -893,5 +897,148 @@ mod tests {
         assert!(!err_500.contains("INTERNAL_LEAK_SECRET_VALUE"));
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn generic_wrap_rejects_previous_or_unexpected_key_id() {
+        let router = Router::new().route(
+            "/wrap",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let returned_key = match body["key_id"].as_str() {
+                    Some("active-prev") => "root-v1",
+                    _ => "unexpected-key",
+                };
+                Json(serde_json::json!({
+                    "ciphertext_b64": STANDARD.encode(b"ct"),
+                    "key_id": returned_key,
+                }))
+            }),
+        );
+
+        let (endpoint, handle) = spawn_mock_server(router).await;
+        let rk = SecretBytes::from_slice(&[0x22u8; ROOT_KEY_LEN]);
+
+        let mut cfg_prev = base_http_cfg(endpoint.clone(), HttpKmsProfile::Generic);
+        cfg_prev.key_id = "active-prev".into();
+        let wrapper_prev = HttpKmsWrapper::new(&cfg_prev).unwrap();
+        assert!(matches!(
+            wrapper_prev.wrap(&rk, b"aad").await,
+            Err(CoreError::CryptoError(_))
+        ));
+
+        let mut cfg_other = base_http_cfg(endpoint, HttpKmsProfile::Generic);
+        cfg_other.key_id = "active-other".into();
+        let wrapper_other = HttpKmsWrapper::new(&cfg_other).unwrap();
+        assert!(matches!(
+            wrapper_other.wrap(&rk, b"aad").await,
+            Err(CoreError::CryptoError(_))
+        ));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn transit_previous_key_ids_allowlist_accepts_listed_and_rejects_unlisted() {
+        let router = Router::new().route(
+            "/v1/{mount}/decrypt/{key_id}",
+            post(
+                |AxumPath((mount, key_id)): AxumPath<(String, String)>,
+                 Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(mount, "transit");
+                    assert_eq!(key_id, "root-v1");
+                    let ct = body["ciphertext"].as_str().unwrap();
+                    let pt = ct.strip_prefix("vault:v1:").unwrap();
+                    Json(serde_json::json!({ "data": { "plaintext": pt } }))
+                },
+            ),
+        );
+
+        let (endpoint, handle) = spawn_mock_server(router).await;
+        let cfg = base_http_cfg(endpoint, HttpKmsProfile::Transit);
+        let wrapper = HttpKmsWrapper::new(&cfg).unwrap();
+        let rk = SecretBytes::from_slice(&[0x33u8; ROOT_KEY_LEN]);
+
+        let listed_blob = WrappedKeyBlob {
+            seal_type: "http_kms".into(),
+            key_id: "root-v1".into(),
+            mechanism: "vault-transit".into(),
+            ciphertext: format!("vault:v1:{}", STANDARD.encode(rk.as_bytes())).into_bytes(),
+        };
+        assert_eq!(wrapper.unwrap(&listed_blob, b"aad").await.unwrap(), rk);
+
+        let mut unlisted = listed_blob;
+        unlisted.key_id = "root-unlisted".into();
+        assert!(matches!(
+            wrapper.unwrap(&unlisted, b"aad").await,
+            Err(CoreError::CryptoError(_))
+        ));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_response_without_content_length_and_redirects_are_rejected() {
+        use tokio::io::AsyncWriteExt;
+
+        // Raw TCP responder emitting chunked transfer encoding (no Content-Length) > 64 KiB,
+        // plus a 302 redirect endpoint.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf)
+                        .await
+                        .unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.starts_with("POST /wrap ") {
+                        let header = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let chunk = vec![b'x'; 8 * 1024];
+                        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..9 {
+                            let _ = sock.write_all(chunk_hdr.as_bytes()).await;
+                            let _ = sock.write_all(&chunk).await;
+                            let _ = sock.write_all(b"\r\n").await;
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    } else if req.starts_with("POST /unwrap ") {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = base_http_cfg(format!("http://{addr}"), HttpKmsProfile::Generic);
+        let wrapper = HttpKmsWrapper::new(&cfg).unwrap();
+        let rk = SecretBytes::from_slice(&[0x44u8; ROOT_KEY_LEN]);
+
+        let err_chunked = wrapper.wrap(&rk, b"aad").await.unwrap_err().to_string();
+        assert!(
+            err_chunked.contains("exceeded"),
+            "unexpected error: {err_chunked}"
+        );
+
+        let blob = WrappedKeyBlob {
+            seal_type: "http_kms".into(),
+            key_id: "root-v2".into(),
+            mechanism: "http-generic".into(),
+            ciphertext: vec![1, 2, 3],
+        };
+        let err_redirect = wrapper.unwrap(&blob, b"aad").await.unwrap_err().to_string();
+        assert!(
+            err_redirect.contains("HTTP 302"),
+            "unexpected error: {err_redirect}"
+        );
+
+        server.abort();
     }
 }
