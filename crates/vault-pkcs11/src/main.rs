@@ -289,7 +289,7 @@ mod server {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
 
         loop {
-            tokio::select! {
+            let permit = tokio::select! {
                 _ = sigterm.recv() => {
                     info!("received SIGTERM; shutting down");
                     break;
@@ -298,12 +298,26 @@ mod server {
                     info!("received SIGINT; shutting down");
                     break;
                 }
+                res = Arc::clone(&semaphore).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => break,
+                },
+            };
+
+            tokio::select! {
+                _ = sigterm.recv() => {
+                    drop(permit);
+                    info!("received SIGTERM; shutting down");
+                    break;
+                }
+                _ = sigint.recv() => {
+                    drop(permit);
+                    info!("received SIGINT; shutting down");
+                    break;
+                }
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
-                            let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
-                                break;
-                            };
                             let backend_ref = Arc::clone(&backend);
                             tokio::spawn(async move {
                                 handle_connection(stream, backend_ref).await;
@@ -311,7 +325,9 @@ mod server {
                             });
                         }
                         Err(err) => {
+                            drop(permit);
                             error!(error = %err, "failed to accept Unix socket connection");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }

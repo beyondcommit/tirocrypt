@@ -80,13 +80,16 @@ def http_json(
 
 def wait_for_helper(sock_path: Path, proc: subprocess.Popen, expected_mech: str) -> None:
     deadline = monotonic() + 15
+    last_mode: str | None = None
     while monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(f"tirocrypt-pkcs11 exited early with code {proc.returncode}")
         if sock_path.exists():
             mode = stat.S_IMODE(os.lstat(sock_path).st_mode)
             if mode != 0o600:
-                raise RuntimeError(f"Expected socket mode 0600, got {oct(mode)}")
+                last_mode = oct(mode)
+                sleep(0.05)
+                continue
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(5)
                 client.connect(str(sock_path))
@@ -103,7 +106,8 @@ def wait_for_helper(sock_path: Path, proc: subprocess.Popen, expected_mech: str)
             assert resp["mechanism"] == expected_mech, f"unexpected mechanism: {resp}"
             return
         sleep(0.1)
-    raise RuntimeError(f"Timed out waiting for tirocrypt-pkcs11 socket {sock_path}")
+    detail = f" (last observed mode: {last_mode})" if last_mode is not None else ""
+    raise RuntimeError(f"Timed out waiting for tirocrypt-pkcs11 socket {sock_path}{detail}")
 
 
 def wait_for_daemon(base_url: str, proc: subprocess.Popen) -> dict:
@@ -182,10 +186,21 @@ enable_scheduler = false
     )
 
 
+def print_log_tail(label: str, path: Path, max_lines: int = 40) -> None:
+    if not path.exists():
+        return
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if lines:
+        print(f"--- {label} (last {min(len(lines), max_lines)} lines) ---")
+        print("\n".join(lines[-max_lines:]))
+
+
 def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mechanism: str) -> None:
     print(f"=== Testing mechanism: {mechanism} ===")
     tmpdir = Path(tempfile.mkdtemp(prefix=f"tc-softhsm-{mechanism}-"))
     os.chmod(tmpdir, 0o700)
+    helper_log = tmpdir / "helper.log"
+    daemon_log = tmpdir / "daemon.log"
     helper_proc = None
     daemon_proc = None
     try:
@@ -247,26 +262,27 @@ def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mecha
             stderr=subprocess.PIPE,
         )
 
-        helper_proc = subprocess.Popen(
-            [
-                helper_bin,
-                "--socket",
-                str(sock_path),
-                "--library",
-                softhsm_lib,
-                "--token-label",
-                token_label,
-                "--pin-file",
-                str(pin_file),
-                "--key-label",
-                KEY_LABEL,
-                "--mechanism",
-                mechanism,
-            ],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        with open(helper_log, "ab") as hf:
+            helper_proc = subprocess.Popen(
+                [
+                    helper_bin,
+                    "--socket",
+                    str(sock_path),
+                    "--library",
+                    softhsm_lib,
+                    "--token-label",
+                    token_label,
+                    "--pin-file",
+                    str(pin_file),
+                    "--key-label",
+                    KEY_LABEL,
+                    "--mechanism",
+                    mechanism,
+                ],
+                env=env,
+                stdout=hf,
+                stderr=hf,
+            )
         wait_for_helper(sock_path, helper_proc, mechanism)
 
         rest_port = free_port()
@@ -278,12 +294,13 @@ def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mecha
         write_daemon_config(cfg_path, rest_port, grpc_port, db_path, audit_path, sock_path)
 
         daemon_env = dict(os.environ, TIROCRYPT_CONFIG=str(cfg_path))
-        daemon_proc = subprocess.Popen(
-            [tirocryptd, "--insecure-allow-plaintext", "--config", str(cfg_path)],
-            env=daemon_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        with open(daemon_log, "ab") as df:
+            daemon_proc = subprocess.Popen(
+                [tirocryptd, "--insecure-allow-plaintext", "--config", str(cfg_path)],
+                env=daemon_env,
+                stdout=df,
+                stderr=df,
+            )
         status = wait_for_daemon(base_url, daemon_proc)
         assert status["state"] == "Uninitialized", status
 
@@ -320,12 +337,13 @@ def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mecha
 
         # 3. Restart daemon -> auto-unseals automatically and decrypts payload.
         stop_proc(daemon_proc)
-        daemon_proc = subprocess.Popen(
-            [tirocryptd, "--insecure-allow-plaintext", "--config", str(cfg_path)],
-            env=daemon_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        with open(daemon_log, "ab") as df:
+            daemon_proc = subprocess.Popen(
+                [tirocryptd, "--insecure-allow-plaintext", "--config", str(cfg_path)],
+                env=daemon_env,
+                stdout=df,
+                stderr=df,
+            )
         status = wait_for_daemon(base_url, daemon_proc)
         assert status["state"] == "Unsealed", status
         dec = http_json(
@@ -367,6 +385,18 @@ def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mecha
         new_shares = r2["shares"]
         assert len(new_shares) == 3
 
+        # Prove the rekeyed generation's auto-seal blob unwraps cleanly via SoftHSM2.
+        http_json("POST", f"{base_url}/v1/sys/seal", token=token)
+        retry_rekey = http_json("POST", f"{base_url}/v1/sys/unseal/auto")
+        assert retry_rekey["state"] == "Unsealed", retry_rekey
+        dec_rekey = http_json(
+            "POST",
+            f"{base_url}/v1/namespaces/default/keys/demo/decrypt",
+            body={"ciphertext": ct},
+            token=token,
+        )
+        assert dec_rekey["plaintext"] == pt_b64, "decrypt mismatch after rekey auto-unseal"
+
         # 7. Migrate pkcs11_uds -> shamir -> pkcs11_uds without re-encrypting DEKs.
         mig_shamir = http_json(
             "POST",
@@ -384,24 +414,30 @@ def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mecha
         )
         assert mig_auto["seal_type"] == "pkcs11_uds", mig_auto
         assert mig_auto["auto_unseal_enabled"] is True, mig_auto
+
+        # Prove the migrated generation's auto-seal blob unwraps cleanly via SoftHSM2.
+        http_json("POST", f"{base_url}/v1/sys/seal", token=token)
+        retry_mig = http_json("POST", f"{base_url}/v1/sys/unseal/auto")
+        assert retry_mig["state"] == "Unsealed", retry_mig
         dec2 = http_json(
             "POST",
             f"{base_url}/v1/namespaces/default/keys/demo/decrypt",
             body={"ciphertext": ct},
             token=token,
         )
-        assert dec2["plaintext"] == pt_b64, "decrypt mismatch after migration"
+        assert dec2["plaintext"] == pt_b64, "decrypt mismatch after migration auto-unseal"
 
         # 8. Stop helper, restart daemon -> fails closed to Sealed (does not crash-loop).
         stop_proc(daemon_proc)
         stop_proc(helper_proc)
         helper_proc = None
-        daemon_proc = subprocess.Popen(
-            [tirocryptd, "--insecure-allow-plaintext", "--config", str(cfg_path)],
-            env=daemon_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        with open(daemon_log, "ab") as df:
+            daemon_proc = subprocess.Popen(
+                [tirocryptd, "--insecure-allow-plaintext", "--config", str(cfg_path)],
+                env=daemon_env,
+                stdout=df,
+                stderr=df,
+            )
         status = wait_for_daemon(base_url, daemon_proc)
         assert status["state"] == "Sealed", f"expected fail-closed Sealed, got {status}"
         assert daemon_proc.poll() is None, "daemon crash-looped when helper was down"
@@ -418,6 +454,10 @@ def run_mechanism_test(tirocryptd: str, helper_bin: str, softhsm_lib: str, mecha
         assert dec3["plaintext"] == pt_b64, "decrypt mismatch after offline Shamir recovery"
 
         print(f"PASS: {mechanism}")
+    except Exception:
+        print_log_tail("tirocrypt-pkcs11", helper_log)
+        print_log_tail("tirocryptd", daemon_log)
+        raise
     finally:
         stop_proc(daemon_proc)
         stop_proc(helper_proc)

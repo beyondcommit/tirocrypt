@@ -172,7 +172,7 @@ timeout_secs = 10
 Vendor PKCS#11 C libraries (`.so`) never load into `tirocryptd`. Instead, the standalone `tirocrypt-pkcs11` binary (built from `crates/vault-pkcs11` and packaged separately in [Dockerfile.pkcs11](../Dockerfile.pkcs11) and `tirocrypt-pkcs11-linux-{arch}.tar.gz`) loads the PKCS#11 module in its own OS process and serves wrap/unwrap over a newline-delimited JSON Unix domain socket with a 64 KiB frame cap.
 
 - **Socket & UID requirements:** Both `tirocrypt-pkcs11` and `tirocryptd` must run as the **same non-root UID** (both container images default to `10001:10001`). The helper enforces a `0700` parent directory and `0600` socket file (refusing symlinks and regular files). Effective UID ownership checks read Linux `/proc/self/status`; symlink, socket-type, and strict `0700`/`0600` DAC permission checks apply on all Unix platforms.
-- **PIN hygiene:** Supply the token User PIN via `--pin-file <path>` (trims a single trailing `\r?\n`) or `TIROCRYPT_PKCS11_PIN` (zeroized in memory). There is intentionally no `--pin` CLI flag.
+- **PIN hygiene:** Supply the token User PIN via `--pin-file <path>` or `TIROCRYPT_PKCS11_PIN` (both trim a single trailing `\r?\n`). There is intentionally no `--pin` CLI flag. Only the loaded in-memory copy is zeroized; with `TIROCRYPT_PKCS11_PIN`, the OS process environment block persists until exit, so prefer `--pin-file` in production.
 - **Mechanisms:**
   - `--mechanism aes-gcm` (default, `CKM_AES_GCM`): envelope `0x01 || iv[12] || ct_with_tag` with HSM-generated 12-byte IV, AAD in `GcmParams`, and 128-bit tag.
   - `--mechanism aes-key-wrap-pad` (RFC 5649 fallback, `CKM_AES_KEY_WRAP_PAD`): envelope `0x02 || wrapped_bytes` wrapping `SHA-256(aad)[32] || rk[32]`, verifying `SHA-256(aad)` in constant time on unwrap.
@@ -201,7 +201,7 @@ previous_key_ids = []
 timeout_secs = 10
 ```
 
-In Kubernetes, run `tirocrypt-pkcs11` as a sidecar container sharing an `emptyDir` mounted at `/run/tirocrypt-pkcs11`, with `securityContext.runAsUser: 10001`, `runAsGroup: 10001`, and the vendor `.so` library + PIN secret mounted read-only into the sidecar only. Run the disposable SoftHSM2 smoke test locally with:
+In Kubernetes, do **not** point `--socket` directly at the root of a raw `emptyDir` mount (its default owner/mode is typically `root:root` `1777`/`2775`, which `tirocrypt-pkcs11` rejects). Instead, mount an `emptyDir` at `/run/tirocrypt-pkcs11` with pod `securityContext` (`runAsUser: 10001`, `runAsGroup: 10001`, `fsGroup: 10001`), pass `--socket /run/tirocrypt-pkcs11/sock/pkcs11.sock` (and matching `socket_path` in `[seal.pkcs11_uds]`) so `tirocrypt-pkcs11` creates the `sock/` subdirectory with mode `0700`, and mount the vendor `.so` library + PIN secret read-only into the sidecar only. Alternatively, use an `initContainer` running `chown 10001:10001 /run/tirocrypt-pkcs11 && chmod 0700 /run/tirocrypt-pkcs11` before starting the helper directly at `/run/tirocrypt-pkcs11/pkcs11.sock`. Run the disposable SoftHSM2 smoke test locally with:
 
 ```sh
 python3 scripts/check-pkcs11-softhsm.py

@@ -88,6 +88,58 @@ struct SessionState {
     previous_handles: HashMap<String, ObjectHandle>,
 }
 
+struct SessionSlot<S = SessionState> {
+    session: Option<S>,
+    auth_failed: bool,
+}
+
+impl<S> Default for SessionSlot<S> {
+    fn default() -> Self {
+        Self {
+            session: None,
+            auth_failed: false,
+        }
+    }
+}
+
+enum OpenSessionError {
+    AuthFailed(&'static str),
+    Other(String),
+}
+
+impl OpenSessionError {
+    fn message(&self) -> &str {
+        match self {
+            Self::AuthFailed(msg) => msg,
+            Self::Other(msg) => msg.as_str(),
+        }
+    }
+}
+
+fn ensure_session_or_latch<S, F>(slot: &mut SessionSlot<S>, open: F) -> Result<&S, &'static str>
+where
+    F: FnOnce() -> Result<S, OpenSessionError>,
+{
+    if slot.auth_failed {
+        return Err("pkcs11 authentication failed earlier; refusing retry until restart");
+    }
+    if slot.session.is_none() {
+        match open() {
+            Ok(s) => slot.session = Some(s),
+            Err(OpenSessionError::AuthFailed(msg)) => {
+                slot.auth_failed = true;
+                warn!(error = msg, "PKCS#11 authentication failed; latching closed to prevent PIN lockout");
+                return Err(msg);
+            }
+            Err(OpenSessionError::Other(msg)) => {
+                warn!(error = %msg, "PKCS#11 session reopen failed");
+                return Err("pkcs11 session reopen failed");
+            }
+        }
+    }
+    slot.session.as_ref().ok_or("pkcs11 session unavailable")
+}
+
 /// Serialized PKCS#11 session wrapper implementing [`KeyBackend`].
 pub struct Pkcs11Backend {
     ctx: Pkcs11,
@@ -98,7 +150,7 @@ pub struct Pkcs11Backend {
     key_label: String,
     previous_key_labels: Vec<String>,
     mechanism: MechanismKind,
-    state: Mutex<Option<SessionState>>,
+    state: Mutex<SessionSlot>,
 }
 
 impl Pkcs11Backend {
@@ -132,46 +184,82 @@ impl Pkcs11Backend {
             key_label: cfg.key_label,
             previous_key_labels: cfg.previous_key_labels,
             mechanism: cfg.mechanism,
-            state: Mutex::new(None),
+            state: Mutex::new(SessionSlot::default()),
         };
 
         let mut guard = backend
             .state
             .lock()
             .map_err(|_| "pkcs11 state mutex poisoned".to_string())?;
-        *guard = Some(backend.open_session_state()?);
+        match backend.open_session_state() {
+            Ok(s) => guard.session = Some(s),
+            Err(err) => {
+                if matches!(err, OpenSessionError::AuthFailed(_)) {
+                    guard.auth_failed = true;
+                }
+                return Err(err.message().to_string());
+            }
+        }
         drop(guard);
 
         Ok(backend)
     }
 
-    fn open_session_state(&self) -> Result<SessionState, String> {
+    fn map_login_error(err: &CryptokiError) -> OpenSessionError {
+        let kind = error_kind(err);
+        if matches!(
+            err,
+            CryptokiError::Pkcs11(
+                RvError::PinIncorrect | RvError::PinLocked | RvError::PinExpired,
+                _
+            )
+        ) {
+            let msg = match err {
+                CryptokiError::Pkcs11(RvError::PinIncorrect, _) => {
+                    "pkcs11 login rejected: CKR_PIN_INCORRECT"
+                }
+                CryptokiError::Pkcs11(RvError::PinLocked, _) => {
+                    "pkcs11 login rejected: CKR_PIN_LOCKED"
+                }
+                CryptokiError::Pkcs11(RvError::PinExpired, _) => {
+                    "pkcs11 login rejected: CKR_PIN_EXPIRED"
+                }
+                _ => "pkcs11 login rejected",
+            };
+            OpenSessionError::AuthFailed(msg)
+        } else {
+            OpenSessionError::Other(format!("failed to log into PKCS#11 token: {kind}"))
+        }
+    }
+
+    fn open_session_state(&self) -> Result<SessionState, OpenSessionError> {
         let session = self
             .ctx
             .open_ro_session(self.slot)
-            .map_err(|e| format!("failed to open PKCS#11 session: {}", error_kind(&e)))?;
+            .map_err(|e| OpenSessionError::Other(format!("failed to open PKCS#11 session: {}", error_kind(&e))))?;
 
         if !self.pin.is_empty() {
             let mut pin_copy = Zeroizing::new(self.pin.as_str().to_string());
             let auth_pin = AuthPin::new(std::mem::take(&mut *pin_copy).into_boxed_str());
             session
                 .login(UserType::User, Some(&auth_pin))
-                .map_err(|e| format!("failed to log into PKCS#11 token: {}", error_kind(&e)))?;
+                .map_err(|e| Self::map_login_error(&e))?;
         } else if self.protected_auth_path && self.login_required {
             session
                 .login(UserType::User, None)
-                .map_err(|e| format!("failed to log into PKCS#11 token: {}", error_kind(&e)))?;
+                .map_err(|e| Self::map_login_error(&e))?;
         }
 
         let active_handle = find_unique_aes_key(&session, &self.key_label)
-            .map_err(|msg| format!("active key lookup failed: {msg}"))?;
+            .map_err(|msg| OpenSessionError::Other(format!("active key lookup failed: {msg}")))?;
         let mut previous_handles = HashMap::new();
         for prev in &self.previous_key_labels {
             if prev == &self.key_label || previous_handles.contains_key(prev) {
                 continue;
             }
-            let handle = find_unique_aes_key(&session, prev)
-                .map_err(|msg| format!("previous key lookup failed: {msg}"))?;
+            let handle = find_unique_aes_key(&session, prev).map_err(|msg| {
+                OpenSessionError::Other(format!("previous key lookup failed: {msg}"))
+            })?;
             previous_handles.insert(prev.clone(), handle);
         }
 
@@ -192,18 +280,12 @@ impl Pkcs11Backend {
             .map_err(|_| "pkcs11 session unavailable")?;
 
         for attempt in 0..2 {
-            if guard.is_none() {
-                match self.open_session_state() {
-                    Ok(s) => *guard = Some(s),
-                    Err(_) => return Err("pkcs11 session reopen failed"),
-                }
-            }
-            let state = guard.as_ref().ok_or("pkcs11 session unavailable")?;
+            let state = ensure_session_or_latch(&mut guard, || self.open_session_state())?;
             match f(state) {
                 Ok(val) => return Ok(val),
                 Err(err) if err.retry_session && attempt == 0 => {
                     warn!(op = op_name, "PKCS#11 session invalidated; reconnecting once");
-                    *guard = None;
+                    guard.session = None;
                 }
                 Err(err) => return Err(err.message),
             }
@@ -243,6 +325,7 @@ fn error_kind(err: &CryptokiError) -> &'static str {
         CryptokiError::Pkcs11(rv, _) => match rv {
             RvError::PinIncorrect => "CKR_PIN_INCORRECT",
             RvError::PinLocked => "CKR_PIN_LOCKED",
+            RvError::PinExpired => "CKR_PIN_EXPIRED",
             RvError::UserNotLoggedIn => "CKR_USER_NOT_LOGGED_IN",
             RvError::SessionClosed => "CKR_SESSION_CLOSED",
             RvError::SessionHandleInvalid => "CKR_SESSION_HANDLE_INVALID",
@@ -317,6 +400,11 @@ fn wrap_aes_gcm(
     session
         .generate_random_slice(&mut iv)
         .map_err(|e| Pkcs11OpError::from_cryptoki(&e, "pkcs11 random generation failed"))?;
+    if iv.iter().all(|&b| b == 0) {
+        return Err(Pkcs11OpError::static_err(
+            "pkcs11 RNG returned all-zero IV",
+        ));
+    }
     let tag_bits = (AES_GCM_TAG_LEN as u64 * 8).into();
     let params = GcmParams::new(&mut iv, aad, tag_bits)
         .map_err(|e| Pkcs11OpError::from_cryptoki(&e, "pkcs11 gcm params invalid"))?;
@@ -366,7 +454,7 @@ fn wrap_aes_key_wrap_pad(
         Attribute::KeyType(KeyType::GENERIC_SECRET),
         Attribute::Token(false),
         Attribute::Private(true),
-        Attribute::Sensitive(false),
+        Attribute::Sensitive(true),
         Attribute::Extractable(true),
         Attribute::Value(payload.as_slice().to_vec()),
     ];
@@ -560,5 +648,45 @@ mod tests {
             trim_single_trailing_newline(Zeroizing::new(" 1234 ".into())).as_str(),
             " 1234 "
         );
+    }
+
+    #[test]
+    fn session_reopen_latches_auth_failure_without_retrying_login() {
+        let mut slot: SessionSlot<u32> = SessionSlot::default();
+        let mut calls = 0usize;
+
+        // Transient error does not latch auth_failed.
+        let err1 = ensure_session_or_latch(&mut slot, || {
+            calls += 1;
+            Err(OpenSessionError::Other("transient device error".into()))
+        })
+        .unwrap_err();
+        assert_eq!(err1, "pkcs11 session reopen failed");
+        assert!(!slot.auth_failed);
+        assert_eq!(calls, 1);
+
+        // Auth failure latches auth_failed and blocks subsequent login attempts.
+        let err2 = ensure_session_or_latch(&mut slot, || {
+            calls += 1;
+            Err(OpenSessionError::AuthFailed(
+                "pkcs11 login rejected: CKR_PIN_INCORRECT",
+            ))
+        })
+        .unwrap_err();
+        assert!(err2.contains("CKR_PIN_INCORRECT"));
+        assert!(slot.auth_failed);
+        assert_eq!(calls, 2);
+
+        let err3 = ensure_session_or_latch(&mut slot, || {
+            calls += 1;
+            Ok(99)
+        })
+        .unwrap_err();
+        assert!(err3.contains("refusing retry"));
+        assert_eq!(calls, 2, "must not call open/login again once latched");
+
+        // Fresh slot without latch opens cleanly.
+        let mut fresh: SessionSlot<u32> = SessionSlot::default();
+        assert_eq!(*ensure_session_or_latch(&mut fresh, || Ok(42)).unwrap(), 42);
     }
 }

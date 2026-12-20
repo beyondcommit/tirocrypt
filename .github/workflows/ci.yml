@@ -46,19 +46,58 @@ jobs:
               "crates/vault-pkcs11/Cargo.toml": {"cryptoki"},
           }
 
+          crates_root = pathlib.Path("crates").resolve()
+          pkcs11_root = (crates_root / "vault-pkcs11").resolve()
+
+          def validate_path_dep(name, spec, manifest_path, sec, prefix):
+              assert "git" not in spec, f"Disallowed git+path dependency '{name}' in {manifest_path} [{prefix}{sec}]"
+              if "package" in spec:
+                  pkg = spec["package"]
+                  is_p11_allowed = manifest_path == "crates/vault-pkcs11/Cargo.toml" and sec == "dependencies"
+                  assert pkg != "cryptoki" or is_p11_allowed, (
+                      f"Unapproved package rename '{name}' -> '{pkg}' in {manifest_path} [{prefix}{sec}]"
+                  )
+              target_dir = (pathlib.Path(manifest_path).parent / spec["path"]).resolve()
+              assert target_dir.is_dir(), f"Missing path dependency '{name}' -> '{target_dir}' in {manifest_path}"
+              assert target_dir.is_relative_to(crates_root) and target_dir != crates_root, (
+                  f"Out-of-workspace path dependency '{name}' -> '{target_dir}' in {manifest_path} [{prefix}{sec}]"
+              )
+              if manifest_path != "crates/vault-pkcs11/Cargo.toml":
+                  assert not target_dir.is_relative_to(pkcs11_root), (
+                      f"Core manifest {manifest_path} must not depend on vault-pkcs11 [{prefix}{sec}]"
+                  )
+
           root = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
-          ws_deps = set(root.get("workspace", {}).get("dependencies", {}).keys())
-          extra = ws_deps - approved
-          assert not extra, f"Unapproved workspace dependencies in Cargo.toml: {sorted(extra)}"
+          ws_deps = root.get("workspace", {}).get("dependencies", {})
+          for name, spec in ws_deps.items():
+              if isinstance(spec, dict):
+                  assert "git" not in spec, f"Unapproved git workspace dependency '{name}' in Cargo.toml"
+                  if "path" in spec:
+                      validate_path_dep(name, spec, "Cargo.toml", "workspace.dependencies", "")
+                      continue
+                  pkg = spec.get("package", name)
+              else:
+                  pkg = name
+              assert pkg in approved, (
+                  f"Unapproved workspace dependency '{name}' (package '{pkg}') in Cargo.toml"
+              )
 
           def check_deps(table, manifest, prefix=""):
-              extra_allowed = per_manifest_approved.get(manifest, set())
               for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  extra_allowed = per_manifest_approved.get(manifest, set()) if sec == "dependencies" else set()
                   allow = (approved_dev if sec == "dev-dependencies" else approved) | extra_allowed
                   for name, spec in table.get(sec, {}).items():
-                      if isinstance(spec, dict) and "path" in spec:
-                          continue
-                      assert name in allow, f"Unapproved crate '{name}' in {manifest} [{prefix}{sec}]"
+                      if isinstance(spec, dict):
+                          assert "git" not in spec, f"Unapproved git dependency '{name}' in {manifest} [{prefix}{sec}]"
+                          if "path" in spec:
+                              validate_path_dep(name, spec, manifest, sec, prefix)
+                              continue
+                          pkg = spec.get("package", name)
+                      else:
+                          pkg = name
+                      assert pkg in allow, (
+                          f"Unapproved crate '{name}' (package '{pkg}') in {manifest} [{prefix}{sec}]"
+                      )
 
           for mf in sorted(glob.glob("crates/*/Cargo.toml")):
               doc = tomllib.loads(pathlib.Path(mf).read_text())
