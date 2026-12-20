@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -15,17 +16,171 @@ use vault_service::{
     ServiceConfig, DEFAULT_BOOTSTRAP_TOKEN_TTL_SECS, DEFAULT_CACHE_MAX_ENTRIES,
     DEFAULT_SCHEDULER_POLL_SECS,
 };
+use zeroize::Zeroizing;
+
+use crate::seal_http::{is_valid_path_segment, validate_endpoint};
+use crate::seal_pkcs11_uds::validate_pkcs11_key_id;
+
+pub const DEFAULT_SEAL_STARTUP_RETRIES: u32 = 3;
+pub const DEFAULT_SEAL_STARTUP_RETRY_DELAY_SECS: u64 = 2;
+pub const DEFAULT_SEAL_TIMEOUT_SECS: u64 = 10;
+pub const MAX_SEAL_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_TRANSIT_MOUNT: &str = "transit";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     pub server: ServerSettings,
     pub tls: TlsSettings,
+    pub seal: SealConfig,
     pub storage: StorageConfig,
     pub audit: AuditConfig,
     pub auth: AuthConfig,
     pub service: ServiceSettings,
     pub rate_limit: RateLimitSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SealKind {
+    #[default]
+    Shamir,
+    HttpKms,
+    Pkcs11Uds,
+}
+
+impl SealKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shamir => "shamir",
+            Self::HttpKms => "http_kms",
+            Self::Pkcs11Uds => "pkcs11_uds",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SealConfig {
+    #[serde(rename = "type")]
+    pub seal_type: SealKind,
+    pub startup_retries: u32,
+    pub startup_retry_delay_secs: u64,
+    pub http_kms: HttpKmsConfig,
+    pub pkcs11_uds: Pkcs11UdsConfig,
+}
+
+impl Default for SealConfig {
+    fn default() -> Self {
+        Self {
+            seal_type: SealKind::Shamir,
+            startup_retries: DEFAULT_SEAL_STARTUP_RETRIES,
+            startup_retry_delay_secs: DEFAULT_SEAL_STARTUP_RETRY_DELAY_SECS,
+            http_kms: HttpKmsConfig::default(),
+            pkcs11_uds: Pkcs11UdsConfig::default(),
+        }
+    }
+}
+
+impl SealConfig {
+    pub const fn seal_type(&self) -> &'static str {
+        self.seal_type.as_str()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpKmsProfile {
+    #[default]
+    Generic,
+    Transit,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HttpKmsConfig {
+    pub profile: HttpKmsProfile,
+    pub endpoint: String,
+    pub key_id: String,
+    pub previous_key_ids: Vec<String>,
+    pub mount: String,
+    pub vault_namespace: Option<String>,
+    pub token_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub token: Option<Zeroizing<String>>,
+    pub ca_cert_path: Option<PathBuf>,
+    pub client_cert_path: Option<PathBuf>,
+    pub client_key_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+    pub allow_insecure_http: bool,
+}
+
+impl Default for HttpKmsConfig {
+    fn default() -> Self {
+        Self {
+            profile: HttpKmsProfile::Generic,
+            endpoint: String::new(),
+            key_id: String::new(),
+            previous_key_ids: Vec::new(),
+            mount: DEFAULT_TRANSIT_MOUNT.to_string(),
+            vault_namespace: None,
+            token_file: None,
+            token: None,
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_key_path: None,
+            timeout_secs: DEFAULT_SEAL_TIMEOUT_SECS,
+            allow_insecure_http: false,
+        }
+    }
+}
+
+impl fmt::Debug for HttpKmsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpKmsConfig")
+            .field("profile", &self.profile)
+            .field("endpoint", &self.endpoint)
+            .field("key_id", &self.key_id)
+            .field("previous_key_ids", &self.previous_key_ids)
+            .field("mount", &self.mount)
+            .field("vault_namespace", &self.vault_namespace)
+            .field("token_file", &self.token_file)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("client_cert_path", &self.client_cert_path)
+            .field("client_key_path", &self.client_key_path)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pkcs11UdsConfig {
+    pub socket_path: Option<PathBuf>,
+    pub key_id: String,
+    pub previous_key_ids: Vec<String>,
+    pub timeout_secs: u64,
+}
+
+impl Default for Pkcs11UdsConfig {
+    fn default() -> Self {
+        Self {
+            socket_path: None,
+            key_id: String::new(),
+            previous_key_ids: Vec::new(),
+            timeout_secs: DEFAULT_SEAL_TIMEOUT_SECS,
+        }
+    }
+}
+
+fn parse_csv_list(val: &str) -> Vec<String> {
+    val.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -341,6 +496,102 @@ impl ServerConfig {
                 .parse()
                 .map_err(|e| format!("invalid {key} '{val}': {e}"))?;
         }
+        if let Some(val) = get("SEAL_TYPE") {
+            let key = brand::env_var("SEAL_TYPE");
+            self.seal.seal_type = match val.trim().to_ascii_lowercase().as_str() {
+                "shamir" => SealKind::Shamir,
+                "http_kms" => SealKind::HttpKms,
+                "pkcs11_uds" => SealKind::Pkcs11Uds,
+                _ => {
+                    return Err(format!(
+                        "invalid {key} '{val}': expected shamir, http_kms, or pkcs11_uds"
+                    ))
+                }
+            };
+        }
+        if let Some(val) = get("SEAL_STARTUP_RETRIES") {
+            let key = brand::env_var("SEAL_STARTUP_RETRIES");
+            self.seal.startup_retries = val
+                .parse()
+                .map_err(|e| format!("invalid {key} '{val}': {e}"))?;
+        }
+        if let Some(val) = get("SEAL_STARTUP_RETRY_DELAY_SECS") {
+            let key = brand::env_var("SEAL_STARTUP_RETRY_DELAY_SECS");
+            self.seal.startup_retry_delay_secs = val
+                .parse()
+                .map_err(|e| format!("invalid {key} '{val}': {e}"))?;
+        }
+        if let Some(val) = get("SEAL_HTTP_PROFILE") {
+            let key = brand::env_var("SEAL_HTTP_PROFILE");
+            self.seal.http_kms.profile = match val.trim().to_ascii_lowercase().as_str() {
+                "generic" => HttpKmsProfile::Generic,
+                "transit" => HttpKmsProfile::Transit,
+                _ => {
+                    return Err(format!(
+                        "invalid {key} '{val}': expected generic or transit"
+                    ))
+                }
+            };
+        }
+        if let Some(val) = get("SEAL_HTTP_ENDPOINT") {
+            self.seal.http_kms.endpoint = val;
+        }
+        if let Some(val) = get("SEAL_HTTP_KEY_ID") {
+            self.seal.http_kms.key_id = val;
+        }
+        if let Some(val) = get("SEAL_HTTP_PREVIOUS_KEY_IDS") {
+            self.seal.http_kms.previous_key_ids = parse_csv_list(&val);
+        }
+        if let Some(val) = get("SEAL_HTTP_MOUNT") {
+            self.seal.http_kms.mount = val;
+        }
+        if let Some(val) = get("SEAL_HTTP_VAULT_NAMESPACE") {
+            self.seal.http_kms.vault_namespace = (!val.trim().is_empty()).then_some(val);
+        }
+        if let Some(val) = get("SEAL_HTTP_TOKEN_FILE") {
+            self.seal.http_kms.token_file = (!val.trim().is_empty()).then(|| PathBuf::from(val));
+        }
+        if let Some(val) = get("SEAL_HTTP_TOKEN") {
+            let tok = Zeroizing::new(val);
+            self.seal.http_kms.token = (!tok.trim().is_empty()).then_some(tok);
+        }
+        if let Some(val) = get("SEAL_HTTP_CA_CERT_PATH") {
+            self.seal.http_kms.ca_cert_path = (!val.trim().is_empty()).then(|| PathBuf::from(val));
+        }
+        if let Some(val) = get("SEAL_HTTP_CLIENT_CERT_PATH") {
+            self.seal.http_kms.client_cert_path =
+                (!val.trim().is_empty()).then(|| PathBuf::from(val));
+        }
+        if let Some(val) = get("SEAL_HTTP_CLIENT_KEY_PATH") {
+            self.seal.http_kms.client_key_path =
+                (!val.trim().is_empty()).then(|| PathBuf::from(val));
+        }
+        if let Some(val) = get("SEAL_HTTP_TIMEOUT_SECS") {
+            let key = brand::env_var("SEAL_HTTP_TIMEOUT_SECS");
+            self.seal.http_kms.timeout_secs = val
+                .parse()
+                .map_err(|e| format!("invalid {key} '{val}': {e}"))?;
+        }
+        if let Some(val) = get("SEAL_HTTP_ALLOW_INSECURE_HTTP") {
+            let key = brand::env_var("SEAL_HTTP_ALLOW_INSECURE_HTTP");
+            self.seal.http_kms.allow_insecure_http = parse_bool_env(&key, &val)?;
+        }
+        if let Some(val) = get("SEAL_PKCS11_SOCKET_PATH") {
+            self.seal.pkcs11_uds.socket_path =
+                (!val.trim().is_empty()).then(|| PathBuf::from(val));
+        }
+        if let Some(val) = get("SEAL_PKCS11_KEY_ID") {
+            self.seal.pkcs11_uds.key_id = val;
+        }
+        if let Some(val) = get("SEAL_PKCS11_PREVIOUS_KEY_IDS") {
+            self.seal.pkcs11_uds.previous_key_ids = parse_csv_list(&val);
+        }
+        if let Some(val) = get("SEAL_PKCS11_TIMEOUT_SECS") {
+            let key = brand::env_var("SEAL_PKCS11_TIMEOUT_SECS");
+            self.seal.pkcs11_uds.timeout_secs = val
+                .parse()
+                .map_err(|e| format!("invalid {key} '{val}': {e}"))?;
+        }
         if let Some(val) = get("STORAGE_BACKEND") {
             let key = brand::env_var("STORAGE_BACKEND");
             self.storage.backend = match val.trim().to_ascii_lowercase().as_str() {
@@ -440,6 +691,16 @@ impl ServerConfig {
     }
 
     pub fn validate(&self, insecure_allow_plaintext: bool) -> Result<(), String> {
+        self.validate_with_mode(insecure_allow_plaintext, false)
+    }
+
+    pub fn validate_with_mode(&self, insecure_allow_plaintext: bool, dev: bool) -> Result<(), String> {
+        if dev && self.seal.seal_type != SealKind::Shamir {
+            return Err(
+                "refusing to start: --dev cannot be combined with non-shamir [seal].type".into(),
+            );
+        }
+
         let mtls_active = self.auth.mtls.is_active();
         if insecure_allow_plaintext && mtls_active {
             return Err(
@@ -569,11 +830,107 @@ impl ServerConfig {
             );
         }
 
+        self.validate_seal_config()?;
+
         self.to_service_config()
             .validate()
             .map_err(|e| format!("invalid service configuration: {e}"))?;
 
         Ok(())
+    }
+
+    fn validate_seal_config(&self) -> Result<(), String> {
+        if self.seal.startup_retry_delay_secs > 3600 {
+            return Err("seal.startup_retry_delay_secs must be <= 3600".into());
+        }
+
+        match self.seal.seal_type {
+            SealKind::Shamir => Ok(()),
+            SealKind::HttpKms => {
+                let http = &self.seal.http_kms;
+                validate_endpoint(&http.endpoint, http.allow_insecure_http)?;
+                if !is_valid_path_segment(&http.key_id) {
+                    return Err(
+                        "seal.http_kms.key_id must match ^[a-zA-Z0-9._-]+$ without '..'".into(),
+                    );
+                }
+                for prev in &http.previous_key_ids {
+                    if !is_valid_path_segment(prev) {
+                        return Err(
+                            "seal.http_kms.previous_key_ids entries must match ^[a-zA-Z0-9._-]+$ without '..'"
+                                .into(),
+                        );
+                    }
+                }
+                if (http.profile == HttpKmsProfile::Transit || !http.mount.is_empty())
+                    && !is_valid_path_segment(&http.mount)
+                {
+                    return Err(
+                        "seal.http_kms.mount must match ^[a-zA-Z0-9._-]+$ without '..'".into(),
+                    );
+                }
+                if let Some(ns) = &http.vault_namespace {
+                    if !ns.trim().is_empty() && http::HeaderValue::from_str(ns.trim()).is_err() {
+                        return Err(
+                            "seal.http_kms.vault_namespace contains invalid header characters"
+                                .into(),
+                        );
+                    }
+                }
+                if let Some(tok_file) = &http.token_file {
+                    if tok_file.as_os_str().is_empty() {
+                        return Err("seal.http_kms.token_file must not be empty".into());
+                    }
+                }
+                match (&http.client_cert_path, &http.client_key_path) {
+                    (Some(cert), Some(key)) => {
+                        if cert.as_os_str().is_empty() || key.as_os_str().is_empty() {
+                            return Err(
+                                "seal.http_kms.client_cert_path and client_key_path must not be empty"
+                                    .into(),
+                            );
+                        }
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(
+                            "seal.http_kms.client_cert_path and client_key_path must both be set together"
+                                .into(),
+                        );
+                    }
+                    (None, None) => {}
+                }
+                if http.timeout_secs == 0 || http.timeout_secs > MAX_SEAL_TIMEOUT_SECS {
+                    return Err(format!(
+                        "seal.http_kms.timeout_secs must be between 1 and {MAX_SEAL_TIMEOUT_SECS}"
+                    ));
+                }
+                Ok(())
+            }
+            SealKind::Pkcs11Uds => {
+                let p11 = &self.seal.pkcs11_uds;
+                let socket = p11
+                    .socket_path
+                    .as_ref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .ok_or_else(|| {
+                        "seal.pkcs11_uds.socket_path is required when seal.type = \"pkcs11_uds\""
+                            .to_string()
+                    })?;
+                if !socket.is_absolute() {
+                    return Err("seal.pkcs11_uds.socket_path must be an absolute path".into());
+                }
+                validate_pkcs11_key_id(&p11.key_id, "seal.pkcs11_uds.key_id")?;
+                for prev in &p11.previous_key_ids {
+                    validate_pkcs11_key_id(prev, "seal.pkcs11_uds.previous_key_ids entry")?;
+                }
+                if p11.timeout_secs == 0 || p11.timeout_secs > MAX_SEAL_TIMEOUT_SECS {
+                    return Err(format!(
+                        "seal.pkcs11_uds.timeout_secs must be between 1 and {MAX_SEAL_TIMEOUT_SECS}"
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn to_service_config(&self) -> ServiceConfig {
@@ -738,5 +1095,118 @@ mod tests {
         assert_eq!(overridden.rate_limit.unseal_requests_per_sec, 3);
         assert_eq!(overridden.rate_limit.unseal_burst, 6);
         assert_eq!(overridden.rate_limit.max_tracked_ips, 4096);
+    }
+
+    #[test]
+    fn seal_config_defaults_toml_env_overrides_and_validation() {
+        let defaults = ServerConfig::default();
+        assert_eq!(defaults.seal.seal_type, SealKind::Shamir);
+        assert_eq!(defaults.seal.seal_type(), "shamir");
+        assert_eq!(defaults.seal.startup_retries, 3);
+        assert_eq!(defaults.seal.startup_retry_delay_secs, 2);
+        assert_eq!(defaults.seal.http_kms.profile, HttpKmsProfile::Generic);
+        assert_eq!(defaults.seal.http_kms.mount, "transit");
+        assert_eq!(defaults.seal.http_kms.timeout_secs, 10);
+        assert!(!defaults.seal.http_kms.allow_insecure_http);
+        assert_eq!(defaults.seal.pkcs11_uds.timeout_secs, 10);
+
+        let toml_raw = r#"
+[seal]
+type = "http_kms"
+startup_retries = 5
+startup_retry_delay_secs = 1
+
+[seal.http_kms]
+profile = "transit"
+endpoint = "https://kms.internal:8443"
+key_id = "root-v2"
+previous_key_ids = ["root-v1"]
+mount = "transit-prod"
+vault_namespace = "secops"
+token_file = "/run/secrets/kms-token"
+timeout_secs = 15
+"#;
+        let mut parsed = ServerConfig::from_toml_str(toml_raw).unwrap();
+        assert_eq!(parsed.seal.seal_type, SealKind::HttpKms);
+        assert_eq!(parsed.seal.startup_retries, 5);
+        assert_eq!(parsed.seal.http_kms.profile, HttpKmsProfile::Transit);
+        assert_eq!(parsed.seal.http_kms.previous_key_ids, vec!["root-v1"]);
+        assert!(parsed.validate(true).is_ok());
+
+        // --dev combined with non-shamir seal rejected.
+        assert!(parsed.validate_with_mode(true, true).is_err());
+
+        // http:// rejected unless allow_insecure_http = true.
+        parsed.seal.http_kms.endpoint = "http://kms.internal:8443".into();
+        assert!(parsed.validate(true).is_err());
+        parsed.seal.http_kms.allow_insecure_http = true;
+        assert!(parsed.validate(true).is_ok());
+
+        // Path-segment injection rejected for key_id, previous_key_ids, and mount.
+        parsed.seal.http_kms.key_id = "bad/key".into();
+        assert!(parsed.validate(true).is_err());
+        parsed.seal.http_kms.key_id = "root-v2".into();
+        parsed.seal.http_kms.previous_key_ids = vec!["../bad".into()];
+        assert!(parsed.validate(true).is_err());
+        parsed.seal.http_kms.previous_key_ids = vec!["root-v1".into()];
+        parsed.seal.http_kms.mount = "transit?x=1".into();
+        assert!(parsed.validate(true).is_err());
+        parsed.seal.http_kms.mount = "transit".into();
+
+        // Unpaired mTLS cert/key rejected.
+        parsed.seal.http_kms.client_cert_path = Some(PathBuf::from("/etc/ssl/client.crt"));
+        assert!(parsed.validate(true).is_err());
+        parsed.seal.http_kms.client_key_path = Some(PathBuf::from("/etc/ssl/client.key"));
+        assert!(parsed.validate(true).is_ok());
+
+        // Env overrides and redacted Debug.
+        let mut cfg = ServerConfig::default();
+        let env = HashMap::from([
+            (brand::env_var("SEAL_TYPE"), "http_kms"),
+            (brand::env_var("SEAL_STARTUP_RETRIES"), "4"),
+            (brand::env_var("SEAL_STARTUP_RETRY_DELAY_SECS"), "3"),
+            (brand::env_var("SEAL_HTTP_PROFILE"), "transit"),
+            (brand::env_var("SEAL_HTTP_ENDPOINT"), "https://vault.example:8200"),
+            (brand::env_var("SEAL_HTTP_KEY_ID"), "root-v3"),
+            (brand::env_var("SEAL_HTTP_PREVIOUS_KEY_IDS"), "root-v2, root-v1"),
+            (brand::env_var("SEAL_HTTP_MOUNT"), "transit"),
+            (brand::env_var("SEAL_HTTP_VAULT_NAMESPACE"), "team-a"),
+            (brand::env_var("SEAL_HTTP_TOKEN_FILE"), ""),
+            (brand::env_var("SEAL_HTTP_TOKEN"), "secret-env-token-xyz"),
+            (brand::env_var("SEAL_HTTP_TIMEOUT_SECS"), "20"),
+            (brand::env_var("SEAL_HTTP_ALLOW_INSECURE_HTTP"), "false"),
+        ]);
+        cfg.apply_env_overrides_with(|k| env.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        assert_eq!(cfg.seal.seal_type, SealKind::HttpKms);
+        assert_eq!(cfg.seal.startup_retries, 4);
+        assert_eq!(cfg.seal.http_kms.previous_key_ids, vec!["root-v2", "root-v1"]);
+        assert_eq!(cfg.seal.http_kms.vault_namespace.as_deref(), Some("team-a"));
+        assert!(cfg.seal.http_kms.token_file.is_none());
+        assert_eq!(cfg.seal.http_kms.timeout_secs, 20);
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-env-token-xyz"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(cfg.validate(true).is_ok());
+
+        // pkcs11_uds env overrides and validation.
+        let env_p11 = HashMap::from([
+            (brand::env_var("SEAL_TYPE"), "pkcs11_uds"),
+            (brand::env_var("SEAL_PKCS11_SOCKET_PATH"), "/run/tirocrypt-pkcs11/pkcs11.sock"),
+            (brand::env_var("SEAL_PKCS11_KEY_ID"), "hsm-key-2"),
+            (brand::env_var("SEAL_PKCS11_PREVIOUS_KEY_IDS"), "hsm-key-1"),
+            (brand::env_var("SEAL_PKCS11_TIMEOUT_SECS"), "12"),
+        ]);
+        let mut p11_cfg = ServerConfig::default();
+        p11_cfg
+            .apply_env_overrides_with(|k| env_p11.get(k).map(|v| (*v).to_string()))
+            .unwrap();
+        assert_eq!(p11_cfg.seal.seal_type, SealKind::Pkcs11Uds);
+        assert_eq!(p11_cfg.seal.pkcs11_uds.previous_key_ids, vec!["hsm-key-1"]);
+        assert!(p11_cfg.validate(true).is_ok());
+        assert!(p11_cfg.validate_with_mode(true, true).is_err());
+
+        p11_cfg.seal.pkcs11_uds.socket_path = Some(PathBuf::from("relative/pkcs11.sock"));
+        assert!(p11_cfg.validate(true).is_err());
     }
 }

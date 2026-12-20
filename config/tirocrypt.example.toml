@@ -23,6 +23,33 @@ require_client_cert = false
 # Periodic mtime poll interval (seconds) for hot-reloading server.crt/server.key (0 disables polling; SIGHUP always reloads).
 reload_interval_secs = 60
 
+[seal]
+# Supported seal drivers: "shamir" (default) | "http_kms" | "pkcs11_uds"
+# Auto-unseal configurations always retain mandatory Shamir recovery shares.
+type = "shamir"
+startup_retries = 3
+startup_retry_delay_secs = 2
+
+# [seal.http_kms]
+# profile = "generic"            # "generic" | "transit"
+# endpoint = "https://kms.internal:8443"
+# key_id = "tirocrypt-root-wrap"
+# previous_key_ids = []          # unwrap-only allowlist during wrap-key rotation
+# mount = "transit"              # used by "transit" profile
+# vault_namespace = ""           # optional X-Vault-Namespace for "transit"
+# token_file = "/run/secrets/kms-token"
+# ca_cert_path = ""
+# client_cert_path = ""
+# client_key_path = ""
+# timeout_secs = 10
+# allow_insecure_http = false    # unsafe; dev/test only
+
+# [seal.pkcs11_uds]
+# socket_path = "/run/tirocrypt-pkcs11/pkcs11.sock"
+# key_id = "tirocrypt-root-wrap"
+# previous_key_ids = []          # unwrap-only allowlist during wrap-key rotation
+# timeout_secs = 10
+
 [rate_limit]
 enabled = true
 requests_per_sec = 500

@@ -27,8 +27,8 @@ use vault_audit::{
 use vault_auth::{
     CompositeAuthenticator, MtlsAuthenticator, OidcAuthenticator, TokenAuthenticator,
 };
-use vault_core::{AuditSink, Authenticator, Seal, StorageBackend, SystemClock};
-use vault_crypto::{CipherRegistry, ShamirSeal};
+use vault_core::{AuditSink, Authenticator, RootKeyWrapper, Seal, StorageBackend, SystemClock};
+use vault_crypto::{AutoSeal, CipherRegistry, SEAL_TYPE};
 use vault_service::{VaultMetrics, VaultService};
 use vault_storage::{InMemoryStorage, PostgresStorage, SqliteStorage};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,7 +39,9 @@ use tokio_rustls::TlsAcceptor;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server as TonicServer;
 
-use crate::config::{ServerConfig, StorageBackendKind};
+use crate::config::{SealKind, ServerConfig, StorageBackendKind};
+use crate::seal_http::HttpKmsWrapper;
+use crate::seal_pkcs11_uds::Pkcs11UdsWrapper;
 
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -571,18 +573,97 @@ async fn handle_sighup(
     }
 }
 
+fn wire_seal_wrapper(cfg: &ServerConfig) -> Result<Option<Arc<dyn RootKeyWrapper>>, String> {
+    match cfg.seal.seal_type {
+        SealKind::Shamir => Ok(None),
+        SealKind::HttpKms => Ok(Some(Arc::new(HttpKmsWrapper::new(&cfg.seal.http_kms)?))),
+        SealKind::Pkcs11Uds => Ok(Some(Arc::new(Pkcs11UdsWrapper::new(
+            &cfg.seal.pkcs11_uds,
+        )?))),
+    }
+}
+
+async fn attempt_startup_auto_unseal(
+    service: &VaultService,
+    retries: u32,
+    retry_delay: Duration,
+) -> bool {
+    let total_attempts = retries.saturating_add(1);
+    for attempt in 1..=total_attempts {
+        match service.auto_unseal().await {
+            Ok(status) => {
+                tracing::info!(
+                    seal_type = %status.seal_type,
+                    generation = status.generation,
+                    attempt,
+                    "startup auto-unseal succeeded"
+                );
+                return true;
+            }
+            Err(err) => {
+                if attempt < total_attempts {
+                    tracing::warn!(
+                        attempt,
+                        total_attempts,
+                        retry_delay_secs = retry_delay.as_secs(),
+                        error = %err,
+                        "startup auto-unseal attempt failed; retrying"
+                    );
+                    if !retry_delay.is_zero() {
+                        tokio::time::sleep(retry_delay).await;
+                    }
+                } else {
+                    tracing::error!(
+                        attempts = total_attempts,
+                        error = %err,
+                        "startup auto-unseal exhausted retries; staying Sealed (use Shamir recovery shares or POST /v1/sys/unseal/auto)"
+                    );
+                }
+            }
+        }
+    }
+    false
+}
+
 pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -> Result<(), String> {
+    if dev && cfg.seal.seal_type != SealKind::Shamir {
+        return Err("refusing to start: --dev cannot be combined with non-shamir [seal].type".into());
+    }
+
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let wired_storage = wire_storage(&cfg).await?;
     let storage = wired_storage.as_backend();
 
-    let seal: Arc<ShamirSeal> = match storage
+    let wrapper = wire_seal_wrapper(&cfg)?;
+    let persisted_meta = storage
         .get_seal_metadata()
         .await
-        .map_err(|e| format!("failed to load seal metadata from storage: {e}"))?
-    {
+        .map_err(|e| format!("failed to load seal metadata from storage: {e}"))?;
+
+    let configured_seal_type = cfg.seal.seal_type();
+    let seal_mismatch = persisted_meta
+        .as_ref()
+        .is_some_and(|meta| meta.seal_type != configured_seal_type);
+    if let Some(meta) = &persisted_meta {
+        if seal_mismatch {
+            tracing::warn!(
+                persisted_seal_type = %meta.seal_type,
+                configured_seal_type = %configured_seal_type,
+                "persisted seal_type does not match configured [seal].type; keeping persisted metadata unchanged — unseal with Shamir recovery shares and run POST /v1/sys/seal/migrate"
+            );
+        }
+    }
+
+    let should_auto_unseal = !dev
+        && persisted_meta.as_ref().is_some_and(|meta| {
+            !seal_mismatch
+                && meta.seal_type != SEAL_TYPE
+                && meta.auto_seal_ciphertext.is_some()
+        });
+
+    let seal: Arc<AutoSeal> = match persisted_meta {
         Some(metadata) => {
             tracing::info!(
                 seal_type = %metadata.seal_type,
@@ -590,11 +671,14 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -
                 shares = metadata.shares,
                 "loaded persisted seal metadata; starting in Sealed state"
             );
-            Arc::new(ShamirSeal::new_sealed(metadata))
+            Arc::new(AutoSeal::new_sealed(metadata, wrapper))
         }
         None => {
-            tracing::info!("no persisted seal metadata found; starting in Uninitialized state");
-            Arc::new(ShamirSeal::new_uninitialized())
+            tracing::info!(
+                configured_seal_type = %configured_seal_type,
+                "no persisted seal metadata found; starting in Uninitialized state"
+            );
+            Arc::new(AutoSeal::new_uninitialized(wrapper))
         }
     };
 
@@ -627,6 +711,16 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -
     } else {
         None
     };
+
+    if should_auto_unseal {
+        let _ = attempt_startup_auto_unseal(
+            &service,
+            cfg.seal.startup_retries,
+            Duration::from_secs(cfg.seal.startup_retry_delay_secs),
+        )
+        .await;
+    }
+
     let authenticator = wire_authenticator(&cfg, storage, seal, clock);
 
     let bg_handle = service.start_background_tasks();
@@ -985,5 +1079,131 @@ mod tests {
         };
         assert_eq!(leaf2, expected_rotated);
         assert_eq!(alpn2.as_deref(), Some(b"h2".as_slice()));
+    }
+
+    struct FlakyWrapper {
+        fail_unwraps: std::sync::atomic::AtomicU32,
+        attempts: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait::async_trait]
+    impl RootKeyWrapper for FlakyWrapper {
+        fn seal_type(&self) -> &'static str {
+            "http_kms"
+        }
+
+        fn key_id(&self) -> &str {
+            "test-key"
+        }
+
+        async fn wrap(
+            &self,
+            plaintext: &vault_core::SecretBytes,
+            aad: &[u8],
+        ) -> Result<vault_core::WrappedKeyBlob, vault_core::CoreError> {
+            let mut ct = aad.to_vec();
+            ct.extend_from_slice(plaintext.as_bytes());
+            Ok(vault_core::WrappedKeyBlob {
+                seal_type: "http_kms".into(),
+                key_id: "test-key".into(),
+                mechanism: "mock".into(),
+                ciphertext: ct,
+            })
+        }
+
+        async fn unwrap(
+            &self,
+            blob: &vault_core::WrappedKeyBlob,
+            aad: &[u8],
+        ) -> Result<vault_core::SecretBytes, vault_core::CoreError> {
+            let n = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fail_until = self.fail_unwraps.load(std::sync::atomic::Ordering::SeqCst);
+            if n < fail_until {
+                return Err(vault_core::CoreError::Internal("wrapper down".into()));
+            }
+            if !blob.ciphertext.starts_with(aad) {
+                return Err(vault_core::CoreError::CryptoError("aad mismatch".into()));
+            }
+            Ok(vault_core::SecretBytes::from_slice(
+                &blob.ciphertext[aad.len()..],
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_auto_unseal_retries_bounded_and_stays_sealed_on_outage() {
+        let storage = Arc::new(InMemoryStorage::new());
+        let wrapper = Arc::new(FlakyWrapper {
+            fail_unwraps: std::sync::atomic::AtomicU32::new(0),
+            attempts: std::sync::atomic::AtomicU32::new(0),
+        });
+        let init_seal = Arc::new(AutoSeal::new_uninitialized(Some(wrapper.clone())));
+        let audit = Arc::new(StdoutAuditSink::new());
+        let clock = Arc::new(SystemClock);
+        let init_service = VaultService::new(
+            ServerConfig::default().to_service_config(),
+            storage.clone(),
+            init_seal,
+            Arc::new(CipherRegistry::new_default()),
+            audit.clone(),
+            clock.clone(),
+        );
+        let init_resp = init_service
+            .init(vault_service::InitRequest {
+                shares: 2,
+                threshold: 2,
+            })
+            .await
+            .unwrap();
+        assert!(init_resp.auto_unseal_warning.is_none());
+
+        // Case 1: Outage longer than 1 + retries (2 retries = 3 attempts) stays Sealed.
+        wrapper
+            .attempts
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        wrapper
+            .fail_unwraps
+            .store(10, std::sync::atomic::Ordering::SeqCst);
+        let meta = storage.get_seal_metadata().await.unwrap().unwrap();
+        let sealed = Arc::new(AutoSeal::new_sealed(meta.clone(), Some(wrapper.clone())));
+        let svc_down = VaultService::new(
+            ServerConfig::default().to_service_config(),
+            storage.clone(),
+            sealed,
+            Arc::new(CipherRegistry::new_default()),
+            audit.clone(),
+            clock.clone(),
+        );
+        assert!(!attempt_startup_auto_unseal(&svc_down, 2, Duration::ZERO).await);
+        assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            svc_down.health().await.seal_state,
+            vault_core::SealState::Sealed
+        );
+
+        // Case 2: Wrapper recovers on 3rd attempt (after 2 failures).
+        wrapper
+            .attempts
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        wrapper
+            .fail_unwraps
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let sealed_recover = Arc::new(AutoSeal::new_sealed(meta, Some(wrapper.clone())));
+        let svc_recover = VaultService::new(
+            ServerConfig::default().to_service_config(),
+            storage,
+            sealed_recover,
+            Arc::new(CipherRegistry::new_default()),
+            audit,
+            clock,
+        );
+        assert!(attempt_startup_auto_unseal(&svc_recover, 2, Duration::ZERO).await);
+        assert_eq!(wrapper.attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            svc_recover.health().await.seal_state,
+            vault_core::SealState::Unsealed
+        );
     }
 }

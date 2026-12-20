@@ -3401,12 +3401,16 @@ dependencies = [
 name = "vault-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "clap",
  "http",
+ "reqwest",
  "rustls",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-rustls",
  "tokio-stream",

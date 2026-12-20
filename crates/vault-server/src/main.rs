@@ -1,4 +1,6 @@
 mod config;
+mod seal_http;
+mod seal_pkcs11_uds;
 mod server;
 
 use std::io::IsTerminal;
@@ -69,6 +71,15 @@ async fn main() -> ExitCode {
     };
 
     if args.dev {
+        if let Some(seal_type) = env_non_empty("SEAL_TYPE") {
+            if !seal_type.trim().eq_ignore_ascii_case("shamir") {
+                tracing::error!(
+                    seal_type = %seal_type,
+                    "configuration validation failed: --dev cannot be combined with non-shamir [seal].type"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
         let mut cfg = ServerConfig::default();
         cfg.storage.backend = config::StorageBackendKind::Memory;
         cfg.audit.json_file.enabled = false;
