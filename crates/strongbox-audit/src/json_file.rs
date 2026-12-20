@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use strongbox_core::{AuditEvent, AuditPage, AuditQuery, AuditSink, ChainStatus, CoreError};
@@ -17,6 +17,7 @@ struct JsonFileState {
 /// Append-only JSONL file audit sink that resumes per-node chain state on open.
 #[derive(Debug)]
 pub struct JsonFileAuditSink {
+    path: PathBuf,
     state: Mutex<JsonFileState>,
     fsync: bool,
 }
@@ -25,11 +26,12 @@ impl JsonFileAuditSink {
     /// Opens (or creates) an append-only JSONL audit log and loads the latest `Signed`
     /// `(seq, event_hash)` per `node_id` so hash chains resume across restarts.
     pub fn open(path: impl AsRef<Path>, fsync: bool) -> Result<Self, CoreError> {
+        let path = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .read(true)
             .create(true)
             .append(true)
-            .open(path.as_ref())
+            .open(&path)
             .map_err(|e| CoreError::AuditUnavailable(format!("failed to open audit log: {e}")))?;
 
         let mut last_links = HashMap::new();
@@ -58,6 +60,7 @@ impl JsonFileAuditSink {
         }
 
         Ok(Self {
+            path,
             state: Mutex::new(JsonFileState { file, last_links }),
             fsync,
         })
@@ -103,5 +106,19 @@ impl AuditSink for JsonFileAuditSink {
 
     async fn query(&self, _q: &AuditQuery) -> Result<AuditPage, CoreError> {
         Err(CoreError::InvalidInput("non-queryable sink".into()))
+    }
+
+    async fn reopen(&self) -> Result<(), CoreError> {
+        let mut guard = self.state.lock().await;
+        let file = OpenOptions::new()
+            .read(true)
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| {
+                CoreError::AuditUnavailable(format!("failed to reopen audit log: {e}"))
+            })?;
+        guard.file = file;
+        Ok(())
     }
 }

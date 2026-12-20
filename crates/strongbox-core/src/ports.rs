@@ -97,6 +97,14 @@ pub trait StorageBackend: Send + Sync {
     /// Persists seal metadata once; fails with [`CoreError::AlreadyInitialized`] if already set.
     async fn save_seal_metadata(&self, metadata: &SealMetadata) -> Result<(), CoreError>;
 
+    /// Atomically updates seal metadata when the stored generation matches `expected_generation`.
+    /// Returns [`CoreError::Uninitialized`] if no row exists or [`CoreError::Conflict`] on mismatch.
+    async fn update_seal_metadata(
+        &self,
+        expected_generation: u32,
+        metadata: &SealMetadata,
+    ) -> Result<(), CoreError>;
+
     async fn create_namespace(&self, ns: &Namespace) -> Result<(), CoreError>;
     async fn get_namespace_by_name(&self, name: &str) -> Result<Option<Namespace>, CoreError>;
     async fn get_namespace_by_id(&self, id: Uuid) -> Result<Option<Namespace>, CoreError>;
@@ -156,6 +164,8 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<u64, CoreError>;
 
     async fn create_policy(&self, policy: &Policy) -> Result<(), CoreError>;
+    /// Updates a policy's `rules` and `updated_at` in place, preserving its bindings.
+    async fn update_policy(&self, policy: &Policy) -> Result<(), CoreError>;
     async fn get_policy_by_name(
         &self,
         namespace_id: Uuid,

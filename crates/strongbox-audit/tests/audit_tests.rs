@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -129,6 +130,8 @@ fn make_unsealed_pending_event(node_id: &str, boot_id: &str, seq: u64, action: &
 struct MemoryAuditSink {
     events: Mutex<Vec<AuditEvent>>,
     fail_record: bool,
+    fail_reopen: bool,
+    reopen_calls: AtomicUsize,
     queryable: bool,
 }
 
@@ -137,12 +140,25 @@ impl MemoryAuditSink {
         Self {
             events: Mutex::new(Vec::new()),
             fail_record,
+            fail_reopen: false,
+            reopen_calls: AtomicUsize::new(0),
             queryable,
+        }
+    }
+
+    fn with_fail_reopen(fail_reopen: bool) -> Self {
+        Self {
+            fail_reopen,
+            ..Self::new(false, false)
         }
     }
 
     fn recorded(&self) -> Vec<AuditEvent> {
         self.events.lock().expect("lock").clone()
+    }
+
+    fn reopen_count(&self) -> usize {
+        self.reopen_calls.load(Ordering::SeqCst)
     }
 }
 
@@ -186,6 +202,14 @@ impl AuditSink for MemoryAuditSink {
             offset: q.offset,
             limit: q.limit,
         })
+    }
+
+    async fn reopen(&self) -> Result<(), CoreError> {
+        self.reopen_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reopen {
+            return Err(CoreError::AuditUnavailable("mock reopen failure".into()));
+        }
+        Ok(())
     }
 }
 
@@ -526,4 +550,199 @@ async fn postgres_audit_sink_record_resume_and_query_if_configured() {
         .unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(page.events, vec![ev2]);
+
+    // Verify details_json round-trip and Some(Value::Null) -> None normalization.
+    let (mut ev3, _) = make_signed_event_scoped(
+        &kp,
+        &node_id,
+        "boot-1",
+        3,
+        h2,
+        "sys.rekey",
+        Some((ns_id, None)),
+    );
+    ev3.details = Some(serde_json::json!({"old_threshold": 3, "new_threshold": 2}));
+    let h3 = AuditKeypair::compute_event_hash(&h2, &ev3).expect("hash ev3");
+    ev3.event_hash = encode_hex_32(&h3);
+    ev3.signature = Some(kp.sign_hash(&h3));
+    sink.record(&ev3).await.unwrap();
+
+    let (mut ev4, _) = make_signed_event_scoped(
+        &kp,
+        &node_id,
+        "boot-1",
+        4,
+        h3,
+        "sys.rekey.status",
+        Some((ns_id, None)),
+    );
+    ev4.details = Some(serde_json::Value::Null);
+    sink.record(&ev4).await.unwrap();
+
+    let page_rekey = sink
+        .query(&AuditQuery {
+            namespace_id: Some(ns_id),
+            action: Some("sys.rekey".into()),
+            offset: 0,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page_rekey.events, vec![ev3]);
+
+    let page_null = sink
+        .query(&AuditQuery {
+            namespace_id: Some(ns_id),
+            action: Some("sys.rekey.status".into()),
+            offset: 0,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page_null.events.len(), 1);
+    assert_eq!(page_null.events[0].details, None);
+}
+
+fn make_signed_event_with_details(
+    kp: &AuditKeypair,
+    node_id: &str,
+    boot_id: &str,
+    seq: u64,
+    prev_hash: [u8; 32],
+    action: &str,
+    details: Option<serde_json::Value>,
+) -> (AuditEvent, [u8; 32]) {
+    let (mut ev, _) = make_signed_event_scoped(kp, node_id, boot_id, seq, prev_hash, action, None);
+    ev.details = details;
+    let hash = AuditKeypair::compute_event_hash(&prev_hash, &ev).expect("compute event hash");
+    ev.event_hash = encode_hex_32(&hash);
+    ev.signature = Some(kp.sign_hash(&hash));
+    (ev, hash)
+}
+
+#[tokio::test]
+async fn json_file_sink_reopen_across_rename_preserves_chain_and_details() {
+    let dir = TempDirGuard::new();
+    let active_path = dir.file("audit.jsonl");
+    let rotated_path = dir.file("audit.jsonl.1");
+    let combined_path = dir.file("combined.jsonl");
+    let kp = make_keypair(0xcc);
+
+    let details_1 = serde_json::json!({"old_threshold": 3, "new_threshold": 2});
+    let details_3 = serde_json::json!({"reason": "post-rotate", "generation": 2});
+
+    let (ev1, h1) = make_signed_event_with_details(
+        &kp,
+        "node-a",
+        "boot-1",
+        1,
+        GENESIS_HASH,
+        "sys.rekey",
+        Some(details_1.clone()),
+    );
+    let (ev2, h2) =
+        make_signed_event_with_details(&kp, "node-a", "boot-1", 2, h1, "data.encrypt", None);
+    let (ev3, h3) = make_signed_event_with_details(
+        &kp,
+        "node-a",
+        "boot-1",
+        3,
+        h2,
+        "sys.rekey",
+        Some(details_3.clone()),
+    );
+    let (ev4, h4) =
+        make_signed_event_with_details(&kp, "node-a", "boot-1", 4, h3, "data.decrypt", None);
+
+    let sink = JsonFileAuditSink::open(&active_path, true).expect("open jsonl sink");
+    sink.record(&ev1).await.unwrap();
+    sink.record(&ev2).await.unwrap();
+
+    // Simulate logrotate rename + SIGHUP reopen.
+    std::fs::rename(&active_path, &rotated_path).expect("rename audit log");
+    sink.reopen().await.expect("reopen after rename");
+
+    // In-memory chain link must survive reopen against a fresh file.
+    assert_eq!(sink.last_chain_link("node-a").await.unwrap(), Some((2, h2)));
+
+    sink.record(&ev3).await.unwrap();
+    sink.record(&ev4).await.unwrap();
+    assert_eq!(sink.last_chain_link("node-a").await.unwrap(), Some((4, h4)));
+
+    let rotated_content = std::fs::read_to_string(&rotated_path).expect("read rotated");
+    let active_content = std::fs::read_to_string(&active_path).expect("read active");
+    let rotated_lines: Vec<&str> = rotated_content.lines().collect();
+    let active_lines: Vec<&str> = active_content.lines().collect();
+    assert_eq!(rotated_lines.len(), 2);
+    assert_eq!(active_lines.len(), 2);
+    assert!(!rotated_lines[1].contains("\"details\""));
+    assert!(!active_lines[1].contains("\"details\""));
+
+    let decoded_1: AuditEvent = serde_json::from_str(rotated_lines[0]).unwrap();
+    let decoded_2: AuditEvent = serde_json::from_str(rotated_lines[1]).unwrap();
+    let decoded_3: AuditEvent = serde_json::from_str(active_lines[0]).unwrap();
+    let decoded_4: AuditEvent = serde_json::from_str(active_lines[1]).unwrap();
+    assert_eq!(decoded_1.details, Some(details_1));
+    assert_eq!(decoded_2.details, None);
+    assert_eq!(decoded_3.details, Some(details_3));
+    assert_eq!(decoded_4.details, None);
+
+    std::fs::write(&combined_path, format!("{rotated_content}{active_content}"))
+        .expect("write combined");
+    let report = verify_jsonl_file(&combined_path, &kp.public_key_bytes()).expect("verify chain");
+    assert_eq!(
+        report,
+        VerificationReport {
+            total_events: 4,
+            signed_events: 4,
+            unsealed_pending_events: 0,
+            nodes_verified: 1,
+        }
+    );
+}
+
+#[tokio::test]
+async fn composite_reopen_invokes_all_children_and_honors_mode() {
+    let ok_a = Arc::new(MemoryAuditSink::with_fail_reopen(false));
+    let ok_b = Arc::new(MemoryAuditSink::with_fail_reopen(false));
+    let fail = Arc::new(MemoryAuditSink::with_fail_reopen(true));
+
+    let all_ok = CompositeAuditSink::new(
+        vec![ok_a.clone(), ok_b.clone()],
+        CompositeMode::AllMustSucceed,
+    );
+    all_ok.reopen().await.expect("all healthy reopen");
+    assert_eq!(ok_a.reopen_count(), 1);
+    assert_eq!(ok_b.reopen_count(), 1);
+
+    let all_strict = CompositeAuditSink::new(
+        vec![fail.clone(), ok_a.clone()],
+        CompositeMode::AllMustSucceed,
+    );
+    assert!(matches!(
+        all_strict.reopen().await,
+        Err(CoreError::AuditUnavailable(_))
+    ));
+    assert_eq!(fail.reopen_count(), 1);
+    assert_eq!(ok_a.reopen_count(), 2);
+
+    let lenient = CompositeAuditSink::new(
+        vec![fail.clone(), ok_b.clone()],
+        CompositeMode::AtLeastOneRequired,
+    );
+    lenient.reopen().await.expect("one child reopened");
+    assert_eq!(fail.reopen_count(), 2);
+    assert_eq!(ok_b.reopen_count(), 2);
+
+    let all_fail = CompositeAuditSink::new(
+        vec![fail.clone()],
+        CompositeMode::AtLeastOneRequired,
+    );
+    assert!(matches!(
+        all_fail.reopen().await,
+        Err(CoreError::AuditUnavailable(_))
+    ));
+    assert_eq!(fail.reopen_count(), 3);
 }

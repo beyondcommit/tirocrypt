@@ -311,7 +311,8 @@ async fn run_invalidation_listener(
 impl StorageBackend for PostgresStorage {
     async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
         let row = sqlx::query(
-            "SELECT seal_type, threshold, shares, canary_ciphertext, canary_nonce, created_at \
+            "SELECT seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
+                    generation, wrapped_rk, wrapped_rk_nonce, created_at \
              FROM seal_metadata WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -327,9 +328,12 @@ impl StorageBackend for PostgresStorage {
                 shares: from_i64_u8(i64::from(shares_i16), "shares")?,
                 canary_ciphertext: r.try_get("canary_ciphertext").map_err(map_pg_err)?,
                 canary_nonce: r.try_get("canary_nonce").map_err(map_pg_err)?,
-                generation: 1,
-                wrapped_rk: None,
-                wrapped_rk_nonce: None,
+                generation: from_i64_u32(
+                    r.try_get("generation").map_err(map_pg_err)?,
+                    "generation",
+                )?,
+                wrapped_rk: r.try_get("wrapped_rk").map_err(map_pg_err)?,
+                wrapped_rk_nonce: r.try_get("wrapped_rk_nonce").map_err(map_pg_err)?,
                 created_at: r.try_get("created_at").map_err(map_pg_err)?,
             })
         })
@@ -339,14 +343,18 @@ impl StorageBackend for PostgresStorage {
     async fn save_seal_metadata(&self, metadata: &SealMetadata) -> Result<(), CoreError> {
         sqlx::query(
             "INSERT INTO seal_metadata \
-             (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, created_at) \
-             VALUES (1, $1, $2, $3, $4, $5, $6)",
+             (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
+              generation, wrapped_rk, wrapped_rk_nonce, created_at) \
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&metadata.seal_type)
         .bind(i16::from(metadata.threshold))
         .bind(i16::from(metadata.shares))
         .bind(&metadata.canary_ciphertext)
         .bind(&metadata.canary_nonce)
+        .bind(i64::from(metadata.generation))
+        .bind(metadata.wrapped_rk.as_deref())
+        .bind(metadata.wrapped_rk_nonce.as_deref())
         .bind(metadata.created_at)
         .execute(&self.pool)
         .await
@@ -358,6 +366,64 @@ impl StorageBackend for PostgresStorage {
             }
             map_pg_err(err)
         })?;
+        Ok(())
+    }
+
+    async fn update_seal_metadata(
+        &self,
+        expected_generation: u32,
+        metadata: &SealMetadata,
+    ) -> Result<(), CoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let row = sqlx::query("SELECT generation FROM seal_metadata WHERE id = 1 FOR UPDATE")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_pg_err)?;
+
+        let Some(row) = row else {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(CoreError::Uninitialized);
+        };
+        let current_generation = from_i64_u32(
+            row.try_get("generation").map_err(map_pg_err)?,
+            "generation",
+        )?;
+        if current_generation != expected_generation {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(CoreError::Conflict(format!(
+                "seal metadata generation mismatch: expected {expected_generation}, found {current_generation}"
+            )));
+        }
+
+        let res = sqlx::query(
+            "UPDATE seal_metadata SET \
+                seal_type = $1, threshold = $2, shares = $3, canary_ciphertext = $4, \
+                canary_nonce = $5, generation = $6, wrapped_rk = $7, wrapped_rk_nonce = $8, \
+                created_at = $9 \
+             WHERE id = 1 AND generation = $10",
+        )
+        .bind(&metadata.seal_type)
+        .bind(i16::from(metadata.threshold))
+        .bind(i16::from(metadata.shares))
+        .bind(&metadata.canary_ciphertext)
+        .bind(&metadata.canary_nonce)
+        .bind(i64::from(metadata.generation))
+        .bind(metadata.wrapped_rk.as_deref())
+        .bind(metadata.wrapped_rk_nonce.as_deref())
+        .bind(metadata.created_at)
+        .bind(i64::from(expected_generation))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+
+        if res.rows_affected() != 1 {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(CoreError::Conflict(format!(
+                "seal metadata generation mismatch: expected {expected_generation}"
+            )));
+        }
+
+        tx.commit().await.map_err(map_pg_err)?;
         Ok(())
     }
 
@@ -877,6 +943,33 @@ impl StorageBackend for PostgresStorage {
         .execute(&mut *tx)
         .await
         .map_err(map_pg_err)?;
+        notify_invalidation(
+            &mut tx,
+            &InvalidationEvent::PolicyChanged {
+                namespace_id: policy.namespace_id,
+            },
+        )
+        .await?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn update_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        let mut tx = self.pool.begin().await.map_err(map_pg_err)?;
+        let res = sqlx::query(
+            "UPDATE policies SET rules = $1, updated_at = $2 WHERE id = $3 AND namespace_id = $4",
+        )
+        .bind(Json(&policy.rules))
+        .bind(policy.updated_at)
+        .bind(policy.id)
+        .bind(policy.namespace_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_pg_err)?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await.map_err(map_pg_err)?;
+            return Err(CoreError::NotFound(format!("policy {}", policy.id)));
+        }
         notify_invalidation(
             &mut tx,
             &InvalidationEvent::PolicyChanged {

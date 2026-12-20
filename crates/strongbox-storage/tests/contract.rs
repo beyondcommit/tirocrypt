@@ -86,7 +86,7 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
     let t2 = t0 + Duration::seconds(3_600);
     let t_grace = t0 + Duration::days(7);
 
-    // 1. Seal metadata set-once
+    // 1. Seal metadata set-once + CAS update_seal_metadata + wrapped_rk round-trip
     assert_eq!(store.get_seal_metadata().await.unwrap(), None);
     let seal = SealMetadata {
         seal_type: "shamir".to_string(),
@@ -99,10 +99,82 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
         wrapped_rk_nonce: None,
         created_at: t0,
     };
+    assert_eq!(
+        store.update_seal_metadata(1, &seal).await.unwrap_err(),
+        CoreError::Uninitialized
+    );
     store.save_seal_metadata(&seal).await.unwrap();
     assert_eq!(store.get_seal_metadata().await.unwrap(), Some(seal.clone()));
     let err = store.save_seal_metadata(&seal).await.unwrap_err();
     assert_eq!(err, CoreError::AlreadyInitialized);
+
+    let seal_v2 = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0xCC; 32],
+        canary_nonce: vec![0xDD; 12],
+        generation: 2,
+        wrapped_rk: Some(vec![0xEE; 48]),
+        wrapped_rk_nonce: Some(vec![0xFF; 12]),
+        created_at: t1,
+    };
+    assert!(matches!(
+        store.update_seal_metadata(2, &seal_v2).await.unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(store.get_seal_metadata().await.unwrap(), Some(seal.clone()));
+
+    store.update_seal_metadata(1, &seal_v2).await.unwrap();
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(seal_v2.clone())
+    );
+    assert!(matches!(
+        store.update_seal_metadata(1, &seal).await.unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(seal_v2.clone())
+    );
+
+    // Concurrent CAS race on generation 2 -> 3: exactly one winner.
+    let mut cas_handles = Vec::new();
+    for i in 0u8..4 {
+        let s = Arc::clone(&store);
+        let candidate = SealMetadata {
+            seal_type: "shamir".to_string(),
+            threshold: 2,
+            shares: 3,
+            canary_ciphertext: vec![i.wrapping_add(1); 32],
+            canary_nonce: vec![i.wrapping_add(20); 12],
+            generation: 3,
+            wrapped_rk: Some(vec![i.wrapping_add(40); 48]),
+            wrapped_rk_nonce: Some(vec![i.wrapping_add(60); 12]),
+            created_at: t2,
+        };
+        cas_handles.push(tokio::spawn(async move {
+            s.update_seal_metadata(2, &candidate)
+                .await
+                .map(|()| candidate)
+        }));
+    }
+    let mut cas_winners = Vec::new();
+    let mut cas_conflicts = 0usize;
+    for handle in cas_handles {
+        match handle.await.expect("cas task join") {
+            Ok(winner) => cas_winners.push(winner),
+            Err(CoreError::Conflict(_)) => cas_conflicts += 1,
+            Err(other) => panic!("unexpected CAS error: {other:?}"),
+        }
+    }
+    assert_eq!(cas_winners.len(), 1, "exactly one CAS racer must win");
+    assert_eq!(cas_conflicts, 3, "all other CAS racers must get Conflict");
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(cas_winners[0].clone())
+    );
 
     // 2. Namespace CRUD + unique slug constraint
     let ns_a = make_ns("payments", t0);
@@ -333,6 +405,77 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
     assert_eq!(matched.len(), 2);
     assert!(matched.contains(&pol_enc));
     assert!(matched.contains(&pol_dec));
+
+    // In-place update_policy updates rules & updated_at, preserves id/name/created_at & bindings.
+    let updated_rules = vec![PolicyRule {
+        effect: Effect::Allow,
+        key_spec_pattern: "card-*".to_string(),
+        actions: vec![Action::Encrypt, Action::Decrypt],
+    }];
+    let pol_enc_patch = Policy {
+        id: pol_enc.id,
+        namespace_id: ns_a.id,
+        name: "must-not-change-name".to_string(),
+        rules: updated_rules.clone(),
+        created_at: t2,
+        updated_at: t1,
+    };
+    store.update_policy(&pol_enc_patch).await.unwrap();
+
+    let mut expected_pol_enc = pol_enc.clone();
+    expected_pol_enc.rules = updated_rules;
+    expected_pol_enc.updated_at = t1;
+    assert_eq!(
+        store.get_policy_by_id(pol_enc.id).await.unwrap(),
+        Some(expected_pol_enc.clone())
+    );
+    assert_eq!(
+        store
+            .get_policy_by_name(ns_a.id, "encrypt-cards")
+            .await
+            .unwrap(),
+        Some(expected_pol_enc.clone())
+    );
+    assert_eq!(
+        store.list_bindings_for_policy(pol_enc.id).await.unwrap(),
+        vec![bind_principal.clone()]
+    );
+    assert_eq!(
+        store
+            .list_policies_for_principal(
+                ns_a.id,
+                &["mtls:spiffe://example.org/svc/checkout".to_string()],
+            )
+            .await
+            .unwrap(),
+        vec![expected_pol_enc]
+    );
+
+    let missing_pol = Policy {
+        id: Uuid::now_v7(),
+        namespace_id: ns_a.id,
+        name: "missing".to_string(),
+        rules: vec![],
+        created_at: t0,
+        updated_at: t1,
+    };
+    assert!(matches!(
+        store.update_policy(&missing_pol).await.unwrap_err(),
+        CoreError::NotFound(_)
+    ));
+
+    let wrong_ns_pol = Policy {
+        id: pol_enc.id,
+        namespace_id: ns_b.id,
+        name: "encrypt-cards".to_string(),
+        rules: vec![],
+        created_at: t0,
+        updated_at: t2,
+    };
+    assert!(matches!(
+        store.update_policy(&wrong_ns_pol).await.unwrap_err(),
+        CoreError::NotFound(_)
+    ));
 
     // Deleting policy cascades to its bindings.
     store
@@ -664,4 +807,125 @@ async fn contract_postgres_if_configured() {
         .expect("connect postgres");
     let _pool = store.pool();
     run_contract_suite(Arc::new(store)).await;
+}
+
+async fn run_save_wrapped_rk_suite(store: Arc<dyn StorageBackend>) {
+    let t0 = ts(1_766_200_000);
+    let seal = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0x11; 32],
+        canary_nonce: vec![0x22; 12],
+        generation: 4,
+        wrapped_rk: Some(vec![0x33; 48]),
+        wrapped_rk_nonce: Some(vec![0x44; 12]),
+        created_at: t0,
+    };
+    store.save_seal_metadata(&seal).await.unwrap();
+    assert_eq!(store.get_seal_metadata().await.unwrap(), Some(seal));
+}
+
+#[tokio::test]
+async fn save_seal_metadata_persists_wrapped_rk_and_generation() {
+    run_save_wrapped_rk_suite(Arc::new(InMemoryStorage::new())).await;
+    run_save_wrapped_rk_suite(Arc::new(
+        SqliteStorage::connect(":memory:")
+            .await
+            .expect("connect sqlite :memory:"),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_migrates_v01_rows_with_defaults() {
+    use sqlx::migrate::Migrator;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sqlx::Row;
+    use std::str::FromStr;
+
+    let dir = TempDbDir::new();
+    let v1_dir = dir.path.join("v1_migrations");
+    std::fs::create_dir_all(&v1_dir).expect("create v1 migrations dir");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations/sqlite/0001_init.sql"
+        ),
+        v1_dir.join("0001_init.sql"),
+    )
+    .expect("copy 0001_init.sql");
+
+    let db_url = dir.db_url();
+    let opts = SqliteConnectOptions::from_str(&db_url)
+        .expect("parse sqlite url")
+        .create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .expect("connect sqlite v1");
+
+    let v1_migrator = Migrator::new(v1_dir.as_path())
+        .await
+        .expect("build v1 migrator");
+    v1_migrator.run(&pool).await.expect("run v1 migration");
+
+    let t0 = ts(1_766_200_000);
+    let t0_str = t0.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    sqlx::query(
+        "INSERT INTO seal_metadata \
+         (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, created_at) \
+         VALUES (1, 'shamir', 3, 5, ?, ?, ?)",
+    )
+    .bind(vec![0xAAu8; 32])
+    .bind(vec![0xBBu8; 12])
+    .bind(&t0_str)
+    .execute(&pool)
+    .await
+    .expect("insert v0.1 seal_metadata");
+
+    let event_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO audit_events \
+         (event_id, node_id, boot_id, seq, timestamp, request_id, action, outcome, \
+          chain_status, prev_hash, event_hash) \
+         VALUES (?, 'node-1', 'boot-1', 1, ?, 'req-1', 'sys.unseal', 'Success', \
+                 'Signed', '00', '11')",
+    )
+    .bind(&event_id)
+    .bind(&t0_str)
+    .execute(&pool)
+    .await
+    .expect("insert v0.1 audit_events");
+    pool.close().await;
+
+    // Opening via SqliteStorage applies 0002_pre_pilot_hardening.sql cleanly.
+    let store = SqliteStorage::connect(&db_url)
+        .await
+        .expect("upgrade sqlite to 0002");
+    let loaded = store
+        .get_seal_metadata()
+        .await
+        .expect("read migrated seal_metadata")
+        .expect("row present");
+    assert_eq!(loaded.generation, 1);
+    assert_eq!(loaded.wrapped_rk, None);
+    assert_eq!(loaded.wrapped_rk_nonce, None);
+    assert_eq!(loaded.threshold, 3);
+    assert_eq!(loaded.shares, 5);
+    assert_eq!(loaded.created_at, t0);
+
+    let check_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::from_str(&db_url).unwrap())
+        .await
+        .expect("reconnect sqlite");
+    let row = sqlx::query("SELECT details_json FROM audit_events WHERE event_id = ?")
+        .bind(&event_id)
+        .fetch_one(&check_pool)
+        .await
+        .expect("fetch migrated audit row");
+    let details_json: Option<String> = row.try_get("details_json").expect("read details_json");
+    assert_eq!(details_json, None);
 }

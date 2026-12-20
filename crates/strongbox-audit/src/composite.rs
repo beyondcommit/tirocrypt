@@ -97,4 +97,43 @@ impl AuditSink for CompositeAuditSink {
         }
         Err(CoreError::InvalidInput("non-queryable sink".into()))
     }
+
+    async fn reopen(&self) -> Result<(), CoreError> {
+        if self.sinks.is_empty() {
+            return Ok(());
+        }
+
+        let mut success_count = 0usize;
+        let mut first_err: Option<CoreError> = None;
+
+        for sink in &self.sinks {
+            match sink.reopen().await {
+                Ok(()) => success_count += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        match self.mode {
+            CompositeMode::AllMustSucceed => {
+                if let Some(err) = first_err {
+                    Err(err)
+                } else {
+                    Ok(())
+                }
+            }
+            CompositeMode::AtLeastOneRequired => {
+                if success_count > 0 {
+                    Ok(())
+                } else {
+                    Err(first_err.unwrap_or_else(|| {
+                        CoreError::AuditUnavailable("all audit sinks failed to reopen".into())
+                    }))
+                }
+            }
+        }
+    }
 }

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use sqlx::error::ErrorKind;
 use sqlx::postgres::PgRow;
+use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 use strongbox_core::{
     AuditEvent, AuditOutcome, AuditPage, AuditQuery, AuditSink, AuthMethod, ChainStatus, CoreError,
@@ -115,6 +116,12 @@ fn decode_audit_event(row: PgRow) -> Result<AuditEvent, CoreError> {
         .map(|v| from_i64_u32(v, "resource_key_version"))
         .transpose()?;
     let outcome_raw: String = row.try_get("outcome").map_err(map_pg_read_err)?;
+    let details_raw: Option<Json<serde_json::Value>> =
+        row.try_get("details_json").map_err(map_pg_read_err)?;
+    let details = match details_raw {
+        None | Some(Json(serde_json::Value::Null)) => None,
+        Some(Json(value)) => Some(value),
+    };
     let chain_status_raw: String = row.try_get("chain_status").map_err(map_pg_read_err)?;
 
     Ok(AuditEvent {
@@ -134,7 +141,7 @@ fn decode_audit_event(row: PgRow) -> Result<AuditEvent, CoreError> {
         error_code: row.try_get("error_code").map_err(map_pg_read_err)?,
         aad_sha256: row.try_get("aad_sha256").map_err(map_pg_read_err)?,
         client_addr: row.try_get("client_addr").map_err(map_pg_read_err)?,
-        details: None,
+        details,
         chain_status: chain_status_from_str(&chain_status_raw)?,
         prev_hash: row.try_get("prev_hash").map_err(map_pg_read_err)?,
         event_hash: row.try_get("event_hash").map_err(map_pg_read_err)?,
@@ -148,18 +155,22 @@ impl AuditSink for PostgresAuditSink {
         let seq = to_i64_u64(event.seq, "seq")?;
         let resource_key_version = event.resource_key_version.map(i64::from);
         let auth_method = event.auth_method.map(auth_method_to_str);
+        let details_json = match event.details.as_ref() {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(Json(value)),
+        };
 
         sqlx::query(
             "INSERT INTO audit_events (
                 event_id, node_id, boot_id, seq, timestamp, request_id,
                 namespace_id, principal_id, auth_method, action,
                 resource_key_spec, resource_key_version, outcome, error_code,
-                aad_sha256, client_addr, chain_status, prev_hash, event_hash, signature
+                aad_sha256, client_addr, details_json, chain_status, prev_hash, event_hash, signature
             ) VALUES (
                 $1, $2, $3, $4, $5, $6,
                 $7, $8, $9, $10,
                 $11, $12, $13, $14,
-                $15, $16, $17, $18, $19, $20
+                $15, $16, $17, $18, $19, $20, $21
             )",
         )
         .bind(event.event_id)
@@ -178,6 +189,7 @@ impl AuditSink for PostgresAuditSink {
         .bind(event.error_code.as_deref())
         .bind(event.aad_sha256.as_deref())
         .bind(event.client_addr.as_deref())
+        .bind(details_json)
         .bind(chain_status_to_str(event.chain_status))
         .bind(&event.prev_hash)
         .bind(&event.event_hash)
@@ -239,7 +251,7 @@ impl AuditSink for PostgresAuditSink {
                 event_id, node_id, boot_id, seq, timestamp, request_id,
                 namespace_id, principal_id, auth_method, action,
                 resource_key_spec, resource_key_version, outcome, error_code,
-                aad_sha256, client_addr, chain_status, prev_hash, event_hash, signature
+                aad_sha256, client_addr, details_json, chain_status, prev_hash, event_hash, signature
              FROM audit_events
              WHERE ($1::uuid IS NULL OR namespace_id = $1)
                AND ($2::text IS NULL OR action = $2)

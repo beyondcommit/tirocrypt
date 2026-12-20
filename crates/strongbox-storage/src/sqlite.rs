@@ -243,7 +243,8 @@ fn decode_token_metadata(row: SqliteRow) -> Result<ServiceTokenMetadata, CoreErr
 impl StorageBackend for SqliteStorage {
     async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
         let row = sqlx::query(
-            "SELECT seal_type, threshold, shares, canary_ciphertext, canary_nonce, created_at \
+            "SELECT seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
+                    generation, wrapped_rk, wrapped_rk_nonce, created_at \
              FROM seal_metadata WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -257,9 +258,12 @@ impl StorageBackend for SqliteStorage {
                 shares: from_i64_u8(r.try_get("shares").map_err(map_sqlite_err)?, "shares")?,
                 canary_ciphertext: r.try_get("canary_ciphertext").map_err(map_sqlite_err)?,
                 canary_nonce: r.try_get("canary_nonce").map_err(map_sqlite_err)?,
-                generation: 1,
-                wrapped_rk: None,
-                wrapped_rk_nonce: None,
+                generation: from_i64_u32(
+                    r.try_get("generation").map_err(map_sqlite_err)?,
+                    "generation",
+                )?,
+                wrapped_rk: r.try_get("wrapped_rk").map_err(map_sqlite_err)?,
+                wrapped_rk_nonce: r.try_get("wrapped_rk_nonce").map_err(map_sqlite_err)?,
                 created_at: parse_ts(&r.try_get::<String, _>("created_at").map_err(map_sqlite_err)?)?,
             })
         })
@@ -269,14 +273,18 @@ impl StorageBackend for SqliteStorage {
     async fn save_seal_metadata(&self, metadata: &SealMetadata) -> Result<(), CoreError> {
         sqlx::query(
             "INSERT INTO seal_metadata \
-             (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, created_at) \
-             VALUES (1, ?, ?, ?, ?, ?, ?)",
+             (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
+              generation, wrapped_rk, wrapped_rk_nonce, created_at) \
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&metadata.seal_type)
         .bind(i64::from(metadata.threshold))
         .bind(i64::from(metadata.shares))
         .bind(&metadata.canary_ciphertext)
         .bind(&metadata.canary_nonce)
+        .bind(i64::from(metadata.generation))
+        .bind(metadata.wrapped_rk.as_deref())
+        .bind(metadata.wrapped_rk_nonce.as_deref())
         .bind(format_ts(metadata.created_at))
         .execute(&self.pool)
         .await
@@ -288,6 +296,69 @@ impl StorageBackend for SqliteStorage {
             }
             map_sqlite_err(err)
         })?;
+        Ok(())
+    }
+
+    async fn update_seal_metadata(
+        &self,
+        expected_generation: u32,
+        metadata: &SealMetadata,
+    ) -> Result<(), CoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(map_sqlite_err)?;
+
+        let row = sqlx::query("SELECT generation FROM seal_metadata WHERE id = 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlite_err)?;
+
+        let Some(row) = row else {
+            tx.rollback().await.map_err(map_sqlite_err)?;
+            return Err(CoreError::Uninitialized);
+        };
+        let current_generation = from_i64_u32(
+            row.try_get("generation").map_err(map_sqlite_err)?,
+            "generation",
+        )?;
+        if current_generation != expected_generation {
+            tx.rollback().await.map_err(map_sqlite_err)?;
+            return Err(CoreError::Conflict(format!(
+                "seal metadata generation mismatch: expected {expected_generation}, found {current_generation}"
+            )));
+        }
+
+        let res = sqlx::query(
+            "UPDATE seal_metadata SET \
+                seal_type = ?, threshold = ?, shares = ?, canary_ciphertext = ?, \
+                canary_nonce = ?, generation = ?, wrapped_rk = ?, wrapped_rk_nonce = ?, \
+                created_at = ? \
+             WHERE id = 1 AND generation = ?",
+        )
+        .bind(&metadata.seal_type)
+        .bind(i64::from(metadata.threshold))
+        .bind(i64::from(metadata.shares))
+        .bind(&metadata.canary_ciphertext)
+        .bind(&metadata.canary_nonce)
+        .bind(i64::from(metadata.generation))
+        .bind(metadata.wrapped_rk.as_deref())
+        .bind(metadata.wrapped_rk_nonce.as_deref())
+        .bind(format_ts(metadata.created_at))
+        .bind(i64::from(expected_generation))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlite_err)?;
+
+        if res.rows_affected() != 1 {
+            tx.rollback().await.map_err(map_sqlite_err)?;
+            return Err(CoreError::Conflict(format!(
+                "seal metadata generation mismatch: expected {expected_generation}"
+            )));
+        }
+
+        tx.commit().await.map_err(map_sqlite_err)?;
         Ok(())
     }
 
@@ -757,6 +828,25 @@ impl StorageBackend for SqliteStorage {
         .execute(&self.pool)
         .await
         .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    async fn update_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        let rules_json = serde_json::to_string(&policy.rules)
+            .map_err(|e| CoreError::Internal(format!("serialize policy rules: {e}")))?;
+        let res = sqlx::query(
+            "UPDATE policies SET rules = ?, updated_at = ? WHERE id = ? AND namespace_id = ?",
+        )
+        .bind(rules_json)
+        .bind(format_ts(policy.updated_at))
+        .bind(policy.id.to_string())
+        .bind(policy.namespace_id.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlite_err)?;
+        if res.rows_affected() == 0 {
+            return Err(CoreError::NotFound(format!("policy {}", policy.id)));
+        }
         Ok(())
     }
 

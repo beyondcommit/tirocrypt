@@ -56,6 +56,25 @@ impl StorageBackend for InMemoryStorage {
         Ok(())
     }
 
+    async fn update_seal_metadata(
+        &self,
+        expected_generation: u32,
+        metadata: &SealMetadata,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.state.write().await;
+        let Some(existing) = guard.seal_metadata.as_ref() else {
+            return Err(CoreError::Uninitialized);
+        };
+        if existing.generation != expected_generation {
+            return Err(CoreError::Conflict(format!(
+                "seal metadata generation mismatch: expected {expected_generation}, found {}",
+                existing.generation
+            )));
+        }
+        guard.seal_metadata = Some(metadata.clone());
+        Ok(())
+    }
+
     async fn create_namespace(&self, ns: &Namespace) -> Result<(), CoreError> {
         let mut guard = self.state.write().await;
         if guard.namespaces.contains_key(&ns.id) {
@@ -380,6 +399,20 @@ impl StorageBackend for InMemoryStorage {
         }
         guard.policy_names.insert(name_key, policy.id);
         guard.policies.insert(policy.id, policy.clone());
+        Ok(())
+    }
+
+    async fn update_policy(&self, policy: &Policy) -> Result<(), CoreError> {
+        let mut guard = self.state.write().await;
+        let Some(existing) = guard
+            .policies
+            .get_mut(&policy.id)
+            .filter(|p| p.namespace_id == policy.namespace_id)
+        else {
+            return Err(CoreError::NotFound(format!("policy {}", policy.id)));
+        };
+        existing.rules = policy.rules.clone();
+        existing.updated_at = policy.updated_at;
         Ok(())
     }
 
