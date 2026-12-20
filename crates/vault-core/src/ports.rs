@@ -11,11 +11,32 @@ use crate::types::{
     AuditEvent, AuditPage, AuditQuery, AuthRequest, CipherAlgorithm, CipherInput, CipherOutput,
     CiphertextMetadata, InvalidationEvent, KeySpec, KeyVersion, Namespace, Policy, PolicyBinding,
     Principal, PurgeCandidate, RotationCandidate, SealInitConfig, SealInitOutput, SealMetadata,
-    SealState, ServiceTokenMetadata, ServiceTokenRecord, UnsealProgress,
+    SealMigrationTarget, SealState, ServiceTokenMetadata, ServiceTokenRecord, UnsealProgress,
+    WrappedKeyBlob,
 };
 
 /// Object-safe boxed stream alias backed by `futures_core::Stream`.
 pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+
+/// Pluggable external wrapper (HTTP/KMS or isolated PKCS#11 helper) protecting the root key.
+#[async_trait]
+pub trait RootKeyWrapper: Send + Sync {
+    /// Static driver identifier (e.g. `"http_kms"` or `"pkcs11_uds"`).
+    fn seal_type(&self) -> &'static str;
+
+    /// Active key identifier configured for new wraps.
+    fn key_id(&self) -> &str;
+
+    /// Wraps a 32-byte root key bound to `aad`.
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError>;
+
+    /// Unwraps a previously wrapped blob, verifying `aad`.
+    async fn unwrap(
+        &self,
+        blob: &WrappedKeyBlob,
+        aad: &[u8],
+    ) -> Result<SecretBytes, CoreError>;
+}
 
 /// Pluggable root-of-trust seal boundary (Shamir, HSM/PKCS#11, TPM).
 #[async_trait]
@@ -67,6 +88,41 @@ pub trait Seal: Send + Sync {
     async fn commit_rekey_metadata(&self, _metadata: SealMetadata) -> Result<(), CoreError> {
         Err(CoreError::InvalidInput(
             "seal rekey is not supported by this seal driver".into(),
+        ))
+    }
+
+    /// Returns `true` when automatic unsealing is enabled for this seal.
+    fn auto_unseal_enabled(&self) -> bool {
+        false
+    }
+
+    /// Unseals the node using the configured external [`RootKeyWrapper`].
+    async fn auto_unseal(&self) -> Result<(), CoreError> {
+        Err(CoreError::InvalidInput(
+            "auto-unseal is not configured".into(),
+        ))
+    }
+
+    /// Refreshes cached seal metadata while `Sealed` so peer nodes observe updates.
+    async fn reload_metadata(&self, _metadata: SealMetadata) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    /// Prepares a seal migration (`shamir` <-> auto-seal) without mutating in-memory state.
+    async fn prepare_seal_migration(
+        &self,
+        _current_shares: &[SecretBytes],
+        _target: SealMigrationTarget,
+    ) -> Result<SealMetadata, CoreError> {
+        Err(CoreError::InvalidInput(
+            "seal migration is not supported by this seal driver".into(),
+        ))
+    }
+
+    /// Atomically commits newly persisted seal migration metadata into the in-memory seal.
+    async fn commit_seal_migration(&self, _metadata: SealMetadata) -> Result<(), CoreError> {
+        Err(CoreError::InvalidInput(
+            "seal migration is not supported by this seal driver".into(),
         ))
     }
 }

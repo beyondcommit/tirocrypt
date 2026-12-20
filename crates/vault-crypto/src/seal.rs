@@ -21,10 +21,24 @@ use crate::{kdf, shamir, wrap};
 pub const SEAL_TYPE: &str = "shamir";
 
 const CANARY_PLAINTEXT: &[u8] = b"vault:v1:canary-ok";
-const ROOT_KEY_LEN: usize = 32;
+pub(crate) const ROOT_KEY_LEN: usize = 32;
 const CANARY_NONCE_LEN: usize = 12;
 
-fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), CoreError> {
+pub(crate) fn validate_init_config(config: SealInitConfig) -> Result<(), CoreError> {
+    if config.threshold == 0 || config.shares == 0 {
+        return Err(CoreError::InvalidInput(
+            "threshold and shares must be at least 1".into(),
+        ));
+    }
+    if config.threshold > config.shares {
+        return Err(CoreError::InvalidInput(
+            "threshold must not exceed shares".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), CoreError> {
     let bytes = share.as_bytes();
     if bytes.len() != 1 + ROOT_KEY_LEN || bytes[0] == 0 || bytes[0] > max_shares {
         return Err(CoreError::InvalidShare);
@@ -32,7 +46,7 @@ fn validate_share(share: &SecretBytes, max_shares: u8) -> Result<(), CoreError> 
     Ok(())
 }
 
-fn validate_rekey_metadata(
+pub(crate) fn validate_rekey_metadata(
     current: &SealMetadata,
     metadata: &SealMetadata,
 ) -> Result<(), CoreError> {
@@ -51,10 +65,27 @@ fn validate_rekey_metadata(
             "rekey metadata must include wrapped_rk and wrapped_rk_nonce".into(),
         ));
     }
+    let has_auto = metadata.auto_seal_ciphertext.is_some()
+        && metadata.auto_seal_key_id.is_some()
+        && metadata.auto_seal_mechanism.is_some();
+    let no_auto = metadata.auto_seal_ciphertext.is_none()
+        && metadata.auto_seal_key_id.is_none()
+        && metadata.auto_seal_mechanism.is_none();
+    if metadata.seal_type == SEAL_TYPE {
+        if !no_auto {
+            return Err(CoreError::InvalidInput(
+                "shamir seal metadata must not include auto_seal fields".into(),
+            ));
+        }
+    } else if !has_auto {
+        return Err(CoreError::InvalidInput(
+            "auto-seal metadata must include ciphertext, key_id, and mechanism".into(),
+        ));
+    }
     Ok(())
 }
 
-fn encrypt_canary(root_key: &SecretBytes) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+pub(crate) fn encrypt_canary(root_key: &SecretBytes) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
     let canary_key = kdf::derive_seal_canary_key(root_key)?;
     let cipher = Aes256Gcm::new_from_slice(canary_key.as_bytes())
         .map_err(|_| CoreError::CryptoError("invalid canary key length".into()))?;
@@ -66,10 +97,13 @@ fn encrypt_canary(root_key: &SecretBytes) -> Result<(Vec<u8>, Vec<u8>), CoreErro
     Ok((canary_ciphertext, nonce.to_vec()))
 }
 
-fn recover_root_key(
+/// Reconstructs both the root key (`RK`) and the generation's Shamir seal key (`SK_gen`).
+///
+/// For legacy metadata with `wrapped_rk == None`, `SK_gen` is the root key itself.
+pub(crate) fn recover_root_and_seal_key(
     metadata: &SealMetadata,
     shares: &[SecretBytes],
-) -> Result<SecretBytes, CoreError> {
+) -> Result<(SecretBytes, SecretBytes), CoreError> {
     let candidate = shamir::reconstruct_secret(shares, metadata.threshold)?;
     let root_key = match (&metadata.wrapped_rk, &metadata.wrapped_rk_nonce) {
         (Some(wrapped_rk), Some(wrapped_rk_nonce)) => wrap::unwrap_root_key(
@@ -79,7 +113,7 @@ fn recover_root_key(
             wrapped_rk_nonce,
         )
         .map_err(|_| CoreError::CanaryMismatch)?,
-        (None, None) => candidate,
+        (None, None) => candidate.clone(),
         (Some(_), None) | (None, Some(_)) => {
             return Err(CoreError::CryptoError(
                 "incomplete wrapped root key metadata".into(),
@@ -87,6 +121,14 @@ fn recover_root_key(
         }
     };
     ShamirSeal::verify_canary(&root_key, metadata)?;
+    Ok((root_key, candidate))
+}
+
+pub(crate) fn recover_root_key(
+    metadata: &SealMetadata,
+    shares: &[SecretBytes],
+) -> Result<SecretBytes, CoreError> {
+    let (root_key, _seal_key) = recover_root_and_seal_key(metadata, shares)?;
     Ok(root_key)
 }
 
@@ -185,6 +227,85 @@ impl ShamirSeal {
         }
         Ok(())
     }
+
+    pub(crate) fn is_uninitialized(&self) -> bool {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        matches!(*guard, SealPhase::Uninitialized)
+    }
+
+    pub(crate) fn unseal_with_metadata_match(
+        &self,
+        expected: &SealMetadata,
+        root_key: SecretBytes,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            SealPhase::Uninitialized => Err(CoreError::Uninitialized),
+            SealPhase::Unsealed { .. } => Ok(()),
+            SealPhase::Sealed { metadata, .. } => {
+                if metadata != expected {
+                    return Err(CoreError::Conflict(
+                        "seal metadata changed during auto-unseal; retry".into(),
+                    ));
+                }
+                Self::verify_canary(&root_key, metadata)?;
+                let meta = metadata.clone();
+                *guard = SealPhase::Unsealed {
+                    metadata: meta,
+                    root_key,
+                };
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn reload_metadata_if_sealed(
+        &self,
+        metadata: SealMetadata,
+    ) -> Result<(), CoreError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            SealPhase::Uninitialized => Err(CoreError::Uninitialized),
+            SealPhase::Unsealed { .. } => Err(CoreError::Conflict(
+                "cannot reload seal metadata while unsealed".into(),
+            )),
+            SealPhase::Sealed {
+                metadata: current,
+                pending_shares,
+            } => {
+                if *current != metadata {
+                    pending_shares.clear();
+                    *current = metadata;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn commit_metadata_update(&self, metadata: SealMetadata) -> Result<(), CoreError> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match &mut *guard {
+            SealPhase::Uninitialized => Err(CoreError::Uninitialized),
+            SealPhase::Sealed {
+                metadata: current,
+                pending_shares,
+            } => {
+                validate_rekey_metadata(current, &metadata)?;
+                *current = metadata;
+                pending_shares.clear();
+                Ok(())
+            }
+            SealPhase::Unsealed {
+                metadata: current,
+                root_key,
+            } => {
+                validate_rekey_metadata(current, &metadata)?;
+                Self::verify_canary(root_key, &metadata)?;
+                *current = metadata;
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Default for ShamirSeal {
@@ -214,6 +335,7 @@ impl Seal for ShamirSeal {
             return Err(CoreError::AlreadyInitialized);
         }
 
+        validate_init_config(config)?;
         let mut raw_rk = Zeroizing::new([0u8; ROOT_KEY_LEN]);
         OsRng.fill_bytes(raw_rk.as_mut());
         let root_key = SecretBytes::from_slice(raw_rk.as_slice());
@@ -237,6 +359,9 @@ impl Seal for ShamirSeal {
             generation: 1,
             wrapped_rk: Some(wrapped_rk),
             wrapped_rk_nonce: Some(wrapped_rk_nonce),
+            auto_seal_ciphertext: None,
+            auto_seal_key_id: None,
+            auto_seal_mechanism: None,
             created_at: OffsetDateTime::now_utc(),
         };
 
@@ -363,16 +488,7 @@ impl Seal for ShamirSeal {
         current_shares: &[SecretBytes],
         new_config: SealInitConfig,
     ) -> Result<SealInitOutput, CoreError> {
-        if new_config.threshold == 0 || new_config.shares == 0 {
-            return Err(CoreError::InvalidInput(
-                "threshold and shares must be at least 1".into(),
-            ));
-        }
-        if new_config.threshold > new_config.shares {
-            return Err(CoreError::InvalidInput(
-                "threshold must not exceed shares".into(),
-            ));
-        }
+        validate_init_config(new_config)?;
 
         let metadata = {
             let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -383,6 +499,13 @@ impl Seal for ShamirSeal {
                 }
             }
         };
+
+        if metadata.seal_type != SEAL_TYPE {
+            return Err(CoreError::Conflict(
+                "persisted seal_type does not match shamir seal driver; run seal migrate first"
+                    .into(),
+            ));
+        }
 
         for share in current_shares {
             validate_share(share, metadata.shares)?;
@@ -412,6 +535,9 @@ impl Seal for ShamirSeal {
             generation: next_gen,
             wrapped_rk: Some(wrapped_rk),
             wrapped_rk_nonce: Some(wrapped_rk_nonce),
+            auto_seal_ciphertext: None,
+            auto_seal_key_id: None,
+            auto_seal_mechanism: None,
             created_at: OffsetDateTime::now_utc(),
         };
 
@@ -423,27 +549,10 @@ impl Seal for ShamirSeal {
     }
 
     async fn commit_rekey_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match &mut *guard {
-            SealPhase::Uninitialized => Err(CoreError::Uninitialized),
-            SealPhase::Sealed {
-                metadata: current,
-                pending_shares,
-            } => {
-                validate_rekey_metadata(current, &metadata)?;
-                *current = metadata;
-                pending_shares.clear();
-                Ok(())
-            }
-            SealPhase::Unsealed {
-                metadata: current,
-                root_key,
-            } => {
-                validate_rekey_metadata(current, &metadata)?;
-                Self::verify_canary(root_key, &metadata)?;
-                *current = metadata;
-                Ok(())
-            }
-        }
+        self.commit_metadata_update(metadata)
+    }
+
+    async fn reload_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
+        self.reload_metadata_if_sealed(metadata)
     }
 }

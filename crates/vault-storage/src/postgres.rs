@@ -312,7 +312,8 @@ impl StorageBackend for PostgresStorage {
     async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
         let row = sqlx::query(
             "SELECT seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
-                    generation, wrapped_rk, wrapped_rk_nonce, created_at \
+                    generation, wrapped_rk, wrapped_rk_nonce, \
+                    auto_seal_ciphertext, auto_seal_key_id, auto_seal_mechanism, created_at \
              FROM seal_metadata WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -334,6 +335,11 @@ impl StorageBackend for PostgresStorage {
                 )?,
                 wrapped_rk: r.try_get("wrapped_rk").map_err(map_pg_err)?,
                 wrapped_rk_nonce: r.try_get("wrapped_rk_nonce").map_err(map_pg_err)?,
+                auto_seal_ciphertext: r
+                    .try_get("auto_seal_ciphertext")
+                    .map_err(map_pg_err)?,
+                auto_seal_key_id: r.try_get("auto_seal_key_id").map_err(map_pg_err)?,
+                auto_seal_mechanism: r.try_get("auto_seal_mechanism").map_err(map_pg_err)?,
                 created_at: r.try_get("created_at").map_err(map_pg_err)?,
             })
         })
@@ -344,8 +350,9 @@ impl StorageBackend for PostgresStorage {
         sqlx::query(
             "INSERT INTO seal_metadata \
              (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
-              generation, wrapped_rk, wrapped_rk_nonce, created_at) \
-             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9)",
+              generation, wrapped_rk, wrapped_rk_nonce, \
+              auto_seal_ciphertext, auto_seal_key_id, auto_seal_mechanism, created_at) \
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(&metadata.seal_type)
         .bind(i16::from(metadata.threshold))
@@ -355,6 +362,9 @@ impl StorageBackend for PostgresStorage {
         .bind(i64::from(metadata.generation))
         .bind(metadata.wrapped_rk.as_deref())
         .bind(metadata.wrapped_rk_nonce.as_deref())
+        .bind(metadata.auto_seal_ciphertext.as_deref())
+        .bind(metadata.auto_seal_key_id.as_deref())
+        .bind(metadata.auto_seal_mechanism.as_deref())
         .bind(metadata.created_at)
         .execute(&self.pool)
         .await
@@ -399,8 +409,9 @@ impl StorageBackend for PostgresStorage {
             "UPDATE seal_metadata SET \
                 seal_type = $1, threshold = $2, shares = $3, canary_ciphertext = $4, \
                 canary_nonce = $5, generation = $6, wrapped_rk = $7, wrapped_rk_nonce = $8, \
-                created_at = $9 \
-             WHERE id = 1 AND generation = $10",
+                auto_seal_ciphertext = $9, auto_seal_key_id = $10, auto_seal_mechanism = $11, \
+                created_at = $12 \
+             WHERE id = 1 AND generation = $13",
         )
         .bind(&metadata.seal_type)
         .bind(i16::from(metadata.threshold))
@@ -410,6 +421,9 @@ impl StorageBackend for PostgresStorage {
         .bind(i64::from(metadata.generation))
         .bind(metadata.wrapped_rk.as_deref())
         .bind(metadata.wrapped_rk_nonce.as_deref())
+        .bind(metadata.auto_seal_ciphertext.as_deref())
+        .bind(metadata.auto_seal_key_id.as_deref())
+        .bind(metadata.auto_seal_mechanism.as_deref())
         .bind(metadata.created_at)
         .bind(i64::from(expected_generation))
         .execute(&mut *tx)

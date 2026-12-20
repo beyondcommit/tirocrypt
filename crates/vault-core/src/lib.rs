@@ -9,7 +9,8 @@ pub mod types;
 
 pub use error::CoreError;
 pub use ports::{
-    AuditSink, Authenticator, BoxStream, CipherEngine, Clock, Seal, StorageBackend, SystemClock,
+    AuditSink, Authenticator, BoxStream, CipherEngine, Clock, RootKeyWrapper, Seal, StorageBackend,
+    SystemClock,
 };
 pub use secret::SecretBytes;
 pub use types::*;
@@ -91,6 +92,7 @@ mod tests {
 
     #[test]
     fn traits_are_object_safe() {
+        fn _assert_root_key_wrapper(_: &dyn RootKeyWrapper) {}
         fn _assert_seal(_: &dyn Seal) {}
         fn _assert_cipher(_: &dyn CipherEngine) {}
         fn _assert_storage(_: &dyn StorageBackend) {}

@@ -1,0 +1,493 @@
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use async_trait::async_trait;
+use rand_core::{OsRng, RngCore};
+use vault_core::{
+    CoreError, RootKeyWrapper, Seal, SealInitConfig, SealMetadata, SealMigrationTarget, SealState,
+    SecretBytes, WrappedKeyBlob,
+};
+use vault_crypto::{auto_seal_aad, AutoSeal};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => panic!("future unexpectedly returned Pending"),
+    }
+}
+
+struct MockWrapper {
+    seal_type: &'static str,
+    key_id: String,
+    key: [u8; 32],
+    fail_wrap: AtomicBool,
+    fail_unwrap: AtomicBool,
+    corrupt_unwrap: AtomicBool,
+    wrap_calls: AtomicUsize,
+    unwrap_calls: AtomicUsize,
+}
+
+impl MockWrapper {
+    fn new(seal_type: &'static str, key_id: &str, key_byte: u8) -> Self {
+        Self {
+            seal_type,
+            key_id: key_id.to_string(),
+            key: [key_byte; 32],
+            fail_wrap: AtomicBool::new(false),
+            fail_unwrap: AtomicBool::new(false),
+            corrupt_unwrap: AtomicBool::new(false),
+            wrap_calls: AtomicUsize::new(0),
+            unwrap_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl RootKeyWrapper for MockWrapper {
+    fn seal_type(&self) -> &'static str {
+        self.seal_type
+    }
+
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
+        self.wrap_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_wrap.load(Ordering::SeqCst) {
+            return Err(CoreError::StorageError("mock wrap outage".into()));
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.key).unwrap();
+        let mut nonce = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad,
+                },
+            )
+            .map_err(|_| CoreError::CryptoError("mock wrap failed".into()))?;
+        let mut envelope = Vec::with_capacity(12 + ct.len());
+        envelope.extend_from_slice(&nonce);
+        envelope.extend_from_slice(&ct);
+        Ok(WrappedKeyBlob {
+            seal_type: self.seal_type.to_string(),
+            key_id: self.key_id.clone(),
+            mechanism: "mock-aes-gcm".to_string(),
+            ciphertext: envelope,
+        })
+    }
+
+    async fn unwrap(
+        &self,
+        blob: &WrappedKeyBlob,
+        aad: &[u8],
+    ) -> Result<SecretBytes, CoreError> {
+        self.unwrap_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_unwrap.load(Ordering::SeqCst) {
+            return Err(CoreError::StorageError("mock unwrap outage".into()));
+        }
+        if blob.seal_type != self.seal_type || blob.key_id != self.key_id {
+            return Err(CoreError::CryptoError("mock wrapper metadata mismatch".into()));
+        }
+        if blob.ciphertext.len() < 12 {
+            return Err(CoreError::CryptoError("truncated mock ciphertext".into()));
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.key).unwrap();
+        let (nonce, ct) = blob.ciphertext.split_at(12);
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload { msg: ct, aad },
+            )
+            .map_err(|_| CoreError::CryptoError("mock unwrap authentication failed".into()))?;
+        if self.corrupt_unwrap.load(Ordering::SeqCst) {
+            let mut corrupted = pt;
+            corrupted[0] ^= 0xFF;
+            return Ok(SecretBytes::new(corrupted));
+        }
+        Ok(SecretBytes::new(pt))
+    }
+}
+
+#[test]
+fn init_write_only_unwrap_failure_leaves_uninitialized() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x42));
+    wrapper.fail_unwrap.store(true, Ordering::SeqCst);
+
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    assert!(seal.auto_unseal_enabled());
+
+    let err = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap_err();
+    assert!(matches!(err, CoreError::StorageError(_)));
+    assert_eq!(block_on(seal.state()), SealState::Uninitialized);
+    assert_eq!(seal.metadata(), None);
+    assert_eq!(wrapper.wrap_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(wrapper.unwrap_calls.load(Ordering::SeqCst), 1);
+
+    // Corrupted unwrap round-trip must also fail closed and leave Uninitialized.
+    wrapper.fail_unwrap.store(false, Ordering::SeqCst);
+    wrapper.corrupt_unwrap.store(true, Ordering::SeqCst);
+    let err = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap_err();
+    assert!(matches!(err, CoreError::CryptoError(_)));
+    assert_eq!(block_on(seal.state()), SealState::Uninitialized);
+    assert_eq!(seal.metadata(), None);
+}
+
+#[test]
+fn init_auto_unseal_seal_stays_sealed_and_retry_succeeds() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x55));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    assert_eq!(init.metadata.seal_type, "pkcs11_uds");
+    assert_eq!(init.metadata.generation, 1);
+    assert!(init.metadata.auto_seal_ciphertext.is_some());
+    assert_eq!(
+        init.metadata.auto_seal_key_id.as_deref(),
+        Some("wrap-key-1")
+    );
+    assert_eq!(
+        init.metadata.auto_seal_mechanism.as_deref(),
+        Some("mock-aes-gcm")
+    );
+    assert_eq!(init.shares.len(), 3);
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+    assert!(seal.auto_unseal_enabled());
+
+    // First auto-unseal transitions to Unsealed with the exact bootstrap RK.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Calling auto_unseal again while Unsealed is an idempotent no-op.
+    let unwrap_before = wrapper.unwrap_calls.load(Ordering::SeqCst);
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(wrapper.unwrap_calls.load(Ordering::SeqCst), unwrap_before);
+
+    // Emergency seal zeroizes RK and stays Sealed until explicitly unsealed again.
+    block_on(seal.seal()).unwrap();
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap_err(), CoreError::Sealed);
+
+    // Explicit auto-unseal retry succeeds and recovers the same RK.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+}
+
+#[test]
+fn wrapper_outage_fails_closed_while_shamir_recovery_still_unseals() {
+    let wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x77));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Simulate external KMS outage during auto_unseal.
+    wrapper.fail_unwrap.store(true, Ordering::SeqCst);
+    assert!(block_on(seal.auto_unseal()).is_err());
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap_err(), CoreError::Sealed);
+
+    // Shamir recovery shares must unseal cleanly while the wrapper is completely offline.
+    let p1 = block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    assert!(p1.sealed);
+    assert_eq!(p1.progress, 1);
+    let p2 = block_on(seal.submit_unseal_share(init.shares[2].clone())).unwrap();
+    assert!(!p2.sealed);
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Booting a fresh Sealed node without any wrapper configured can still recover via shares.
+    let offline_seal = AutoSeal::new_sealed(init.metadata, None);
+    assert!(offline_seal.auto_unseal_enabled());
+    assert!(block_on(offline_seal.auto_unseal()).is_err());
+    assert_eq!(block_on(offline_seal.state()), SealState::Sealed);
+    block_on(offline_seal.submit_unseal_share(init.shares[1].clone())).unwrap();
+    let done = block_on(offline_seal.submit_unseal_share(init.shares[2].clone())).unwrap();
+    assert!(!done.sealed);
+    assert_eq!(
+        block_on(offline_seal.root_key()).unwrap(),
+        init.bootstrap_root_key
+    );
+}
+
+#[test]
+fn aad_generation_and_seal_type_mismatch_rejected() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x33));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Tampering with generation breaks auto_seal_aad("pkcs11_uds", generation).
+    let mut wrong_gen = init.metadata.clone();
+    wrong_gen.generation = 2;
+    let sealed_wrong_gen = AutoSeal::new_sealed(wrong_gen, Some(wrapper.clone()));
+    assert!(block_on(sealed_wrong_gen.auto_unseal()).is_err());
+    assert_eq!(block_on(sealed_wrong_gen.state()), SealState::Sealed);
+
+    // Re-wrapping under a different seal_type AAD must fail unwrap when loaded as pkcs11_uds.
+    let wrong_aad = auto_seal_aad("http_kms", 1);
+    let transplanted_blob = block_on(wrapper.wrap(&init.bootstrap_root_key, &wrong_aad)).unwrap();
+    let mut wrong_type_aad_meta = init.metadata.clone();
+    wrong_type_aad_meta.auto_seal_ciphertext = Some(transplanted_blob.ciphertext);
+    let sealed_wrong_aad = AutoSeal::new_sealed(wrong_type_aad_meta, Some(wrapper.clone()));
+    assert!(block_on(sealed_wrong_aad.auto_unseal()).is_err());
+    assert_eq!(block_on(sealed_wrong_aad.state()), SealState::Sealed);
+
+    // Persisted seal_type mismatch against configured wrapper returns Conflict.
+    let http_wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x33));
+    let sealed_mismatch = AutoSeal::new_sealed(init.metadata, Some(http_wrapper));
+    assert!(matches!(
+        block_on(sealed_mismatch.auto_unseal()).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(block_on(sealed_mismatch.state()), SealState::Sealed);
+}
+
+#[test]
+fn rekey_rotates_recovery_shares_and_auto_seal_blob_and_guards_mismatch() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x61));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    let old_auto_ct = init.metadata.auto_seal_ciphertext.clone().unwrap();
+
+    // Seal-type mismatch must return Conflict without mutating state.
+    let mismatch_wrapper = Arc::new(MockWrapper::new("http_kms", "kms-key-1", 0x99));
+    let mismatch_seal = AutoSeal::new_sealed(init.metadata.clone(), Some(mismatch_wrapper));
+    let err = block_on(mismatch_seal.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+    assert_eq!(mismatch_seal.metadata(), Some(init.metadata.clone()));
+
+    // Prepare rekey does NOT mutate in-memory metadata until committed.
+    let rekey = block_on(seal.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 3,
+            shares: 4,
+        },
+    ))
+    .unwrap();
+    assert_eq!(rekey.metadata.generation, 2);
+    assert_eq!(rekey.metadata.seal_type, "pkcs11_uds");
+    assert_eq!(rekey.bootstrap_root_key, init.bootstrap_root_key);
+    assert_ne!(
+        rekey.metadata.auto_seal_ciphertext.as_deref(),
+        Some(old_auto_ct.as_slice())
+    );
+    assert_eq!(seal.metadata(), Some(init.metadata.clone()));
+
+    // Commit rekey updates metadata.
+    block_on(seal.commit_rekey_metadata(rekey.metadata.clone())).unwrap();
+    assert_eq!(seal.metadata(), Some(rekey.metadata));
+
+    // Old Shamir recovery shares are now rejected.
+    block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    block_on(seal.submit_unseal_share(init.shares[1].clone())).unwrap();
+    assert_eq!(
+        block_on(seal.submit_unseal_share(init.shares[2].clone())),
+        Err(CoreError::CanaryMismatch)
+    );
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+
+    // Auto-unseal works with the new generation-2 wrapped blob.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // New recovery shares also work after sealing again.
+    block_on(seal.seal()).unwrap();
+    block_on(seal.submit_unseal_share(rekey.shares[0].clone())).unwrap();
+    block_on(seal.submit_unseal_share(rekey.shares[1].clone())).unwrap();
+    let done = block_on(seal.submit_unseal_share(rekey.shares[3].clone())).unwrap();
+    assert!(!done.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+}
+
+#[test]
+fn migrate_shamir_to_auto_to_shamir_preserves_existing_shares_and_rk() {
+    let shamir_only = AutoSeal::new_uninitialized(None);
+    assert!(!shamir_only.auto_unseal_enabled());
+
+    let init = block_on(shamir_only.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+    assert_eq!(init.metadata.seal_type, "shamir");
+    assert_eq!(init.metadata.generation, 1);
+
+    // Migrate shamir (gen 1) -> pkcs11_uds (gen 2) using the same shares.
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x88));
+    let seal = AutoSeal::new_sealed(init.metadata.clone(), Some(wrapper.clone()));
+    assert!(!seal.auto_unseal_enabled());
+
+    let auto_meta = block_on(seal.prepare_seal_migration(&init.shares[..2], SealMigrationTarget::Auto))
+        .unwrap();
+    assert_eq!(auto_meta.generation, 2);
+    assert_eq!(auto_meta.seal_type, "pkcs11_uds");
+    assert!(auto_meta.auto_seal_ciphertext.is_some());
+    assert_eq!(auto_meta.threshold, init.metadata.threshold);
+    assert_eq!(auto_meta.shares, init.metadata.shares);
+    // In-memory state must not change before commit.
+    assert_eq!(seal.metadata(), Some(init.metadata.clone()));
+
+    block_on(seal.commit_seal_migration(auto_meta.clone())).unwrap();
+    assert!(seal.auto_unseal_enabled());
+    assert_eq!(seal.metadata(), Some(auto_meta.clone()));
+
+    // Auto-unseal now recovers the original RK.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Original Shamir shares remain valid for recovery at generation 2.
+    block_on(seal.seal()).unwrap();
+    block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    let recovered = block_on(seal.submit_unseal_share(init.shares[2].clone())).unwrap();
+    assert!(!recovered.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Migrate pkcs11_uds (gen 2) -> shamir (gen 3), clearing auto_seal_* fields.
+    let shamir_meta =
+        block_on(seal.prepare_seal_migration(&init.shares[1..3], SealMigrationTarget::Shamir))
+            .unwrap();
+    assert_eq!(shamir_meta.generation, 3);
+    assert_eq!(shamir_meta.seal_type, "shamir");
+    assert_eq!(shamir_meta.auto_seal_ciphertext, None);
+    assert_eq!(shamir_meta.auto_seal_key_id, None);
+    assert_eq!(shamir_meta.auto_seal_mechanism, None);
+
+    block_on(seal.commit_seal_migration(shamir_meta.clone())).unwrap();
+    assert!(!seal.auto_unseal_enabled());
+    assert_eq!(seal.metadata(), Some(shamir_meta));
+
+    // Sealing again leaves auto_unseal unavailable, while original shares still unseal RK.
+    block_on(seal.seal()).unwrap();
+    assert!(block_on(seal.auto_unseal()).is_err());
+    block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    let done = block_on(seal.submit_unseal_share(init.shares[1].clone())).unwrap();
+    assert!(!done.sealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+}
+
+#[test]
+fn reload_metadata_updates_sealed_and_clears_stale_shares_but_rejects_unsealed() {
+    let wrapper = Arc::new(MockWrapper::new("pkcs11_uds", "wrap-key-1", 0x29));
+    let seal = AutoSeal::new_uninitialized(Some(wrapper.clone()));
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 2,
+        shares: 3,
+    }))
+    .unwrap();
+
+    // Submit 1 share against generation 1.
+    let p1 = block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    assert_eq!(p1.progress, 1);
+    assert_eq!(seal.progress(), 1);
+
+    // Reloading identical metadata preserves pending share progress.
+    block_on(seal.reload_metadata(init.metadata.clone())).unwrap();
+    assert_eq!(seal.progress(), 1);
+
+    // Prepare a generation-2 rekey externally and reload it while Sealed.
+    let peer = AutoSeal::new_sealed(init.metadata.clone(), Some(wrapper));
+    let rekey = block_on(peer.prepare_rekey(
+        &init.shares[..2],
+        SealInitConfig {
+            threshold: 2,
+            shares: 3,
+        },
+    ))
+    .unwrap();
+    block_on(seal.reload_metadata(rekey.metadata.clone())).unwrap();
+    assert_eq!(seal.metadata(), Some(rekey.metadata.clone()));
+    assert_eq!(seal.progress(), 0);
+
+    // Auto-unseal uses the freshly reloaded generation-2 metadata.
+    block_on(seal.auto_unseal()).unwrap();
+    assert_eq!(block_on(seal.state()), SealState::Unsealed);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+
+    // Reloading while Unsealed must return Conflict.
+    assert!(matches!(
+        block_on(seal.reload_metadata(init.metadata)).unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+}
+
+#[test]
+fn redacted_debug_omits_secret_and_ciphertext_bytes() {
+    let blob = WrappedKeyBlob {
+        seal_type: "pkcs11_uds".to_string(),
+        key_id: "wrap-key-1".to_string(),
+        mechanism: "aes-gcm".to_string(),
+        ciphertext: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    let blob_debug = format!("{blob:?}");
+    assert!(blob_debug.contains("REDACTED"), "got {blob_debug}");
+    assert!(!blob_debug.contains("222"));
+    assert!(!blob_debug.contains("173"));
+    assert!(!blob_debug.contains("deadbeef"));
+
+    let meta = SealMetadata {
+        seal_type: "pkcs11_uds".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0xCA, 0xFE],
+        canary_nonce: vec![0xBA, 0xBE],
+        generation: 1,
+        wrapped_rk: Some(vec![0x12, 0x34, 0x56]),
+        wrapped_rk_nonce: Some(vec![0x78, 0x9A]),
+        auto_seal_ciphertext: Some(vec![0xFE, 0xED, 0xFA, 0xCE]),
+        auto_seal_key_id: Some("wrap-key-1".to_string()),
+        auto_seal_mechanism: Some("aes-gcm".to_string()),
+        created_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let meta_debug = format!("{meta:?}");
+    for needle in ["202", "254", "186", "190", "18", "52", "86", "120", "154", "254", "237", "250", "206"] {
+        assert!(
+            !meta_debug.contains(&format!("{needle},")) && !meta_debug.contains(&format!("[{needle}")),
+            "leaked byte {needle} in {meta_debug}"
+        );
+    }
+    assert_eq!(meta_debug.matches("REDACTED").count(), 5, "got {meta_debug}");
+    assert!(meta_debug.contains("wrap-key-1"));
+    assert!(meta_debug.contains("aes-gcm"));
+}

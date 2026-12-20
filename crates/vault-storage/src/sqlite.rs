@@ -244,7 +244,8 @@ impl StorageBackend for SqliteStorage {
     async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
         let row = sqlx::query(
             "SELECT seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
-                    generation, wrapped_rk, wrapped_rk_nonce, created_at \
+                    generation, wrapped_rk, wrapped_rk_nonce, \
+                    auto_seal_ciphertext, auto_seal_key_id, auto_seal_mechanism, created_at \
              FROM seal_metadata WHERE id = 1",
         )
         .fetch_optional(&self.pool)
@@ -264,6 +265,11 @@ impl StorageBackend for SqliteStorage {
                 )?,
                 wrapped_rk: r.try_get("wrapped_rk").map_err(map_sqlite_err)?,
                 wrapped_rk_nonce: r.try_get("wrapped_rk_nonce").map_err(map_sqlite_err)?,
+                auto_seal_ciphertext: r
+                    .try_get("auto_seal_ciphertext")
+                    .map_err(map_sqlite_err)?,
+                auto_seal_key_id: r.try_get("auto_seal_key_id").map_err(map_sqlite_err)?,
+                auto_seal_mechanism: r.try_get("auto_seal_mechanism").map_err(map_sqlite_err)?,
                 created_at: parse_ts(&r.try_get::<String, _>("created_at").map_err(map_sqlite_err)?)?,
             })
         })
@@ -274,8 +280,9 @@ impl StorageBackend for SqliteStorage {
         sqlx::query(
             "INSERT INTO seal_metadata \
              (id, seal_type, threshold, shares, canary_ciphertext, canary_nonce, \
-              generation, wrapped_rk, wrapped_rk_nonce, created_at) \
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              generation, wrapped_rk, wrapped_rk_nonce, \
+              auto_seal_ciphertext, auto_seal_key_id, auto_seal_mechanism, created_at) \
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&metadata.seal_type)
         .bind(i64::from(metadata.threshold))
@@ -285,6 +292,9 @@ impl StorageBackend for SqliteStorage {
         .bind(i64::from(metadata.generation))
         .bind(metadata.wrapped_rk.as_deref())
         .bind(metadata.wrapped_rk_nonce.as_deref())
+        .bind(metadata.auto_seal_ciphertext.as_deref())
+        .bind(metadata.auto_seal_key_id.as_deref())
+        .bind(metadata.auto_seal_mechanism.as_deref())
         .bind(format_ts(metadata.created_at))
         .execute(&self.pool)
         .await
@@ -334,6 +344,7 @@ impl StorageBackend for SqliteStorage {
             "UPDATE seal_metadata SET \
                 seal_type = ?, threshold = ?, shares = ?, canary_ciphertext = ?, \
                 canary_nonce = ?, generation = ?, wrapped_rk = ?, wrapped_rk_nonce = ?, \
+                auto_seal_ciphertext = ?, auto_seal_key_id = ?, auto_seal_mechanism = ?, \
                 created_at = ? \
              WHERE id = 1 AND generation = ?",
         )
@@ -345,6 +356,9 @@ impl StorageBackend for SqliteStorage {
         .bind(i64::from(metadata.generation))
         .bind(metadata.wrapped_rk.as_deref())
         .bind(metadata.wrapped_rk_nonce.as_deref())
+        .bind(metadata.auto_seal_ciphertext.as_deref())
+        .bind(metadata.auto_seal_key_id.as_deref())
+        .bind(metadata.auto_seal_mechanism.as_deref())
         .bind(format_ts(metadata.created_at))
         .bind(i64::from(expected_generation))
         .execute(&mut *tx)

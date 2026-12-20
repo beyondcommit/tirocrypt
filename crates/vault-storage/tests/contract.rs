@@ -97,6 +97,9 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
         generation: 1,
         wrapped_rk: None,
         wrapped_rk_nonce: None,
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
         created_at: t0,
     };
     assert_eq!(
@@ -117,6 +120,9 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
         generation: 2,
         wrapped_rk: Some(vec![0xEE; 48]),
         wrapped_rk_nonce: Some(vec![0xFF; 12]),
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
         created_at: t1,
     };
     assert!(matches!(
@@ -152,6 +158,9 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
             generation: 3,
             wrapped_rk: Some(vec![i.wrapping_add(40); 48]),
             wrapped_rk_nonce: Some(vec![i.wrapping_add(60); 12]),
+            auto_seal_ciphertext: None,
+            auto_seal_key_id: None,
+            auto_seal_mechanism: None,
             created_at: t2,
         };
         cas_handles.push(tokio::spawn(async move {
@@ -174,6 +183,57 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
     assert_eq!(
         store.get_seal_metadata().await.unwrap(),
         Some(cas_winners[0].clone())
+    );
+
+    // CAS update migrating seal_type to auto-seal and back to shamir (covers Postgres too).
+    let cas_auto = SealMetadata {
+        seal_type: "pkcs11_uds".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0xD1; 32],
+        canary_nonce: vec![0xD2; 12],
+        generation: 4,
+        wrapped_rk: Some(vec![0xD3; 48]),
+        wrapped_rk_nonce: Some(vec![0xD4; 12]),
+        auto_seal_ciphertext: Some(vec![0xD5; 61]),
+        auto_seal_key_id: Some("wrap-key-1".to_string()),
+        auto_seal_mechanism: Some("aes-gcm".to_string()),
+        created_at: t2,
+    };
+    assert!(matches!(
+        store.update_seal_metadata(2, &cas_auto).await.unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(cas_winners[0].clone())
+    );
+    store.update_seal_metadata(3, &cas_auto).await.unwrap();
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(cas_auto.clone())
+    );
+    let cas_back_to_shamir = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0xE1; 32],
+        canary_nonce: vec![0xE2; 12],
+        generation: 5,
+        wrapped_rk: Some(vec![0xE3; 48]),
+        wrapped_rk_nonce: Some(vec![0xE4; 12]),
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
+        created_at: t2,
+    };
+    store
+        .update_seal_metadata(4, &cas_back_to_shamir)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(cas_back_to_shamir)
     );
 
     // 2. Namespace CRUD + unique slug constraint
@@ -821,10 +881,111 @@ async fn run_save_wrapped_rk_suite(store: Arc<dyn StorageBackend>) {
         generation: 4,
         wrapped_rk: Some(vec![0x33; 48]),
         wrapped_rk_nonce: Some(vec![0x44; 12]),
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
         created_at: t0,
     };
     store.save_seal_metadata(&seal).await.unwrap();
     assert_eq!(store.get_seal_metadata().await.unwrap(), Some(seal));
+}
+
+async fn run_auto_seal_metadata_suite(store: Arc<dyn StorageBackend>) {
+    let t0 = ts(1_766_200_000);
+    let t1 = t0 + Duration::seconds(60);
+    let t2 = t1 + Duration::seconds(60);
+
+    let auto_v1 = SealMetadata {
+        seal_type: "pkcs11_uds".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0x11; 32],
+        canary_nonce: vec![0x22; 12],
+        generation: 1,
+        wrapped_rk: Some(vec![0x33; 48]),
+        wrapped_rk_nonce: Some(vec![0x44; 12]),
+        auto_seal_ciphertext: Some(vec![0x55; 61]),
+        auto_seal_key_id: Some("tirocrypt-root-wrap".to_string()),
+        auto_seal_mechanism: Some("aes-gcm".to_string()),
+        created_at: t0,
+    };
+    store.save_seal_metadata(&auto_v1).await.unwrap();
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(auto_v1.clone())
+    );
+
+    // CAS mismatch leaves existing row and auto_seal_* columns untouched.
+    let migrated_shamir = SealMetadata {
+        seal_type: "shamir".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0x66; 32],
+        canary_nonce: vec![0x77; 12],
+        generation: 2,
+        wrapped_rk: Some(vec![0x88; 48]),
+        wrapped_rk_nonce: Some(vec![0x99; 12]),
+        auto_seal_ciphertext: None,
+        auto_seal_key_id: None,
+        auto_seal_mechanism: None,
+        created_at: t1,
+    };
+    assert!(matches!(
+        store
+            .update_seal_metadata(99, &migrated_shamir)
+            .await
+            .unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(auto_v1.clone())
+    );
+
+    // Matching CAS updates seal_type and clears auto_seal_* columns.
+    store
+        .update_seal_metadata(1, &migrated_shamir)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(migrated_shamir.clone())
+    );
+
+    // Migrating back to auto-seal updates seal_type and populates auto_seal_* columns.
+    let migrated_auto = SealMetadata {
+        seal_type: "http_kms".to_string(),
+        threshold: 2,
+        shares: 3,
+        canary_ciphertext: vec![0xAA; 32],
+        canary_nonce: vec![0xBB; 12],
+        generation: 3,
+        wrapped_rk: Some(vec![0xCC; 48]),
+        wrapped_rk_nonce: Some(vec![0xDD; 12]),
+        auto_seal_ciphertext: Some(vec![0xEE; 72]),
+        auto_seal_key_id: Some("transit-key-1".to_string()),
+        auto_seal_mechanism: Some("vault-transit".to_string()),
+        created_at: t2,
+    };
+    store
+        .update_seal_metadata(2, &migrated_auto)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_seal_metadata().await.unwrap(),
+        Some(migrated_auto)
+    );
+}
+
+#[tokio::test]
+async fn auto_seal_metadata_roundtrip_and_cas_migration() {
+    run_auto_seal_metadata_suite(Arc::new(InMemoryStorage::new())).await;
+    run_auto_seal_metadata_suite(Arc::new(
+        SqliteStorage::connect(":memory:")
+            .await
+            .expect("connect sqlite :memory:"),
+    ))
+    .await;
 }
 
 #[tokio::test]
@@ -913,6 +1074,9 @@ async fn sqlite_migrates_v01_rows_with_defaults() {
     assert_eq!(loaded.generation, 1);
     assert_eq!(loaded.wrapped_rk, None);
     assert_eq!(loaded.wrapped_rk_nonce, None);
+    assert_eq!(loaded.auto_seal_ciphertext, None);
+    assert_eq!(loaded.auto_seal_key_id, None);
+    assert_eq!(loaded.auto_seal_mechanism, None);
     assert_eq!(loaded.threshold, 3);
     assert_eq!(loaded.shares, 5);
     assert_eq!(loaded.created_at, t0);

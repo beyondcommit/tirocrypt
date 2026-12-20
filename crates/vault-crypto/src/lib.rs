@@ -2,6 +2,7 @@
 
 pub mod aead;
 pub mod audit_signer;
+pub mod auto_seal;
 pub mod envelope;
 pub mod ff1;
 pub mod gf256;
@@ -14,6 +15,7 @@ pub use aead::{
     Aes256GcmSivEngine, CipherRegistry, HkdfAes256GcmEngine, XChaCha20Poly1305Engine,
 };
 pub use audit_signer::{decode_hex_32, encode_hex_32, AuditKeypair};
+pub use auto_seal::AutoSeal;
 pub use envelope::{
     decode_binary, decode_rest, encode_binary, encode_rest, ParsedEnvelope, COMMIT_TAG_LEN,
     ENVELOPE_FORMAT_VERSION, REST_PREFIX,
@@ -24,4 +26,6 @@ pub use kdf::{
 };
 pub use seal::{ShamirSeal, SEAL_TYPE};
 pub use shamir::{reconstruct_secret, split_secret};
-pub use wrap::{unwrap_dek, unwrap_root_key, wrap_dek, wrap_root_key, DEK_LEN, WRAP_NONCE_LEN};
+pub use wrap::{
+    auto_seal_aad, unwrap_dek, unwrap_root_key, wrap_dek, wrap_root_key, DEK_LEN, WRAP_NONCE_LEN,
+};

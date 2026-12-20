@@ -16,6 +16,17 @@ const WRAP_AAD_DOMAIN: &[u8] = b"vault:v1:wrap-dek";
 const WRAP_AAD_LEN: usize = 17 + 16 + 16 + 4 + 1;
 const WRAP_RK_AAD_DOMAIN: &[u8] = b"vault:v1:wrap-rk";
 const WRAP_RK_AAD_LEN: usize = 16 + 4;
+const AUTO_SEAL_AAD_DOMAIN: &[u8] = b"vault:v1:auto-seal-rk";
+
+/// Builds deterministic, generation- and seal-type-bound AAD for external root-key wrapping:
+/// `"vault:v1:auto-seal-rk" || generation.to_be_bytes() || seal_type.as_bytes()`.
+pub fn auto_seal_aad(seal_type: &str, generation: u32) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(AUTO_SEAL_AAD_DOMAIN.len() + 4 + seal_type.len());
+    aad.extend_from_slice(AUTO_SEAL_AAD_DOMAIN);
+    aad.extend_from_slice(&generation.to_be_bytes());
+    aad.extend_from_slice(seal_type.as_bytes());
+    aad
+}
 
 fn build_wrap_rk_aad(generation: u32) -> [u8; WRAP_RK_AAD_LEN] {
     let mut aad = [0u8; WRAP_RK_AAD_LEN];
@@ -311,5 +322,15 @@ mod tests {
         assert!(wrap_root_key(&seal_key, 1, &short_key).is_err());
         assert!(unwrap_root_key(&short_key, 1, &wrapped, &nonce).is_err());
         assert!(unwrap_root_key(&seal_key, 1, &wrapped, &[0u8; 11]).is_err());
+    }
+
+    #[test]
+    fn auto_seal_aad_encodes_domain_generation_and_seal_type() {
+        let mut expected = b"vault:v1:auto-seal-rk".to_vec();
+        expected.extend_from_slice(&7u32.to_be_bytes());
+        expected.extend_from_slice(b"pkcs11_uds");
+        assert_eq!(auto_seal_aad("pkcs11_uds", 7), expected);
+        assert_ne!(auto_seal_aad("pkcs11_uds", 7), auto_seal_aad("pkcs11_uds", 8));
+        assert_ne!(auto_seal_aad("pkcs11_uds", 7), auto_seal_aad("http_kms", 7));
     }
 }

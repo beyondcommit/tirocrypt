@@ -366,8 +366,35 @@ fn default_generation() -> u32 {
     1
 }
 
+/// Opaque root-key envelope produced by a [`crate::ports::RootKeyWrapper`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedKeyBlob {
+    pub seal_type: String,
+    pub key_id: String,
+    pub mechanism: String,
+    pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for WrappedKeyBlob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrappedKeyBlob")
+            .field("seal_type", &self.seal_type)
+            .field("key_id", &self.key_id)
+            .field("mechanism", &self.mechanism)
+            .field("ciphertext", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Target seal mode for [`crate::ports::Seal::prepare_seal_migration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SealMigrationTarget {
+    Shamir,
+    Auto,
+}
+
 /// Persisted seal parameters and encrypted canary verification tag.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealMetadata {
     pub seal_type: String,
     pub threshold: u8,
@@ -380,8 +407,39 @@ pub struct SealMetadata {
     pub wrapped_rk: Option<Vec<u8>>,
     #[serde(default)]
     pub wrapped_rk_nonce: Option<Vec<u8>>,
+    #[serde(default)]
+    pub auto_seal_ciphertext: Option<Vec<u8>>,
+    #[serde(default)]
+    pub auto_seal_key_id: Option<String>,
+    #[serde(default)]
+    pub auto_seal_mechanism: Option<String>,
     #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for SealMetadata {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealMetadata")
+            .field("seal_type", &self.seal_type)
+            .field("threshold", &self.threshold)
+            .field("shares", &self.shares)
+            .field("canary_ciphertext", &"[REDACTED]")
+            .field("canary_nonce", &"[REDACTED]")
+            .field("generation", &self.generation)
+            .field("wrapped_rk", &self.wrapped_rk.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "wrapped_rk_nonce",
+                &self.wrapped_rk_nonce.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "auto_seal_ciphertext",
+                &self.auto_seal_ciphertext.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("auto_seal_key_id", &self.auto_seal_key_id)
+            .field("auto_seal_mechanism", &self.auto_seal_mechanism)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 /// Progress status for an in-flight seal rekey operation.
