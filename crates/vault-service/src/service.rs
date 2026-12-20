@@ -15,9 +15,9 @@ use vault_core::{
     AuditSink, AuthMethod, CipherAlgorithm, CipherEngine, CipherInput, CipherUsage, Clock,
     CoreError, Effect, InvalidationEvent, KeySpec, KeyState, KeyUsageFlags, KeyVersion,
     KeyVersionMetadata, Namespace, Page, Pagination, Policy, PolicyBinding, PolicyRule, Principal,
-    RekeyStatus, RotationPolicy, Seal, SealInitConfig, SealMetadata, SealState, SecretBytes,
-    ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType, UnsealProgress,
-    VersionState,
+    RekeyStatus, RotationPolicy, Seal, SealInitConfig, SealMetadata, SealMigrationTarget,
+    SealState, SecretBytes, ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType,
+    UnsealProgress, VersionState,
 };
 use vault_crypto::{
     derive_namespace_kek, derive_token_hash_key, encode_hex_32, hash_token, unwrap_dek, wrap_dek,
@@ -87,6 +87,7 @@ pub struct SealStatusResponse {
     pub shares: Option<u8>,
     pub progress: u8,
     pub generation: u32,
+    pub auto_unseal_enabled: bool,
 }
 
 /// Parameters for starting a quorum-authorized Shamir seal rekey session.
@@ -152,6 +153,7 @@ pub struct InitResponse {
     pub default_namespace_id: Uuid,
     pub system_admin_policy_id: Uuid,
     pub metadata: SealMetadata,
+    pub auto_unseal_warning: Option<String>,
 }
 
 /// Result of a fail-safe seal or shutdown-seal call.
@@ -602,6 +604,19 @@ fn paginate_vec<T>(items: Vec<T>, pagination: Pagination) -> Page<T> {
     }
 }
 
+fn auto_unseal_audit_details(meta: &SealMetadata) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "seal_type".into(),
+        serde_json::Value::from(meta.seal_type.clone()),
+    );
+    map.insert("generation".into(), serde_json::Value::from(meta.generation));
+    if let Some(key_id) = &meta.auto_seal_key_id {
+        map.insert("key_id".into(), serde_json::Value::from(key_id.clone()));
+    }
+    serde_json::Value::Object(map)
+}
+
 fn is_auditable_crypto_error(err: &CoreError) -> Option<AuditOutcome> {
     match err {
         CoreError::KeyDisabled
@@ -868,12 +883,16 @@ impl VaultService {
         }
     }
 
-    /// Returns seal type, lifecycle state, progress, generation, and Shamir parameters when initialized.
+    /// Returns seal type, lifecycle state, progress, generation, auto-unseal flag, and Shamir parameters when initialized.
     pub async fn seal_status(&self) -> SealStatusResponse {
         let state = self.seal.state().await;
         let meta = match self.seal.metadata() {
             Some(m) => Some(m),
             None => self.storage.get_seal_metadata().await.ok().flatten(),
+        };
+        let auto_unseal_enabled = match &meta {
+            Some(m) => m.seal_type != "shamir" && m.auto_seal_ciphertext.is_some(),
+            None => self.seal.auto_unseal_enabled(),
         };
         SealStatusResponse {
             state,
@@ -884,6 +903,7 @@ impl VaultService {
             shares: meta.as_ref().map(|m| m.shares),
             progress: self.seal.progress(),
             generation: meta.as_ref().map_or(0, |m| m.generation),
+            auto_unseal_enabled,
         }
     }
 
@@ -894,7 +914,10 @@ impl VaultService {
 
     /// Initializes the seal, `"default"` namespace, `"system-admin"` policy, and bootstrap token.
     ///
-    /// The node remains `Sealed` until `threshold` unseal shares are submitted.
+    /// For `shamir` seals, the node remains `Sealed` until `threshold` unseal shares are submitted.
+    /// For auto-unseal drivers, the node attempts immediate auto-unseal after persistence; if that
+    /// post-persist step fails, the node fails safe to `Sealed` and still returns the recovery
+    /// shares and bootstrap token with `auto_unseal_warning`.
     pub async fn init(&self, req: InitRequest) -> Result<InitResponse, CoreError> {
         let now = self.clock.now();
         let ttl = duration_from_secs(
@@ -905,6 +928,7 @@ impl VaultService {
             .checked_add(ttl)
             .ok_or_else(|| CoreError::InvalidInput("bootstrap token expiry overflow".into()))?;
 
+        let should_auto_unseal = self.seal.auto_unseal_enabled();
         let init_out = self
             .seal
             .initialize(SealInitConfig {
@@ -975,12 +999,51 @@ impl VaultService {
             })
             .await?;
 
+        let mut auto_unseal_warning = None;
+        if should_auto_unseal
+            && init_out.metadata.seal_type != "shamir"
+            && init_out.metadata.auto_seal_ciphertext.is_some()
+        {
+            let details = auto_unseal_audit_details(&init_out.metadata);
+            let pre_epoch = self.cache.epoch();
+            let auto_res = match self.seal.auto_unseal().await {
+                Ok(()) => {
+                    self.attach_unsealed_runtime("sys.auto_unseal_complete", Some(details))
+                        .await
+                }
+                Err(err) => {
+                    self.record_auto_unseal_failed(&err, Some(details)).await;
+                    Err(err)
+                }
+            };
+            if let Err(err) = auto_res {
+                // Fail safe to Sealed only if no concurrent cycle superseded pre_epoch.
+                let _lifecycle = self.lifecycle_lock.lock().await;
+                if self.cache.epoch() == pre_epoch {
+                    let _ = self.seal.seal().await;
+                    self.cache.clear_and_zeroize();
+                    let _ = self.audit_chain.detach_keypair().await;
+                }
+                tracing::warn!(
+                    error_code = error_code(&err),
+                    seal_type = %init_out.metadata.seal_type,
+                    generation = init_out.metadata.generation,
+                    "post-init auto-unseal failed; node left Sealed"
+                );
+                auto_unseal_warning = Some(format!(
+                    "auto-unseal failed after init ({}): node remains Sealed; retry auto-unseal or unseal with recovery shares ({err})",
+                    error_code(&err)
+                ));
+            }
+        }
+
         Ok(InitResponse {
             shares: init_out.shares,
             bootstrap_token,
             default_namespace_id: default_ns.id,
             system_admin_policy_id: sys_admin_policy.id,
             metadata: init_out.metadata,
+            auto_unseal_warning,
         })
     }
 
@@ -1031,10 +1094,65 @@ impl VaultService {
             return Ok(progress);
         }
 
+        self.attach_unsealed_runtime("sys.unseal_complete", None)
+            .await?;
+
+        Ok(progress)
+    }
+
+    /// Reloads the latest persisted seal metadata while `Sealed` and unseals via the configured
+    /// external auto-unseal wrapper. Idempotent when already `Unsealed`.
+    pub async fn auto_unseal(&self) -> Result<SealStatusResponse, CoreError> {
+        match self.seal.state().await {
+            SealState::Uninitialized => return Err(CoreError::Uninitialized),
+            SealState::Unsealed => return Ok(self.seal_status().await),
+            SealState::Sealed => {}
+        }
+
+        let loaded_meta = match self.storage.get_seal_metadata().await? {
+            Some(meta) => {
+                if let Err(err) = self.seal.reload_metadata(meta.clone()).await {
+                    if matches!(err, CoreError::Conflict(_))
+                        && self.seal.state().await == SealState::Unsealed
+                    {
+                        return Ok(self.seal_status().await);
+                    }
+                    self.record_auto_unseal_failed(&err, Some(auto_unseal_audit_details(&meta)))
+                        .await;
+                    return Err(err);
+                }
+                Some(meta)
+            }
+            None => self.seal.metadata(),
+        };
+
+        let details = loaded_meta.as_ref().map(auto_unseal_audit_details);
+        if let Err(err) = self.seal.auto_unseal().await {
+            self.record_auto_unseal_failed(&err, details).await;
+            return Err(err);
+        }
+
+        let post_details = self
+            .seal
+            .metadata()
+            .as_ref()
+            .or(loaded_meta.as_ref())
+            .map(auto_unseal_audit_details);
+        self.attach_unsealed_runtime("sys.auto_unseal_complete", post_details)
+            .await?;
+
+        Ok(self.seal_status().await)
+    }
+
+    async fn attach_unsealed_runtime(
+        &self,
+        action: &str,
+        details: Option<serde_json::Value>,
+    ) -> Result<(), CoreError> {
         let attach_epoch = {
             let _lifecycle = self.lifecycle_lock.lock().await;
             if self.audit_chain.has_keypair().await {
-                return Ok(progress);
+                return Ok(());
             }
 
             let cache_epoch = self.cache.epoch();
@@ -1045,8 +1163,22 @@ impl VaultService {
                 }
                 Err(err) => return Err(err),
             };
-            let audit_keypair = AuditKeypair::from_root_key(&root_key)?;
-            let token_hash_key = derive_token_hash_key(&root_key)?;
+            let audit_keypair = match AuditKeypair::from_root_key(&root_key) {
+                Ok(kp) => kp,
+                Err(err) => {
+                    let _ = self.seal.seal().await;
+                    self.cache.clear_and_zeroize();
+                    return Err(err);
+                }
+            };
+            let token_hash_key = match derive_token_hash_key(&root_key) {
+                Ok(k) => k,
+                Err(err) => {
+                    let _ = self.seal.seal().await;
+                    self.cache.clear_and_zeroize();
+                    return Err(err);
+                }
+            };
             drop(root_key);
 
             let last_link = match self.audit_chain.last_chain_link().await {
@@ -1072,19 +1204,22 @@ impl VaultService {
 
         if let Err(err) = self
             .audit_chain
-            .record(AuditEventDraft {
-                request_id: Uuid::now_v7().to_string(),
-                namespace_id: None,
-                principal_id: None,
-                auth_method: None,
-                action: "sys.unseal_complete".into(),
-                resource_key_spec: None,
-                resource_key_version: None,
-                outcome: AuditOutcome::Success,
-                error_code: None,
-                aad_sha256: None,
-                client_addr: None,
-            })
+            .record_with_details(
+                AuditEventDraft {
+                    request_id: Uuid::now_v7().to_string(),
+                    namespace_id: None,
+                    principal_id: None,
+                    auth_method: None,
+                    action: action.to_string(),
+                    resource_key_spec: None,
+                    resource_key_version: None,
+                    outcome: AuditOutcome::Success,
+                    error_code: None,
+                    aad_sha256: None,
+                    client_addr: None,
+                },
+                details,
+            )
             .await
         {
             // Fail closed: roll back only if no newer seal/unseal cycle superseded this epoch.
@@ -1097,7 +1232,40 @@ impl VaultService {
             return Err(err);
         }
 
-        Ok(progress)
+        Ok(())
+    }
+
+    async fn record_auto_unseal_failed(
+        &self,
+        err: &CoreError,
+        details: Option<serde_json::Value>,
+    ) {
+        if let Err(audit_err) = self
+            .audit_chain
+            .record_with_details(
+                AuditEventDraft {
+                    request_id: Uuid::now_v7().to_string(),
+                    namespace_id: None,
+                    principal_id: None,
+                    auth_method: None,
+                    action: "sys.auto_unseal_failed".into(),
+                    resource_key_spec: None,
+                    resource_key_version: None,
+                    outcome: AuditOutcome::Error,
+                    error_code: Some(error_code(err).to_string()),
+                    aad_sha256: None,
+                    client_addr: None,
+                },
+                details,
+            )
+            .await
+        {
+            tracing::warn!(
+                audit_error = %audit_err,
+                error_code = error_code(err),
+                "failed to record sys.auto_unseal_failed audit event"
+            );
+        }
     }
 
     /// Fail-safe emergency seal: always zeroizes key material and transitions to `Sealed`
@@ -1216,6 +1384,13 @@ impl VaultService {
                 return Err(CoreError::Conflict("a rekey session is already active".into()));
             }
             let current_meta = self.current_seal_metadata().await?;
+            let configured_seal_type = self.seal.seal_type();
+            if current_meta.seal_type != configured_seal_type {
+                return Err(CoreError::Conflict(format!(
+                    "persisted seal_type '{}' does not match configured seal type '{configured_seal_type}'; run seal migrate first",
+                    current_meta.seal_type
+                )));
+            }
 
             let mut raw_nonce = Zeroizing::new([0u8; REKEY_NONCE_LEN]);
             OsRng.fill_bytes(raw_nonce.as_mut());
@@ -1495,6 +1670,82 @@ impl VaultService {
             shares: Some(new_shares),
             audit_warning,
         })
+    }
+
+    /// Migrates the persisted seal between `shamir` and the configured auto-seal wrapper
+    /// (or re-wraps under a rotated active key/mechanism), preserving existing Shamir recovery shares.
+    pub async fn migrate_seal(
+        &self,
+        ctx: &RequestContext,
+        target: SealMigrationTarget,
+        shares: Vec<SecretBytes>,
+    ) -> Result<SealStatusResponse, CoreError> {
+        self.ensure_unsealed().await?;
+        self.authorize_system(ctx, Action::SystemAdmin).await?;
+
+        let (new_meta, target_label) = {
+            let session_slot = self.lifecycle_lock.lock().await;
+            match self.seal.state().await {
+                SealState::Uninitialized => return Err(CoreError::Uninitialized),
+                SealState::Sealed => return Err(CoreError::Sealed),
+                SealState::Unsealed => {}
+            }
+            if session_slot.is_some() {
+                return Err(CoreError::Conflict(
+                    "cannot migrate seal while a rekey is in progress".into(),
+                ));
+            }
+
+            let current_gen = self.current_seal_metadata().await?.generation;
+            let new_meta = self.seal.prepare_seal_migration(&shares, target).await?;
+            drop(shares);
+
+            self.storage
+                .update_seal_metadata(current_gen, &new_meta)
+                .await?;
+
+            if let Err(err) = self.seal.commit_seal_migration(new_meta.clone()).await {
+                tracing::error!(
+                    generation = new_meta.generation,
+                    seal_type = %new_meta.seal_type,
+                    error = %err,
+                    "seal migration persisted at new generation but in-memory commit failed"
+                );
+                return Err(err);
+            }
+
+            let target_label = match target {
+                SealMigrationTarget::Shamir => "shamir",
+                SealMigrationTarget::Auto => "auto",
+            };
+            (new_meta, target_label)
+        };
+
+        let mut details = serde_json::Map::new();
+        details.insert("target".into(), serde_json::Value::from(target_label));
+        details.insert(
+            "seal_type".into(),
+            serde_json::Value::from(new_meta.seal_type.clone()),
+        );
+        details.insert(
+            "generation".into(),
+            serde_json::Value::from(new_meta.generation),
+        );
+        if let Some(key_id) = &new_meta.auto_seal_key_id {
+            details.insert("key_id".into(), serde_json::Value::from(key_id.clone()));
+        }
+        if let Some(mechanism) = &new_meta.auto_seal_mechanism {
+            details.insert(
+                "mechanism".into(),
+                serde_json::Value::from(mechanism.clone()),
+            );
+        }
+        let draft = base_ctx_draft(ctx, None, "sys.seal_migrate", AuditOutcome::Success);
+        self.audit_chain
+            .record_with_details(draft, Some(serde_json::Value::Object(details)))
+            .await?;
+
+        Ok(self.seal_status().await)
     }
 
     async fn current_seal_metadata(&self) -> Result<SealMetadata, CoreError> {

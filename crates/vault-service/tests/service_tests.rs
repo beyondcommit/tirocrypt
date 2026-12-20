@@ -10,13 +10,14 @@ use vault_core::{
     Action, AuditEvent, AuditOutcome, AuditPage, AuditQuery, AuditSink, AuthMethod, AuthRequest,
     Authenticator, BoxStream, ChainStatus, CipherAlgorithm, Clock, CoreError, Effect,
     InvalidationEvent, KeySpec, KeyState, KeyUsageFlags, KeyVersion, Namespace, Pagination, Policy,
-    PolicyBinding, PolicyRule, Principal, PurgeCandidate, RotationCandidate, RotationPolicy, Seal,
-    SealMetadata, SealState, SecretBytes, ServiceTokenMetadata, ServiceTokenRecord, StorageBackend,
-    SubjectType, VersionState,
+    PolicyBinding, PolicyRule, Principal, PurgeCandidate, RootKeyWrapper, RotationCandidate,
+    RotationPolicy, Seal, SealMetadata, SealMigrationTarget, SealState, SecretBytes,
+    ServiceTokenMetadata, ServiceTokenRecord, StorageBackend, SubjectType, VersionState,
+    WrappedKeyBlob,
 };
 use vault_core::types::{SealInitConfig, SealInitOutput, UnsealProgress};
 use vault_crypto::{
-    derive_namespace_kek, encode_hex_32, wrap_dek, CipherRegistry, ShamirSeal,
+    derive_namespace_kek, encode_hex_32, wrap_dek, AutoSeal, CipherRegistry, ShamirSeal,
 };
 use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
@@ -3930,4 +3931,838 @@ async fn batch_forensic_audit_records_upfront_error_and_item_error_counts() {
     assert_eq!(enc_dis_ev.outcome, AuditOutcome::Denied);
     assert_eq!(enc_dis_ev.error_code.as_deref(), Some("KEY_DISABLED"));
     assert_eq!(enc_dis_ev.resource_key_spec.as_deref(), Some("batch-forensic"));
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Unseal Lifecycle, Migration, and Audit Tests
+// ---------------------------------------------------------------------------
+
+struct MockRootKeyWrapper {
+    seal_type: &'static str,
+    key_id: String,
+    key: [u8; 32],
+    fail_wrap: AtomicBool,
+    fail_unwrap: AtomicBool,
+    /// When non-zero, decrements on each `unwrap` and fails once it reaches 0.
+    fail_unwrap_after: std::sync::atomic::AtomicUsize,
+}
+
+impl MockRootKeyWrapper {
+    fn new(seal_type: &'static str, key_id: &str, key_byte: u8) -> Self {
+        Self {
+            seal_type,
+            key_id: key_id.to_string(),
+            key: [key_byte; 32],
+            fail_wrap: AtomicBool::new(false),
+            fail_unwrap: AtomicBool::new(false),
+            fail_unwrap_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    fn keystream_block(key: &[u8; 32], aad: &[u8], tag_kind: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(tag_kind);
+        h.update((aad.len() as u64).to_be_bytes());
+        h.update(aad);
+        h.finalize().into()
+    }
+
+    fn mac_tag(key: &[u8; 32], aad: &[u8], ct: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(key);
+        h.update(b"mock-mac");
+        h.update((aad.len() as u64).to_be_bytes());
+        h.update(aad);
+        h.update((ct.len() as u64).to_be_bytes());
+        h.update(ct);
+        h.finalize().into()
+    }
+}
+
+#[async_trait]
+impl RootKeyWrapper for MockRootKeyWrapper {
+    fn seal_type(&self) -> &'static str {
+        self.seal_type
+    }
+
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
+        if self.fail_wrap.load(Ordering::SeqCst) {
+            return Err(CoreError::StorageError("mock wrap outage".into()));
+        }
+        let ks = Self::keystream_block(&self.key, aad, b"mock-enc");
+        let pt = plaintext.as_bytes();
+        let mut ct = Vec::with_capacity(pt.len() + 32);
+        for (i, b) in pt.iter().enumerate() {
+            ct.push(b ^ ks[i % ks.len()]);
+        }
+        let tag = Self::mac_tag(&self.key, aad, &ct);
+        ct.extend_from_slice(&tag);
+        Ok(WrappedKeyBlob {
+            seal_type: self.seal_type.to_string(),
+            key_id: self.key_id.clone(),
+            mechanism: "mock-sha256-ctr".to_string(),
+            ciphertext: ct,
+        })
+    }
+
+    async fn unwrap(&self, blob: &WrappedKeyBlob, aad: &[u8]) -> Result<SecretBytes, CoreError> {
+        if self.fail_unwrap.load(Ordering::SeqCst) {
+            return Err(CoreError::StorageError("mock unwrap outage".into()));
+        }
+        let rem = self.fail_unwrap_after.load(Ordering::SeqCst);
+        if rem != usize::MAX {
+            if rem == 0 {
+                return Err(CoreError::StorageError("mock unwrap delayed outage".into()));
+            }
+            self.fail_unwrap_after.store(rem - 1, Ordering::SeqCst);
+        }
+        if blob.seal_type != self.seal_type || blob.key_id != self.key_id || blob.ciphertext.len() < 32 {
+            return Err(CoreError::CryptoError("mock wrapper metadata mismatch".into()));
+        }
+        let split = blob.ciphertext.len() - 32;
+        let (ct, tag) = blob.ciphertext.split_at(split);
+        let expected_tag = Self::mac_tag(&self.key, aad, ct);
+        if tag != expected_tag {
+            return Err(CoreError::CryptoError("mock unwrap authentication failed".into()));
+        }
+        let ks = Self::keystream_block(&self.key, aad, b"mock-enc");
+        let mut pt = Vec::with_capacity(ct.len());
+        for (i, b) in ct.iter().enumerate() {
+            pt.push(b ^ ks[i % ks.len()]);
+        }
+        Ok(SecretBytes::from_slice(&pt))
+    }
+}
+
+struct AutoHarness {
+    service: VaultService,
+    storage: Arc<InMemoryStorage>,
+    seal: Arc<AutoSeal>,
+    audit: Arc<FaultableAuditSink>,
+    auth: TokenAuthenticator,
+}
+
+fn make_auto_harness(wrapper: Option<Arc<MockRootKeyWrapper>>) -> AutoHarness {
+    let storage = Arc::new(InMemoryStorage::new());
+    let dyn_wrapper = wrapper.map(|w| w as Arc<dyn RootKeyWrapper>);
+    let seal = Arc::new(AutoSeal::new_uninitialized(dyn_wrapper));
+    let ciphers = Arc::new(CipherRegistry::new_default());
+    let audit = Arc::new(FaultableAuditSink::new());
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-auto-1".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        ciphers,
+        audit.clone(),
+        clock.clone(),
+    );
+    let auth = TokenAuthenticator::new(storage.clone(), seal.clone(), clock);
+    AutoHarness {
+        service,
+        storage,
+        seal,
+        audit,
+        auth,
+    }
+}
+
+struct FailOnActionAuditSink {
+    inner: FaultableAuditSink,
+    fail_action: &'static str,
+    enabled: AtomicBool,
+}
+
+impl FailOnActionAuditSink {
+    fn new(fail_action: &'static str) -> Self {
+        Self {
+            inner: FaultableAuditSink::new(),
+            fail_action,
+            enabled: AtomicBool::new(true),
+        }
+    }
+}
+
+#[async_trait]
+impl AuditSink for FailOnActionAuditSink {
+    async fn record(&self, event: &AuditEvent) -> Result<(), CoreError> {
+        if self.enabled.load(Ordering::SeqCst) && event.action == self.fail_action {
+            return Err(CoreError::AuditUnavailable("injected action audit failure".into()));
+        }
+        self.inner.record(event).await
+    }
+
+    async fn last_chain_link(&self, node_id: &str) -> Result<Option<(u64, [u8; 32])>, CoreError> {
+        self.inner.last_chain_link(node_id).await
+    }
+
+    async fn query(&self, q: &AuditQuery) -> Result<AuditPage, CoreError> {
+        self.inner.query(q).await
+    }
+}
+
+#[tokio::test]
+async fn auto_seal_init_auto_unseals_and_audits_safely() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "key-v1", 0x42));
+    let h = make_auto_harness(Some(wrapper));
+
+    let pre = h.service.seal_status().await;
+    assert_eq!(pre.state, SealState::Uninitialized);
+    assert_eq!(pre.seal_type, "mock_kms");
+    assert!(pre.auto_unseal_enabled);
+
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    assert!(init.auto_unseal_warning.is_none());
+    assert_eq!(init.shares.len(), 3);
+    assert_eq!(init.metadata.seal_type, "mock_kms");
+
+    let status = h.service.seal_status().await;
+    assert_eq!(status.state, SealState::Unsealed);
+    assert_eq!(status.seal_type, "mock_kms");
+    assert!(status.auto_unseal_enabled);
+    assert_eq!(status.generation, 1);
+
+    let pubkey = h.service.audit_pubkey().await.expect("audit pubkey");
+    let events = h.audit.events();
+    let init_ev = events.iter().find(|e| e.action == "sys.init").unwrap();
+    assert_eq!(init_ev.chain_status, ChainStatus::UnsealedPending);
+    let auto_ev = events
+        .iter()
+        .find(|e| e.action == "sys.auto_unseal_complete")
+        .unwrap();
+    assert_eq!(auto_ev.chain_status, ChainStatus::Signed);
+    assert!(auto_ev.signature.is_some());
+    assert_eq!(
+        auto_ev.details,
+        Some(serde_json::json!({
+            "seal_type": "mock_kms",
+            "generation": 1,
+            "key_id": "key-v1",
+        }))
+    );
+
+    // Verify signed chain passes verification and contains zero secret bytes.
+    let signed: Vec<_> = events
+        .iter()
+        .filter(|e| e.chain_status == ChainStatus::Signed)
+        .cloned()
+        .collect();
+    verify_events(&signed, &pubkey).unwrap();
+
+    let ev_json = serde_json::to_string(&events).unwrap();
+    let token_str = std::str::from_utf8(init.bootstrap_token.as_bytes()).unwrap();
+    assert!(!ev_json.contains(token_str));
+    if let Some(ct) = &init.metadata.auto_seal_ciphertext {
+        assert!(!ev_json.contains(&encode_hex_32(ct[..32].try_into().unwrap())));
+    }
+
+    // Bootstrap token works immediately.
+    let admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("bootstrap principal");
+    let ns = h
+        .service
+        .create_namespace(&ctx(admin, "r-auto-ns"), "apps".into())
+        .await
+        .unwrap();
+    assert_eq!(ns.name, "apps");
+}
+
+#[tokio::test]
+async fn auto_seal_init_with_write_only_wrapper_persists_nothing() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "write-only", 0x33));
+    wrapper.fail_unwrap.store(true, Ordering::SeqCst);
+    let h = make_auto_harness(Some(wrapper));
+
+    let err = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::StorageError(_)));
+    assert!(h.storage.get_seal_metadata().await.unwrap().is_none());
+    assert_eq!(h.service.seal_status().await.state, SealState::Uninitialized);
+    assert!(h.service.seal_status().await.auto_unseal_enabled);
+}
+
+#[tokio::test]
+async fn auto_seal_init_post_persist_unwrap_failure_returns_credentials_and_stays_sealed() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "flaky", 0x55));
+    // Allow initialize()'s wrap/unwrap round-trip (1st unwrap), fail post-persist auto_unseal (2nd unwrap).
+    wrapper.fail_unwrap_after.store(1, Ordering::SeqCst);
+    let h = make_auto_harness(Some(wrapper.clone()));
+
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .expect("init must still return shares and bootstrap token");
+    assert_eq!(init.shares.len(), 3);
+    assert!(!init.bootstrap_token.as_bytes().is_empty());
+    let warning = init.auto_unseal_warning.expect("auto_unseal_warning");
+    assert!(warning.contains("Sealed"));
+    assert_eq!(h.service.seal_status().await.state, SealState::Sealed);
+
+    let events = h.audit.events();
+    let failed = events
+        .iter()
+        .find(|e| e.action == "sys.auto_unseal_failed")
+        .expect("sys.auto_unseal_failed");
+    assert_eq!(failed.outcome, AuditOutcome::Error);
+    assert_eq!(failed.error_code.as_deref(), Some("STORAGE_ERROR"));
+    assert_eq!(
+        failed.details,
+        Some(serde_json::json!({
+            "seal_type": "mock_kms",
+            "generation": 1,
+            "key_id": "flaky",
+        }))
+    );
+
+    // Recovery shares still unseal while wrapper is failing.
+    h.service.unseal(init.shares[0].clone()).await.unwrap();
+    let progress = h.service.unseal(init.shares[1].clone()).await.unwrap();
+    assert!(!progress.sealed);
+    assert_eq!(h.service.seal_status().await.state, SealState::Unsealed);
+}
+
+#[tokio::test]
+async fn auto_seal_init_post_persist_audit_failure_returns_credentials_and_fails_safe_sealed() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "audit-fail", 0x66));
+    let seal = Arc::new(AutoSeal::new_uninitialized(Some(
+        wrapper as Arc<dyn RootKeyWrapper>,
+    )));
+    let audit = Arc::new(FailOnActionAuditSink::new("sys.auto_unseal_complete"));
+    let clock = Arc::new(MockClock::new(start_time()));
+    let service = VaultService::new(
+        ServiceConfig {
+            node_id: "node-auto-af".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        storage.clone(),
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        audit.clone(),
+        clock.clone(),
+    );
+
+    let init = service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .expect("init must return credentials even when post-persist audit fails");
+    assert_eq!(init.shares.len(), 3);
+    assert!(init.auto_unseal_warning.is_some());
+    assert_eq!(service.seal_status().await.state, SealState::Sealed);
+    assert!(service.cache().get_token_hash_key().is_none());
+    assert!(!service.audit_chain().has_keypair().await);
+
+    // Once audit recovers, manual auto_unseal succeeds cleanly.
+    audit.enabled.store(false, Ordering::SeqCst);
+    let st = service.auto_unseal().await.unwrap();
+    assert_eq!(st.state, SealState::Unsealed);
+    let auth = TokenAuthenticator::new(storage, seal, clock);
+    assert!(auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn auto_seal_stays_sealed_after_seal_supports_retry_outage_and_shamir_recovery() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "key-main", 0x77));
+    let h = make_auto_harness(Some(wrapper.clone()));
+
+    // Uninitialized auto_unseal returns Uninitialized.
+    assert_eq!(
+        h.service.auto_unseal().await.unwrap_err(),
+        CoreError::Uninitialized
+    );
+
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Idempotent auto_unseal while already Unsealed does not emit duplicate audit events.
+    let before_count = h
+        .audit
+        .events()
+        .iter()
+        .filter(|e| e.action == "sys.auto_unseal_complete")
+        .count();
+    assert_eq!(
+        h.service.auto_unseal().await.unwrap().state,
+        SealState::Unsealed
+    );
+    let after_count = h
+        .audit
+        .events()
+        .iter()
+        .filter(|e| e.action == "sys.auto_unseal_complete")
+        .count();
+    assert_eq!(before_count, after_count);
+
+    // Emergency seal stays Sealed (never re-unseals automatically).
+    h.service.seal(&ctx(admin.clone(), "r-seal")).await.unwrap();
+    assert_eq!(h.service.seal_status().await.state, SealState::Sealed);
+
+    // Wrapper outage on auto_unseal keeps node Sealed and emits sys.auto_unseal_failed.
+    wrapper.fail_unwrap.store(true, Ordering::SeqCst);
+    let err = h.service.auto_unseal().await.unwrap_err();
+    assert!(matches!(err, CoreError::StorageError(_)));
+    assert_eq!(h.service.seal_status().await.state, SealState::Sealed);
+    assert!(h
+        .audit
+        .events()
+        .iter()
+        .any(|e| e.action == "sys.auto_unseal_failed" && e.outcome == AuditOutcome::Error));
+
+    // Shamir recovery shares unseal even while wrapper is offline.
+    assert!(h.service.unseal(init.shares[0].clone()).await.unwrap().sealed);
+    assert!(!h.service.unseal(init.shares[2].clone()).await.unwrap().sealed);
+    assert_eq!(h.service.seal_status().await.state, SealState::Unsealed);
+
+    // Seal again, restore wrapper, and auto_unseal re-unseals cleanly.
+    h.service.seal(&ctx(admin, "r-seal-2")).await.unwrap();
+    wrapper.fail_unwrap.store(false, Ordering::SeqCst);
+    let st = h.service.auto_unseal().await.unwrap();
+    assert_eq!(st.state, SealState::Unsealed);
+    assert!(st.auto_unseal_enabled);
+}
+
+#[tokio::test]
+async fn auto_unseal_reloads_latest_metadata_from_storage_while_sealed() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "key-peer", 0x88));
+    let h = make_auto_harness(Some(wrapper.clone()));
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Seal local node so its cached metadata stays at generation 1.
+    h.service.seal(&ctx(admin, "r-peer-seal")).await.unwrap();
+    assert_eq!(h.seal.metadata().unwrap().generation, 1);
+
+    // Simulate a peer node rekeying storage to generation 2 using a separate AutoSeal instance.
+    let gen1_meta = h.storage.get_seal_metadata().await.unwrap().unwrap();
+    let peer_seal = AutoSeal::new_sealed(gen1_meta, Some(wrapper as Arc<dyn RootKeyWrapper>));
+    let peer_out = peer_seal
+        .prepare_rekey(
+            &init.shares[..2],
+            SealInitConfig {
+                threshold: 2,
+                shares: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(peer_out.metadata.generation, 2);
+    h.storage
+        .update_seal_metadata(1, &peer_out.metadata)
+        .await
+        .unwrap();
+
+    // Local node reloads generation 2 metadata from storage and auto-unseals cleanly.
+    let st = h.service.auto_unseal().await.unwrap();
+    assert_eq!(st.state, SealState::Unsealed);
+    assert_eq!(st.generation, 2);
+    assert_eq!(h.seal.metadata().unwrap().generation, 2);
+}
+
+#[tokio::test]
+async fn migrate_seal_round_trip_authz_rekey_guard_cas_and_audit() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "mig-key", 0x99));
+    let h = make_auto_harness(None);
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    assert!(!h.service.seal_status().await.auto_unseal_enabled);
+
+    // Sealed node rejects migrate_seal.
+    let admin = Principal {
+        id: "pre-check".into(),
+        auth_method: AuthMethod::ScopedToken,
+        namespace_scope: None,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec![],
+        direct_policy_ids: vec![init.system_admin_policy_id],
+    };
+    assert_eq!(
+        h.service
+            .migrate_seal(
+                &ctx(admin, "r-mig-sealed"),
+                SealMigrationTarget::Auto,
+                init.shares[..2].to_vec(),
+            )
+            .await
+            .unwrap_err(),
+        CoreError::Sealed
+    );
+
+    // Now test full round-trip on a node configured with a wrapper.
+    let h = make_auto_harness(Some(wrapper));
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Create a key and encrypt payload before migration.
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "r-mig-ck"), default_key_req("default", "mig-data"))
+        .await
+        .unwrap();
+    let enc = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "r-mig-enc"),
+            EncryptRequest {
+                namespace: "default".into(),
+                key_spec: "mig-data".into(),
+                plaintext: SecretBytes::from_slice(b"persists-across-migrations"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Non-admin is rejected with PermissionDenied.
+    let reader = Principal {
+        id: "reader-1".into(),
+        auth_method: AuthMethod::ScopedToken,
+        namespace_scope: None,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec![],
+        direct_policy_ids: vec![],
+    };
+    assert_eq!(
+        h.service
+            .migrate_seal(
+                &ctx(reader, "r-mig-denied"),
+                SealMigrationTarget::Shamir,
+                init.shares[..2].to_vec(),
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PermissionDenied
+    );
+
+    // Active rekey session blocks migrate_seal with Conflict.
+    let rk = h
+        .service
+        .rekey_init(
+            &ctx(admin.clone(), "r-mig-rk-init"),
+            RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!rk.nonce.is_empty());
+    assert!(matches!(
+        h.service
+            .migrate_seal(
+                &ctx(admin.clone(), "r-mig-during-rk"),
+                SealMigrationTarget::Shamir,
+                init.shares[..2].to_vec(),
+            )
+            .await
+            .unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+    h.service
+        .rekey_cancel(&ctx(admin.clone(), "r-mig-rk-cancel"))
+        .await
+        .unwrap();
+
+    // Invalid share rejected cleanly without changing generation.
+    let mut bad_shares = init.shares[..2].to_vec();
+    bad_shares[0] = SecretBytes::from_slice(&[0u8; 33]);
+    assert_eq!(
+        h.service
+            .migrate_seal(
+                &ctx(admin.clone(), "r-mig-badshare"),
+                SealMigrationTarget::Shamir,
+                bad_shares,
+            )
+            .await
+            .unwrap_err(),
+        CoreError::InvalidShare
+    );
+    assert_eq!(h.service.seal_status().await.generation, 1);
+
+    // Migrate auto -> shamir.
+    let st_shamir = h
+        .service
+        .migrate_seal(
+            &ctx(admin.clone(), "r-mig-to-shamir"),
+            SealMigrationTarget::Shamir,
+            init.shares[..2].to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_shamir.seal_type, "shamir");
+    assert!(!st_shamir.auto_unseal_enabled);
+    assert_eq!(st_shamir.generation, 2);
+
+    // Mismatched rekey_init fails fast with Conflict while metadata is shamir and wrapper is mock_kms.
+    assert!(matches!(
+        h.service
+            .rekey_init(
+                &ctx(admin.clone(), "r-rk-mismatch"),
+                RekeyInitRequest {
+                    new_shares: 3,
+                    new_threshold: 2,
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::Conflict(_)
+    ));
+
+    // Existing recovery shares still unseal after migration to shamir, and ciphertext decrypts.
+    h.service.seal(&ctx(admin.clone(), "r-mig-seal-1")).await.unwrap();
+    assert!(matches!(
+        h.service.auto_unseal().await.unwrap_err(),
+        CoreError::InvalidInput(_)
+    ));
+    h.service.unseal(init.shares[0].clone()).await.unwrap();
+    h.service.unseal(init.shares[1].clone()).await.unwrap();
+    let dec1 = h
+        .service
+        .decrypt(
+            &ctx(admin.clone(), "r-mig-dec-1"),
+            DecryptRequest {
+                namespace: "default".into(),
+                key_spec: "mig-data".into(),
+                ciphertext: enc.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec1.plaintext.as_bytes(), b"persists-across-migrations");
+
+    // Migrate shamir -> auto.
+    let st_auto = h
+        .service
+        .migrate_seal(
+            &ctx(admin.clone(), "r-mig-to-auto"),
+            SealMigrationTarget::Auto,
+            init.shares[1..3].to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_auto.seal_type, "mock_kms");
+    assert!(st_auto.auto_unseal_enabled);
+    assert_eq!(st_auto.generation, 3);
+
+    // Seal and auto-unseal cleanly, then verify decrypt continuity.
+    h.service.seal(&ctx(admin.clone(), "r-mig-seal-2")).await.unwrap();
+    assert_eq!(h.service.auto_unseal().await.unwrap().state, SealState::Unsealed);
+    let dec2 = h
+        .service
+        .decrypt(
+            &ctx(admin.clone(), "r-mig-dec-2"),
+            DecryptRequest {
+                namespace: "default".into(),
+                key_spec: "mig-data".into(),
+                ciphertext: enc.ciphertext,
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec2.plaintext.as_bytes(), b"persists-across-migrations");
+
+    // Verify sys.seal_migrate audit events have safe details.
+    let mig_events: Vec<_> = h
+        .audit
+        .events()
+        .into_iter()
+        .filter(|e| e.action == "sys.seal_migrate")
+        .collect();
+    assert_eq!(mig_events.len(), 2);
+    assert_eq!(
+        mig_events[0].details,
+        Some(serde_json::json!({
+            "target": "shamir",
+            "seal_type": "shamir",
+            "generation": 2,
+        }))
+    );
+    assert_eq!(
+        mig_events[1].details,
+        Some(serde_json::json!({
+            "target": "auto",
+            "seal_type": "mock_kms",
+            "generation": 3,
+            "key_id": "mig-key",
+            "mechanism": "mock-sha256-ctr",
+        }))
+    );
+
+    // Simulate CAS conflict in storage: in-memory metadata must remain untouched at generation 3.
+    let mut bumped = h.storage.get_seal_metadata().await.unwrap().unwrap();
+    bumped.generation = 4;
+    h.storage.update_seal_metadata(3, &bumped).await.unwrap();
+    let err = h
+        .service
+        .migrate_seal(
+            &ctx(admin, "r-mig-cas-conflict"),
+            SealMigrationTarget::Shamir,
+            init.shares[..2].to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
+    assert_eq!(h.seal.metadata().unwrap().generation, 3);
+    assert_eq!(h.seal.metadata().unwrap().seal_type, "mock_kms");
+}
+
+#[tokio::test]
+async fn rekey_update_on_mismatched_seal_type_returns_conflict() {
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "rk-key", 0xAA));
+    let h = make_auto_harness(Some(wrapper));
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Start rekey while metadata matches configured seal_type.
+    let rk = h
+        .service
+        .rekey_init(
+            &ctx(admin, "r-rk-drift-init"),
+            RekeyInitRequest {
+                new_shares: 3,
+                new_threshold: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Simulate external metadata switch to shamir while sealed/reloaded before rekey_update finishes.
+    let meta = h.storage.get_seal_metadata().await.unwrap().unwrap();
+    let mut shamir_meta = meta.clone();
+    shamir_meta.seal_type = "shamir".into();
+    shamir_meta.generation = 2;
+    shamir_meta.auto_seal_ciphertext = None;
+    shamir_meta.auto_seal_key_id = None;
+    shamir_meta.auto_seal_mechanism = None;
+    h.storage.update_seal_metadata(1, &shamir_meta).await.unwrap();
+    h.seal.commit_seal_migration(shamir_meta).await.unwrap();
+
+    h.service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rk.nonce.clone(),
+            share: init.shares[0].clone(),
+        })
+        .await
+        .unwrap();
+    let err = h
+        .service
+        .rekey_update(RekeyUpdateRequest {
+            nonce: rk.nonce,
+            share: init.shares[1].clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(_)));
 }
