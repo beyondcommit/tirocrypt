@@ -776,6 +776,65 @@ fn shamir_seal_corrupted_share_fails_canary_and_resets_progress() {
     assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
 }
 
+#[test]
+fn shamir_seal_rejects_wrong_length_first_share_without_wedging() {
+    let seal = ShamirSeal::new_uninitialized();
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 3,
+        shares: 5,
+    }))
+    .unwrap();
+
+    // Malformed short share (2 bytes) as first share must be rejected, not stored.
+    assert_eq!(
+        block_on(seal.submit_unseal_share(SecretBytes::from_slice(&[1, 0xFF]))),
+        Err(CoreError::InvalidShare)
+    );
+    // Over-length share (34 bytes) must also be rejected.
+    let mut too_long = init.shares[0].as_bytes().to_vec();
+    too_long.push(0xAA);
+    assert_eq!(
+        block_on(seal.submit_unseal_share(SecretBytes::new(too_long))),
+        Err(CoreError::InvalidShare)
+    );
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+
+    // Valid shares (including share 1) still advance from progress == 0 and unseal cleanly.
+    let p1 = block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    assert_eq!(p1.progress, 1);
+    assert!(p1.sealed);
+    let p2 = block_on(seal.submit_unseal_share(init.shares[1].clone())).unwrap();
+    assert_eq!(p2.progress, 2);
+    assert!(p2.sealed);
+    let p3 = block_on(seal.submit_unseal_share(init.shares[2].clone())).unwrap();
+    assert!(!p3.sealed);
+    assert_eq!(p3.progress, 3);
+    assert_eq!(block_on(seal.root_key()).unwrap(), init.bootstrap_root_key);
+}
+
+#[test]
+fn shamir_seal_rejects_out_of_range_share_id() {
+    let seal = ShamirSeal::new_uninitialized();
+    let init = block_on(seal.initialize(SealInitConfig {
+        threshold: 3,
+        shares: 5,
+    }))
+    .unwrap();
+
+    let mut out_of_range = init.shares[0].as_bytes().to_vec();
+    out_of_range[0] = init.metadata.shares + 1;
+    assert_eq!(
+        block_on(seal.submit_unseal_share(SecretBytes::new(out_of_range))),
+        Err(CoreError::InvalidShare)
+    );
+    assert_eq!(block_on(seal.state()), SealState::Sealed);
+
+    // Progress remained 0: first valid share yields progress == 1.
+    let p1 = block_on(seal.submit_unseal_share(init.shares[0].clone())).unwrap();
+    assert_eq!(p1.progress, 1);
+    assert!(p1.sealed);
+}
+
 proptest! {
     #[test]
     fn proptest_roundtrip_all_engines(

@@ -189,13 +189,11 @@ impl Seal for ShamirSeal {
                 pending_shares,
             } => {
                 let bytes = share.as_bytes();
-                if bytes.len() < 2 || bytes[0] == 0 {
+                if bytes.len() != 1 + ROOT_KEY_LEN
+                    || bytes[0] == 0
+                    || bytes[0] > metadata.shares
+                {
                     return Err(CoreError::InvalidShare);
-                }
-                if let Some(existing) = pending_shares.values().next() {
-                    if bytes.len() != existing.len() {
-                        return Err(CoreError::InvalidShare);
-                    }
                 }
 
                 let share_id = bytes[0];
