@@ -239,4 +239,63 @@ describe('Ed25519 audit chain verifier', () => {
       resetEd25519SupportCache();
     }
   });
+
+  it('rejects whitespace-padded and non-canonical base64 signatures', async () => {
+    const lines = fixtureJsonl.trim().split('\n');
+    const ev = JSON.parse(lines[2]) as AuditEvent;
+    const origSig = ev.signature as string;
+
+    // Whitespace around signature must be rejected strictly
+    const padded = [...lines];
+    padded[2] = JSON.stringify({ ...ev, signature: ` ${origSig} ` });
+    const paddedRes = await verifyAuditJsonl(padded.join('\n'), fixturePubkey.trim());
+    expect(paddedRes.valid).toBe(false);
+    expect(paddedRes.error?.line).toBe(3);
+    expect(paddedRes.error?.reason).toMatch(/signature encoding/i);
+
+    // Flip trailing unused padding bit before "==" so atob decodes identical bytes but btoa differs
+    expect(origSig.endsWith('A==')).toBe(true);
+    const nonCanonicalSig = `${origSig.slice(0, -3)}B==`;
+    expect(atob(nonCanonicalSig)).toBe(atob(origSig));
+    const nonCanonical = [...lines];
+    nonCanonical[2] = JSON.stringify({ ...ev, signature: nonCanonicalSig });
+    const ncRes = await verifyAuditJsonl(nonCanonical.join('\n'), fixturePubkey.trim());
+    expect(ncRes.valid).toBe(false);
+    expect(ncRes.error?.line).toBe(3);
+    expect(ncRes.error?.reason).toMatch(/signature encoding/i);
+  });
+
+  it('handles blank lines and rejects duplicate sequence numbers with exact 1-based line numbers', async () => {
+    const lines = fixtureJsonl.trim().split('\n');
+    // Insert blank lines and confirm valid fixture still passes
+    const withBlanks = ['', lines[0], '   ', ...lines.slice(1), ''].join('\n');
+    const okRes = await verifyAuditJsonl(withBlanks, fixturePubkey.trim());
+    expect(okRes.valid).toBe(true);
+    expect(okRes.totalEvents).toBe(9);
+    expect(okRes.verifiedCount).toBe(6);
+
+    // Duplicate line 4 (seq=2) at line 5
+    const duplicated = [...lines.slice(0, 4), lines[3], ...lines.slice(4)].join('\n');
+    const dupRes = await verifyAuditJsonl(duplicated, fixturePubkey.trim());
+    expect(dupRes.valid).toBe(false);
+    expect(dupRes.error?.line).toBe(5);
+    expect(dupRes.error?.reason).toMatch(/non-contiguous|sequence/i);
+  });
+
+  it('returns unsupported status cleanly when subtle.verify throws NotSupportedError', async () => {
+    resetEd25519SupportCache();
+    const verifySpy = vi
+      .spyOn(globalThis.crypto.subtle, 'verify')
+      .mockRejectedValueOnce(new DOMException('Ed25519 verify unsupported', 'NotSupportedError'));
+
+    try {
+      const result = await verifyAuditJsonl(fixtureJsonl, fixturePubkey.trim());
+      expect(result.status).toBe('unsupported');
+      expect(result.valid).toBe(false);
+      expect(result.message).toMatch(/tirocrypt-cli audit verify/i);
+    } finally {
+      verifySpy.mockRestore();
+      resetEd25519SupportCache();
+    }
+  });
 });

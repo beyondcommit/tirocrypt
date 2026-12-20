@@ -204,4 +204,98 @@ describe('AuthContext and API client interceptors', () => {
       sealed: true,
     });
   });
+
+  it('rejects pre-auth 429, 500, and non-seal 503 responses during login probe', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { result } = renderHook(() => useAuth(), {
+      wrapper: createWrapper(queryClient),
+    });
+
+    const unsealedStatus = () =>
+      jsonResponse({
+        state: 'Unsealed',
+        seal_type: 'shamir',
+        threshold: 2,
+        shares: 3,
+        progress: 2,
+        generation: 1,
+      });
+
+    for (const [status, code, msg] of [
+      [429, 'RATE_LIMITED', 'rate limit exceeded'],
+      [500, 'INTERNAL', 'internal server error'],
+      [503, 'AUDIT_UNAVAILABLE', 'audit subsystem unavailable'],
+    ] as const) {
+      fetchMock
+        .mockResolvedValueOnce(unsealedStatus())
+        .mockResolvedValueOnce(jsonResponse({ error: { code, message: msg } }, status));
+
+      let caught: unknown;
+      await act(async () => {
+        try {
+          await result.current.loginWithToken('tc_tok_probe', 'default');
+        } catch (err) {
+          caught = err;
+        }
+      });
+      expect(caught).toBeInstanceOf(LoginProbeError);
+      expect((caught as LoginProbeError).kind).toBe('error');
+      expect(result.current.isAuthenticated).toBe(false);
+    }
+  });
+
+  it('ignores stale 401 responses from a previous token without wiping the new session', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { result } = renderHook(() => useAuth(), {
+      wrapper: createWrapper(queryClient),
+    });
+
+    act(() => {
+      result.current.completeOidcLogin('token-old', 'default', null);
+    });
+    queryClient.setQueryData(['keys', 'default'], [{ name: 'fresh-data' }]);
+
+    let rejectOld!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          rejectOld = resolve;
+        }),
+    );
+
+    // Start in-flight request while token-old is active
+    const inFlight = api.listNamespaces();
+
+    // User switches session to token-new before token-old request finishes
+    act(() => {
+      result.current.completeOidcLogin('token-new', 'default', null);
+    });
+
+    let caught: unknown;
+    await act(async () => {
+      rejectOld(
+        jsonResponse(
+          { error: { code: 'UNAUTHENTICATED', message: 'authentication failed' } },
+          401,
+        ),
+      );
+      try {
+        await inFlight;
+      } catch (err) {
+        caught = err;
+      }
+    });
+
+    expect(caught).toMatchObject({ status: 401, code: 'UNAUTHENTICATED' });
+    expect(result.current.isAuthenticated).toBe(true);
+    expect(result.current.session?.token).toBe('token-new');
+    expect(result.current.sessionExpiredReason).toBeNull();
+    expect(queryClient.getQueryData(['keys', 'default'])).toEqual([
+      { name: 'fresh-data' },
+    ]);
+  });
 });

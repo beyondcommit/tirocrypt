@@ -75,17 +75,17 @@ function decodeBase64Strict(
   expectedLength: number,
 ): Uint8Array | null {
   if (typeof b64 !== 'string') return null;
-  const trimmed = b64.trim();
-  if (!trimmed || /[^A-Za-z0-9+/=]/.test(trimmed) || trimmed.length % 4 !== 0) {
+  if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
     return null;
   }
   let binary: string;
   try {
-    binary = atob(trimmed);
+    binary = atob(b64);
   } catch {
     return null;
   }
-  if (binary.length !== expectedLength) {
+  // Reject non-canonical trailing padding bits (matches Rust base64::STANDARD.decode).
+  if (btoa(binary) !== b64 || binary.length !== expectedLength) {
     return null;
   }
   const out = new Uint8Array(expectedLength);
@@ -279,7 +279,7 @@ export async function verifyAuditJsonl(
     };
   }
 
-  const pubkeyBytes = decodeBase64Strict(pubkeyBase64, 32);
+  const pubkeyBytes = decodeBase64Strict(pubkeyBase64.trim(), 32);
   if (!pubkeyBytes) {
     return {
       status: 'invalid',
@@ -313,7 +313,7 @@ export async function verifyAuditJsonl(
     };
   }
 
-  const bootChains = new Map<string, ChainState>();
+  const bootChains = new Map<string, Map<string, ChainState>>();
   const nodeLastSigned = new Map<string, ChainState>();
   const nodesSeen = new Set<string>();
 
@@ -391,8 +391,8 @@ export async function verifyAuditJsonl(
       );
     }
 
-    const bootKey = `${event.node_id}\0${event.boot_id}`;
-    const existingBoot = bootChains.get(bootKey);
+    const nodeBoots = bootChains.get(event.node_id);
+    const existingBoot = nodeBoots?.get(event.boot_id);
     let expectedPrevBytes: Uint8Array;
 
     if (existingBoot) {
@@ -487,12 +487,36 @@ export async function verifyAuditJsonl(
       );
     }
 
-    const sigValid = await globalThis.crypto.subtle.verify(
-      'Ed25519',
-      cryptoKey,
-      toArrayBuffer(sigBytes),
-      toArrayBuffer(expectedHashBytes),
-    );
+    let sigValid: boolean;
+    try {
+      sigValid = await globalThis.crypto.subtle.verify(
+        'Ed25519',
+        cryptoKey,
+        toArrayBuffer(sigBytes),
+        toArrayBuffer(expectedHashBytes),
+      );
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotSupportedError') {
+        ed25519SupportCache = false;
+        return {
+          status: 'unsupported',
+          valid: false,
+          totalLines: lines.length,
+          totalEvents,
+          verifiedCount,
+          unsealedPendingCount,
+          crossBootContinuations,
+          nodesVerified: nodesSeen.size,
+          message:
+            'This browser does not support native Web Crypto Ed25519 verification. Please verify offline using `tirocrypt-cli audit verify`.',
+        };
+      }
+      return fail(
+        lineNum,
+        err instanceof Error ? err.message : 'Ed25519 signature verification failed.',
+        event.event_id,
+      );
+    }
     if (!sigValid) {
       return fail(
         lineNum,
@@ -506,7 +530,12 @@ export async function verifyAuditJsonl(
       hashHex: event.event_hash,
       hashBytes: actualHashBytes,
     };
-    bootChains.set(bootKey, state);
+    let nextNodeBoots = bootChains.get(event.node_id);
+    if (!nextNodeBoots) {
+      nextNodeBoots = new Map<string, ChainState>();
+      bootChains.set(event.node_id, nextNodeBoots);
+    }
+    nextNodeBoots.set(event.boot_id, state);
     nodeLastSigned.set(event.node_id, state);
     verifiedCount += 1;
   }

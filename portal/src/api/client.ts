@@ -75,7 +75,7 @@ export class ApiError extends Error {
 
 export interface ApiInterceptors {
   getToken?: () => string | null;
-  onUnauthorized?: (error: ApiError) => void;
+  onUnauthorized?: (error: ApiError, token: string | undefined) => void;
   onSealed?: (code: 'SEALED' | 'UNINITIALIZED', error: ApiError) => void;
 }
 
@@ -228,11 +228,13 @@ export async function apiFetch<T>(
     headers['Content-Type'] = 'application/json';
   }
 
+  let activeToken: string | undefined;
   if (auth) {
-    const activeToken =
+    const resolved =
       explicitToken !== undefined ? explicitToken : interceptors.getToken?.() ?? null;
-    if (activeToken) {
-      headers.Authorization = `Bearer ${activeToken}`;
+    if (resolved) {
+      activeToken = resolved;
+      headers.Authorization = `Bearer ${resolved}`;
     }
   }
 
@@ -253,7 +255,7 @@ export async function apiFetch<T>(
       response.headers.get('retry-after'),
     );
     if (error.status === 401 && !skipAuthInterceptor) {
-      interceptors.onUnauthorized?.(error);
+      interceptors.onUnauthorized?.(error, activeToken);
     } else if (
       error.status === 503 &&
       !skipSealInterceptor &&

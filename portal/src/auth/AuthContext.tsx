@@ -120,8 +120,11 @@ export function AuthProvider({
   useEffect(() => {
     configureApiInterceptors({
       getToken: () => sessionRef.current?.token ?? null,
-      onUnauthorized: () => {
-        if (sessionRef.current !== null) {
+      onUnauthorized: (_error, failedToken) => {
+        if (
+          failedToken !== undefined &&
+          failedToken === sessionRef.current?.token
+        ) {
           signOut('Your session expired or the token was revoked. Please sign in again.');
         }
       },
@@ -189,8 +192,11 @@ export function AuthProvider({
               'Cluster is currently sealed. Unseal the cluster before signing in.',
             );
           }
-          // Non-401 responses (e.g., 403 Forbidden for PolicyAdmin/TokenAdmin/AuditRead,
-          // or 404 for unknown namespace) confirm the token authenticated cleanly.
+          // Only 403 Forbidden (e.g., PolicyAdmin/TokenAdmin/AuditRead) and 404 Not Found
+          // confirm the token authenticated cleanly. Reject pre-auth 429, 5xx, and other statuses.
+          if (err.status !== 403 && err.status !== 404) {
+            throw new LoginProbeError('error', err.message);
+          }
         } else {
           throw new LoginProbeError(
             'error',
