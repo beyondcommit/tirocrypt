@@ -8,6 +8,7 @@ import {
 } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ShieldOff } from 'lucide-react';
+import { ApiError } from './api/client';
 import { AuthProvider, useAuth } from './auth/AuthContext';
 import { getPortalConfig, isPlaygroundEnabled } from './config/brand';
 import { Layout } from './components/Layout';
@@ -115,6 +116,20 @@ export interface AppProps {
   queryClient?: QueryClient;
 }
 
+const NON_RETRYABLE_HTTP_STATUSES = new Set([
+  400, 401, 403, 404, 409, 412, 422, 429,
+]);
+
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  if (
+    error instanceof ApiError &&
+    NON_RETRYABLE_HTTP_STATUSES.has(error.status)
+  ) {
+    return false;
+  }
+  return failureCount < 1;
+}
+
 export function App({ queryClient: injectedClient }: AppProps = {}) {
   const [defaultClient] = useState(
     () =>
@@ -122,7 +137,7 @@ export function App({ queryClient: injectedClient }: AppProps = {}) {
       new QueryClient({
         defaultOptions: {
           queries: {
-            retry: 1,
+            retry: shouldRetryQuery,
             refetchOnWindowFocus: false,
           },
         },

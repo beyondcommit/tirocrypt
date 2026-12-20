@@ -436,6 +436,28 @@ async fn verify_rejects_signed_unsealed_pending_and_bad_jsonl() {
     let path = dir.file("corrupt.jsonl");
     std::fs::write(&path, "{not valid json\n").unwrap();
     assert!(verify_jsonl_file(&path, &kp.public_key_bytes()).is_err());
+
+    let (ev1, h1) = make_signed_event(&kp, "node-1", "boot-1", 1, GENESIS_HASH, "sys.unseal");
+    let (mut ev2, _h2) = make_signed_event(&kp, "node-1", "boot-1", 2, h1, "data.encrypt");
+    ev2.action = "tampered.action".to_string();
+    let tampered_path = dir.file("tampered.jsonl");
+    std::fs::write(
+        &tampered_path,
+        format!(
+            "{}\n{}\n",
+            serde_json::to_string(&ev1).unwrap(),
+            serde_json::to_string(&ev2).unwrap()
+        ),
+    )
+    .unwrap();
+    let err = verify_jsonl_file(&tampered_path, &kp.public_key_bytes())
+        .expect_err("tampered event must fail verification");
+    let msg = err.to_string();
+    assert!(msg.contains("line 2"), "expected line number in error: {msg}");
+    assert!(
+        msg.contains(&ev2.event_id.to_string()),
+        "expected event_id in error: {msg}"
+    );
 }
 
 #[tokio::test]

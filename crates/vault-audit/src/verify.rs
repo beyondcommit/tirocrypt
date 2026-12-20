@@ -140,7 +140,13 @@ pub fn verify_jsonl_file(
                 idx + 1
             ))
         })?;
-        verifier.feed(&event)?;
+        verifier.feed(&event).map_err(|e| {
+            CoreError::CryptoError(format!(
+                "line {} (event {}): {e}",
+                idx + 1,
+                event.event_id
+            ))
+        })?;
     }
 
     Ok(verifier.finish())

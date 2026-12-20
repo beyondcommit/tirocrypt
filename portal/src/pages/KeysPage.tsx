@@ -336,7 +336,9 @@ function KeyDetailDrawer({
       const updated = await api.cancelKeyDeletion(namespace, keySpec.name);
       onUpdated(updated);
       await queryClient.invalidateQueries({ queryKey: ['keys', namespace] });
-      setActionNotice(`Cancelled scheduled deletion for "${keySpec.name}".`);
+      setActionNotice(
+        `Cancelled scheduled deletion for "${keySpec.name}". Key state is now Disabled — set it to Active below to resume crypto operations.`,
+      );
     } catch (err) {
       setActionError(formatOpError(err, 'Failed to cancel key deletion.'));
     } finally {
@@ -428,7 +430,9 @@ function KeyDetailDrawer({
               <Alert variant="warning" title="Scheduled for deletion">
                 This key spec is scheduled for deletion after{' '}
                 <strong>{formatDate(keySpec.state.PendingDeletion.delete_after)}</strong>.
-                Cancel deletion before the grace period elapses to keep the key active.
+                Cancelling deletion stops permanent removal and transitions the key to{' '}
+                <strong>Disabled</strong> (fail-safe); explicitly update its state to{' '}
+                <strong>Active</strong> afterward to resume crypto operations.
               </Alert>
             )}
 
@@ -574,7 +578,7 @@ function KeyDetailDrawer({
                       </p>
                     )}
                   </div>
-                  <div className="flex items-end pb-2">
+                  <div className="flex items-center sm:pt-6">
                     <label className="flex cursor-pointer items-center gap-2 text-sm text-[var(--tc-text)]">
                       <input
                         type="checkbox"

@@ -14,11 +14,11 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    'bg-[var(--tc-accent)] text-[#06121d] font-semibold hover:bg-[var(--tc-accent-hover)] border border-transparent shadow-sm',
+    'bg-[var(--tc-accent)] text-[var(--tc-accent-fg)] font-semibold hover:bg-[var(--tc-accent-hover)] border border-transparent shadow-sm',
   secondary:
     'bg-[var(--tc-surface-elevated)] text-[var(--tc-text)] border border-[var(--tc-border-strong)] hover:bg-[var(--tc-surface-hover)]',
   danger:
-    'bg-[var(--tc-danger)] text-[#1a0505] font-semibold hover:bg-[var(--tc-danger-hover)] border border-transparent shadow-sm',
+    'bg-[var(--tc-danger)] text-[var(--tc-danger-fg)] font-semibold hover:bg-[var(--tc-danger-hover)] border border-transparent shadow-sm',
   ghost:
     'bg-transparent text-[var(--tc-text-muted)] border border-transparent hover:bg-[var(--tc-surface-hover)] hover:text-[var(--tc-text)]',
 };

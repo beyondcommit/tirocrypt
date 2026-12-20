@@ -215,8 +215,8 @@ export function Layout({ children }: LayoutProps) {
 
       {/* Main area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-[var(--tc-border)] bg-[var(--tc-surface)]/95 px-4 backdrop-blur-sm lg:px-6">
-          <div className="flex min-w-0 items-center gap-3">
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-1.5 border-b border-[var(--tc-border)] bg-[var(--tc-surface)]/95 px-3 backdrop-blur-sm sm:gap-3 sm:px-4 lg:px-6">
+          <div className="flex min-w-0 shrink-0 items-center gap-2 sm:gap-3">
             <button
               type="button"
               aria-label="Open navigation menu"
@@ -226,30 +226,34 @@ export function Layout({ children }: LayoutProps) {
               <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
 
-            <span className="truncate text-sm font-semibold text-[var(--tc-text)] lg:hidden">
+            <span className="hidden truncate text-sm font-semibold text-[var(--tc-text)] sm:inline lg:hidden">
               {config.brandName}
             </span>
 
             {sealBadge ? (
-              <Badge variant={sealBadge.variant} dot>
+              <Badge variant={sealBadge.variant} dot className="shrink-0">
                 <span>{sealBadge.label}</span>
                 {typeof generation === 'number' && generation > 0 && (
-                  <span className="font-mono opacity-80">Gen {generation}</span>
+                  <span className="hidden font-mono opacity-80 sm:inline">
+                    Gen {generation}
+                  </span>
                 )}
               </Badge>
             ) : sealQuery.isError ? (
-              <Badge variant="danger" dot>
+              <Badge variant="danger" dot className="shrink-0">
                 Unreachable
               </Badge>
             ) : (
-              <Badge variant="neutral">Checking…</Badge>
+              <Badge variant="neutral" className="shrink-0">
+                Checking…
+              </Badge>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             {/* Namespace selector: fetched dropdown + always-available custom slug input */}
             {hasNsList && !editingCustomNs ? (
-              <div className="flex items-center gap-1">
+              <div className="flex min-w-0 items-center gap-1">
                 <label htmlFor="layout-namespace-select" className="sr-only">
                   Active namespace
                 </label>
@@ -266,7 +270,7 @@ export function Layout({ children }: LayoutProps) {
                       setNamespace(e.target.value);
                     }
                   }}
-                  className="h-8 max-w-[10rem] rounded-md border border-[var(--tc-border-strong)] bg-[var(--tc-bg)] px-2 font-mono text-xs text-[var(--tc-text)] focus:border-[var(--tc-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--tc-accent)]/30"
+                  className="h-8 min-w-0 max-w-[7.25rem] truncate rounded-md border border-[var(--tc-border-strong)] bg-[var(--tc-bg)] px-2 font-mono text-xs text-[var(--tc-text)] focus:border-[var(--tc-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--tc-accent)]/30 sm:max-w-[10rem]"
                 >
                   {namespaceOptions.map((ns) => (
                     <option key={ns} value={ns}>
@@ -288,7 +292,7 @@ export function Layout({ children }: LayoutProps) {
             ) : (
               <form
                 onSubmit={handleApplyCustomNamespace}
-                className="flex items-center gap-1"
+                className="flex min-w-0 items-center gap-1"
               >
                 <label htmlFor="layout-namespace-input" className="sr-only">
                   Namespace slug
@@ -309,7 +313,7 @@ export function Layout({ children }: LayoutProps) {
                       ? 'Namespace listing forbidden — type your namespace slug directly'
                       : 'Enter namespace slug'
                   }
-                  className="h-8 w-28 rounded-md border border-[var(--tc-border-strong)] bg-[var(--tc-bg)] px-2 font-mono text-xs text-[var(--tc-text)] placeholder:text-[var(--tc-text-subtle)] focus:border-[var(--tc-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--tc-accent)]/30 sm:w-36"
+                  className="h-8 min-w-0 max-w-[6.5rem] rounded-md border border-[var(--tc-border-strong)] bg-[var(--tc-bg)] px-2 font-mono text-xs text-[var(--tc-text)] placeholder:text-[var(--tc-text-subtle)] focus:border-[var(--tc-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--tc-accent)]/30 sm:max-w-[10rem] sm:w-36"
                 />
                 <Button
                   type="submit"

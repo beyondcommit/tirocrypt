@@ -32,7 +32,7 @@ describe('Ed25519 audit chain verifier', () => {
     expect(result).toEqual({
       status: 'valid',
       valid: true,
-      totalLines: 10, // 9 JSONL lines + trailing newline
+      totalLines: 9,
       totalEvents: 9,
       verifiedCount: 6,
       unsealedPendingCount: 3,

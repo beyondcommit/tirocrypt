@@ -361,7 +361,7 @@ export function ClusterPage({
   const healthQuery = useQuery({
     queryKey: ['health'],
     queryFn: () => api.getHealth(),
-    enabled: Boolean(sealState),
+    enabled: sealState === 'Unsealed',
     refetchInterval: 15000,
     retry: false,
   });

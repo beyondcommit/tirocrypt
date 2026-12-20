@@ -324,7 +324,8 @@ export async function verifyAuditJsonl(
   const nodeLastSigned = new Map<string, ChainState>();
   const nodesSeen = new Set<string>();
 
-  const lines = jsonlText.split(/\r?\n/);
+  const trimmedTrailing = jsonlText.replace(/\r?\n$/, '');
+  const lines = trimmedTrailing.length === 0 ? [] : trimmedTrailing.split(/\r?\n/);
   let totalEvents = 0;
   let verifiedCount = 0;
   let unsealedPendingCount = 0;

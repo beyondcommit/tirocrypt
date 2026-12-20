@@ -221,7 +221,7 @@ describe('AuditPage', () => {
     const passAlert = await screen.findByRole('status');
     expect(within(passAlert).getByText(/audit chain verified/i)).toBeInTheDocument();
     expect(
-      within(within(passAlert).getByText('Total Lines').closest('div')!).getByText('10'),
+      within(within(passAlert).getByText('Total Lines').closest('div')!).getByText('9'),
     ).toBeInTheDocument();
     expect(
       within(within(passAlert).getByText('Signed Verified').closest('div')!).getByText('6'),

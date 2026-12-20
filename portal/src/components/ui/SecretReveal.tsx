@@ -39,7 +39,7 @@ export function SecretReveal({
   description = 'Store these values securely now. They will never be displayed again once this dialog is closed.',
   secrets,
   acknowledgmentLabel = 'I have securely saved these secrets in an offline location and understand they cannot be retrieved again.',
-  doneLabel = "I've saved these — clear & close",
+  doneLabel,
   warningBanner,
   downloadFilename,
   downloadPayload,
@@ -134,6 +134,12 @@ export function SecretReveal({
     onDone();
   };
 
+  const resolvedDoneLabel =
+    doneLabel ??
+    (secrets.length === 1
+      ? "I've saved this — clear & close"
+      : "I've saved these — clear & close");
+
   return (
     <Modal
       open={open}
@@ -163,7 +169,7 @@ export function SecretReveal({
             disabled={!acknowledged}
             onClick={handleDone}
           >
-            {doneLabel}
+            {resolvedDoneLabel}
           </Button>
         </div>
       }
