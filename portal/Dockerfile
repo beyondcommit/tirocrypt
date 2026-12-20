@@ -10,11 +10,12 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.31-alpine AS runtime
 
 USER root
 
-RUN mkdir -p /opt/portal /etc/nginx/conf.d /usr/share/nginx/html \
+RUN apk upgrade --no-cache \
+    && mkdir -p /opt/portal /etc/nginx/conf.d /usr/share/nginx/html \
     && rm -rf /usr/share/nginx/html/*
 
 COPY --from=builder --chown=101:0 /app/dist /usr/share/nginx/html

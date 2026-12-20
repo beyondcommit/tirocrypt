@@ -30,7 +30,7 @@ jobs:
               "futures-core", "futures-util", "hkdf", "hmac", "http",
               "jsonwebtoken", "proptest", "prost", "prost-types",
               "protoc-bin-vendored", "rand_core", "reqwest", "rustls",
-              "rustls-pemfile", "rustls-pki-types", "serde", "serde_json",
+              "rustls-pki-types", "serde", "serde_json",
               "sha2", "sqlx", "subtle", "thiserror", "toml",
               "tokio", "tokio-rustls", "tokio-stream", "tonic", "tonic-build",
               "tower", "tower-http", "tracing", "tracing-subscriber", "uuid",

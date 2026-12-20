@@ -18,13 +18,13 @@ clap.workspace = true
 http.workspace = true
 rustls.workspace = true
 serde.workspace = true
-vault-api = { path = "../vault-api" }
-vault-audit = { path = "../vault-audit" }
-vault-auth = { path = "../vault-auth" }
+vault-api = { path = "../vault-api", version = "0.1.0" }
+vault-audit = { path = "../vault-audit", version = "0.1.0" }
+vault-auth = { path = "../vault-auth", version = "0.1.0" }
 vault-core.workspace = true
-vault-crypto = { path = "../vault-crypto" }
-vault-service = { path = "../vault-service" }
-vault-storage = { path = "../vault-storage" }
+vault-crypto = { path = "../vault-crypto", version = "0.1.0" }
+vault-service = { path = "../vault-service", version = "0.1.0" }
+vault-storage = { path = "../vault-storage", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }

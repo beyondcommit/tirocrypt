@@ -16,14 +16,13 @@ http.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-vault-auth = { path = "../vault-auth" }
+vault-auth = { path = "../vault-auth", version = "0.1.0" }
 vault-core.workspace = true
-vault-crypto = { path = "../vault-crypto" }
-vault-service = { path = "../vault-service" }
+vault-crypto = { path = "../vault-crypto", version = "0.1.0" }
+vault-service = { path = "../vault-service", version = "0.1.0" }
 tokio.workspace = true
 tokio-rustls.workspace = true
 tonic.workspace = true
@@ -41,7 +40,7 @@ tonic-build.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 reqwest.workspace = true
-vault-audit = { path = "../vault-audit" }
-vault-storage = { path = "../vault-storage" }
+vault-audit = { path = "../vault-audit", version = "0.1.0" }
+vault-storage = { path = "../vault-storage", version = "0.1.0" }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }

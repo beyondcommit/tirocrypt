@@ -987,7 +987,7 @@ impl StorageBackend for SqliteStorage {
             return Ok(Vec::new());
         }
         let ns_str = namespace_id.to_string();
-        let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "SELECT DISTINCT p.id, p.namespace_id, p.name, p.rules, p.created_at, p.updated_at \
              FROM policies p \
              INNER JOIN policy_bindings pb ON pb.policy_id = p.id \

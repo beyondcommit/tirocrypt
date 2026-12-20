@@ -1,6 +1,6 @@
 //! Pure-Rust TLS 1.3 and mTLS server configuration (`rustls` + `ring`).
 
-use std::io::Cursor;
+use rustls_pki_types::pem::PemObject;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
@@ -213,8 +213,7 @@ pub fn build_reloadable_server_config(
 fn load_certs(path: &Path, label: &str) -> Result<Vec<CertificateDer<'static>>, CoreError> {
     let bytes = std::fs::read(path)
         .map_err(|e| CoreError::InvalidInput(format!("failed to read {label}: {e}")))?;
-    let mut reader = Cursor::new(bytes);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let certs = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CoreError::InvalidInput(format!("failed to parse {label}: {e}")))?;
     if certs.is_empty() {
@@ -230,8 +229,9 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, CoreError> {
         std::fs::read(path)
             .map_err(|e| CoreError::InvalidInput(format!("failed to read TLS private key: {e}")))?,
     );
-    let mut reader = Cursor::new(bytes.as_slice());
-    rustls_pemfile::private_key(&mut reader)
+    PrivateKeyDer::pem_slice_iter(bytes.as_slice())
+        .next()
+        .transpose()
         .map_err(|e| CoreError::InvalidInput(format!("failed to parse TLS private key: {e}")))?
         .ok_or_else(|| CoreError::InvalidInput("no private key found in TLS key file".into()))
 }

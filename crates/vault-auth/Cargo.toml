@@ -17,7 +17,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 vault-core.workspace = true
-vault-crypto = { path = "../vault-crypto" }
+vault-crypto = { path = "../vault-crypto", version = "0.1.0" }
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -25,6 +25,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 ring = "0.17"
-rsa = "0.9"
-vault-storage = { path = "../vault-storage" }
+rsa = "0.10"
+vault-storage = { path = "../vault-storage", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

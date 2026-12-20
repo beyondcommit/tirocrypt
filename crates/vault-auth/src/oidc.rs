@@ -386,7 +386,7 @@ mod tests {
     use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
     use rsa::pkcs8::EncodePrivateKey;
     use rsa::traits::PublicKeyParts;
-    use rsa::RsaPrivateKey;
+    use rsa::{Generate, PrivateKey};
     use std::sync::RwLock as StdRwLock;
     use vault_core::SecretBytes;
 
@@ -434,11 +434,10 @@ mod tests {
         let ec_enc = EncodingKey::from_ec_der(ec_pkcs8.as_ref());
 
         // 3. RS256 keypair + JWK
-        let mut rsa_rng = rand_core::OsRng;
-        let rsa_priv = RsaPrivateKey::new(&mut rsa_rng, 2048).unwrap();
-        let rsa_pub = rsa_priv.to_public_key();
-        let rsa_n = URL_SAFE_NO_PAD.encode(rsa_pub.n().to_bytes_be());
-        let rsa_e = URL_SAFE_NO_PAD.encode(rsa_pub.e().to_bytes_be());
+        let rsa_priv = PrivateKey::generate();
+        let rsa_pub = rsa_priv.as_public_key();
+        let rsa_n = URL_SAFE_NO_PAD.encode(rsa_pub.n().to_be_bytes_trimmed_vartime());
+        let rsa_e = URL_SAFE_NO_PAD.encode(rsa_pub.e().to_be_bytes_trimmed_vartime());
         let rsa_pem = rsa_priv
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
             .unwrap();

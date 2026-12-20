@@ -84,7 +84,7 @@ where
     S: Send + 'static,
 {
     type Stream = TlsStream<TcpStream>;
-    type Service = PeerExtensionService<S>;
+    type Service = PeerExtensionService<<RustlsAcceptor as Accept<TcpStream, S>>::Service>;
     type Future =
         Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
@@ -387,6 +387,8 @@ fn spawn_rest_server(
             let bound_addr = std_listener
                 .local_addr()
                 .map_err(|e| format!("failed to read REST listener local_addr: {e}"))?;
+            let server = axum_server::from_tcp(std_listener)
+                .map_err(|e| format!("failed to configure REST TLS listener: {e}"))?;
             let handle = Handle::new();
             let shutdown_handle = handle.clone();
             tokio::spawn(async move {
@@ -396,7 +398,7 @@ fn spawn_rest_server(
 
             let acceptor = MtlsRestAcceptor::new(RustlsAcceptor::new(rustls_cfg));
             let task = tokio::spawn(async move {
-                axum_server::from_tcp(std_listener)
+                server
                     .acceptor(acceptor)
                     .handle(handle)
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())

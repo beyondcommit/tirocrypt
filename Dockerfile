@@ -14,6 +14,7 @@ RUN cargo build --locked --release -p vault-server -p vault-cli --bins
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 --system tirocrypt \

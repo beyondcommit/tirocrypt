@@ -15,9 +15,9 @@ rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-vault-auth = { path = "../vault-auth" }
+vault-auth = { path = "../vault-auth", version = "0.1.0" }
 vault-core.workspace = true
-vault-crypto = { path = "../vault-crypto" }
+vault-crypto = { path = "../vault-crypto", version = "0.1.0" }
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -25,6 +25,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-vault-audit = { path = "../vault-audit" }
-vault-storage = { path = "../vault-storage" }
+vault-audit = { path = "../vault-audit", version = "0.1.0" }
+vault-storage = { path = "../vault-storage", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

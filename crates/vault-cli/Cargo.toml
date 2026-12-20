@@ -19,7 +19,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-vault-audit = { path = "../vault-audit" }
+vault-audit = { path = "../vault-audit", version = "0.1.0" }
 vault-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uuid.workspace = true
