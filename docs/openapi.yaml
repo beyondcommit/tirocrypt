@@ -141,6 +141,47 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/UnsealBody'
+  /v1/sys/unseal/auto:
+    post:
+      operationId: sys_unseal_auto
+      summary: Sys unseal auto
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SealStatusBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      security: []
+  /v1/sys/seal/migrate:
+    post:
+      operationId: sys_seal_migrate
+      summary: Sys seal migrate
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SealStatusBody'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MigrateSealBody'
   /v1/sys/rekey/update:
     post:
       operationId: sys_rekey_update
@@ -1449,11 +1490,14 @@ components:
           type: integer
           minimum: 0
           maximum: 4294967295
+        auto_unseal_enabled:
+          type: boolean
       required:
       - state
       - seal_type
       - progress
       - generation
+      - auto_unseal_enabled
     AuditPubkeyBody:
       type: object
       properties:
@@ -1525,6 +1569,10 @@ components:
           format: uuid
         metadata:
           $ref: '#/components/schemas/SealMetadataBody'
+        auto_unseal_warning:
+          anyOf:
+          - type: string
+          - type: 'null'
       required:
       - shares
       - bootstrap_token
@@ -1539,6 +1587,22 @@ components:
           contentEncoding: base64
       required:
       - share
+    MigrateSealBody:
+      type: object
+      properties:
+        target:
+          type: string
+          enum:
+          - auto
+          - shamir
+        shares:
+          type: array
+          items:
+            type: string
+            contentEncoding: base64
+      required:
+      - target
+      - shares
     SealBody:
       type: object
       properties:

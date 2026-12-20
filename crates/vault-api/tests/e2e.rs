@@ -23,9 +23,9 @@ use vault_api::rest::{build_router, RestConfig};
 use vault_auth::{CompositeAuthenticator, TokenAuthenticator};
 use vault_core::{
     AuditEvent, AuditPage, AuditQuery, AuditSink, Authenticator, ChainStatus, CoreError,
-    SystemClock,
+    RootKeyWrapper, SecretBytes, SystemClock, WrappedKeyBlob,
 };
-use vault_crypto::{decode_hex_32, CipherRegistry, ShamirSeal};
+use vault_crypto::{decode_hex_32, AutoSeal, CipherRegistry, ShamirSeal};
 use vault_service::{ServiceConfig, VaultService};
 use vault_storage::InMemoryStorage;
 use tokio::net::TcpListener;
@@ -1982,6 +1982,571 @@ async fn grpc_rekey_day2_pagination_auth_audit_and_rate_limit() {
         .unseal(proto::UnsealRequest {
             share: vec![1, 2, 3],
         })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    rl_handle.abort();
+}
+
+struct WrappedEntry {
+    key_id: String,
+    aad: Vec<u8>,
+    plaintext: SecretBytes,
+}
+
+struct MockAutoSealWrapper {
+    seal_type: &'static str,
+    key_id: String,
+    offline: std::sync::atomic::AtomicBool,
+    next_id: std::sync::atomic::AtomicU64,
+    entries: std::sync::Mutex<std::collections::HashMap<Vec<u8>, WrappedEntry>>,
+}
+
+impl MockAutoSealWrapper {
+    fn new(seal_type: &'static str, key_id: &str) -> Self {
+        Self {
+            seal_type,
+            key_id: key_id.to_string(),
+            offline: std::sync::atomic::AtomicBool::new(false),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            entries: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl RootKeyWrapper for MockAutoSealWrapper {
+    fn seal_type(&self) -> &'static str {
+        self.seal_type
+    }
+
+    fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
+        if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CoreError::StorageError("mock wrapper offline".into()));
+        }
+        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ct = id.to_be_bytes().to_vec();
+        self.entries.lock().unwrap().insert(
+            ct.clone(),
+            WrappedEntry {
+                key_id: self.key_id.clone(),
+                aad: aad.to_vec(),
+                plaintext: plaintext.clone(),
+            },
+        );
+        Ok(WrappedKeyBlob {
+            seal_type: self.seal_type.to_string(),
+            key_id: self.key_id.clone(),
+            mechanism: "mock-wrap".to_string(),
+            ciphertext: ct,
+        })
+    }
+
+    async fn unwrap(&self, blob: &WrappedKeyBlob, aad: &[u8]) -> Result<SecretBytes, CoreError> {
+        if self.offline.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CoreError::StorageError("mock wrapper offline".into()));
+        }
+        if blob.seal_type != self.seal_type {
+            return Err(CoreError::CryptoError("seal_type mismatch".into()));
+        }
+        let entries = self.entries.lock().unwrap();
+        let Some(entry) = entries.get(&blob.ciphertext) else {
+            return Err(CoreError::CryptoError("unknown wrapped blob".into()));
+        };
+        if entry.key_id != blob.key_id || entry.aad.as_slice() != aad {
+            return Err(CoreError::CryptoError("aad or key_id mismatch".into()));
+        }
+        Ok(entry.plaintext.clone())
+    }
+}
+
+fn build_auto_seal_stack(
+    wrapper: Arc<MockAutoSealWrapper>,
+) -> (Arc<VaultService>, Arc<dyn Authenticator>) {
+    let storage = Arc::new(InMemoryStorage::new());
+    let seal = Arc::new(AutoSeal::new_uninitialized(Some(wrapper)));
+    let ciphers = Arc::new(CipherRegistry::new_default());
+    let audit_sink = Arc::new(InMemoryAuditSink::default());
+    let clock = Arc::new(SystemClock);
+    let config = ServiceConfig {
+        enable_scheduler: false,
+        ..ServiceConfig::default()
+    };
+
+    let service = Arc::new(VaultService::new(
+        config,
+        storage.clone(),
+        seal.clone(),
+        ciphers,
+        audit_sink,
+        clock.clone(),
+    ));
+    let token_auth = Arc::new(TokenAuthenticator::new(storage, seal, clock));
+    let auth: Arc<dyn Authenticator> = Arc::new(CompositeAuthenticator::new(vec![token_auth]));
+    (service, auth)
+}
+
+#[tokio::test]
+async fn rest_auto_unseal_recovery_and_seal_migration() {
+    let wrapper = Arc::new(MockAutoSealWrapper::new("http_kms", "kms-key-1"));
+    let (service, auth) = build_auto_seal_stack(wrapper.clone());
+    let (addr, handle) = spawn_rest(
+        service.clone(),
+        auth.clone(),
+        RestConfig {
+            rate_limit: RateLimitConfig {
+                unseal_requests_per_sec: 100,
+                unseal_burst: 100,
+                ..RateLimitConfig::default()
+            },
+            ..RestConfig::default()
+        },
+    )
+    .await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    // Init 2-of-3 automatically unseals.
+    let init_resp: Value = client
+        .post(format!("{base}/v1/sys/init"))
+        .json(&json!({ "threshold": 2, "shares": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(init_resp["auto_unseal_warning"].is_null());
+    assert_eq!(init_resp["metadata"]["seal_type"], "http_kms");
+    let shares: Vec<String> = init_resp["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let token = init_resp["bootstrap_token"].as_str().unwrap().to_string();
+
+    let status: Value = client
+        .get(format!("{base}/v1/sys/seal-status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "Unsealed");
+    assert_eq!(status["seal_type"], "http_kms");
+    assert_eq!(status["auto_unseal_enabled"], true);
+    assert_eq!(status["generation"], 1);
+
+    // Create a key and encrypt data to verify continuity across migrations.
+    client
+        .post(format!("{base}/v1/namespaces/default/keys"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "app-key", "algorithm": "HkdfAes256Gcm" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let enc: Value = client
+        .post(format!("{base}/v1/namespaces/default/keys/app-key/encrypt"))
+        .bearer_auth(&token)
+        .json(&json!({ "plaintext": STANDARD.encode(b"auto-unseal-data") }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ciphertext = enc["ciphertext"].as_str().unwrap().to_string();
+
+    // Emergency seal stays Sealed.
+    client
+        .post(format!("{base}/v1/sys/seal"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let sealed_status: Value = client
+        .get(format!("{base}/v1/sys/seal-status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sealed_status["state"], "Sealed");
+
+    // Manual auto-unseal retry (unauthenticated) unseals back to Unsealed.
+    let retry_ok: Value = client
+        .post(format!("{base}/v1/sys/unseal/auto"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retry_ok["state"], "Unsealed");
+    assert_eq!(retry_ok["auto_unseal_enabled"], true);
+
+    // Wrapper outage fails closed on POST /v1/sys/unseal/auto.
+    client
+        .post(format!("{base}/v1/sys/seal"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wrapper.set_offline(true);
+    let retry_fail = client
+        .post(format!("{base}/v1/sys/unseal/auto"))
+        .send()
+        .await
+        .unwrap();
+    assert!(!retry_fail.status().is_success());
+    let still_sealed: Value = client
+        .get(format!("{base}/v1/sys/seal-status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still_sealed["state"], "Sealed");
+
+    // Shamir recovery shares unseal even while wrapper is offline.
+    for (idx, share) in shares.iter().take(2).enumerate() {
+        let unseal: Value = client
+            .post(format!("{base}/v1/sys/unseal"))
+            .json(&json!({ "share": share }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unseal["sealed"], idx == 0);
+    }
+
+    // Bring wrapper back online and validate migrate auth / input checks.
+    wrapper.set_offline(false);
+    let unauth_migrate = client
+        .post(format!("{base}/v1/sys/seal/migrate"))
+        .json(&json!({ "target": "shamir", "shares": &shares[..2] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_migrate.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_target = client
+        .post(format!("{base}/v1/sys/seal/migrate"))
+        .bearer_auth(&token)
+        .json(&json!({ "target": "bogus", "shares": &shares[..2] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_target.status(), StatusCode::BAD_REQUEST);
+
+    // Migrate auto -> shamir.
+    let migrated_shamir: Value = client
+        .post(format!("{base}/v1/sys/seal/migrate"))
+        .bearer_auth(&token)
+        .json(&json!({ "target": "shamir", "shares": &shares[..2] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(migrated_shamir["seal_type"], "shamir");
+    assert_eq!(migrated_shamir["auto_unseal_enabled"], false);
+    assert_eq!(migrated_shamir["generation"], 2);
+
+    // Ciphertext decrypts cleanly after migration.
+    let dec: Value = client
+        .post(format!("{base}/v1/namespaces/default/keys/app-key/decrypt"))
+        .bearer_auth(&token)
+        .json(&json!({ "ciphertext": ciphertext }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        STANDARD.decode(dec["plaintext"].as_str().unwrap()).unwrap(),
+        b"auto-unseal-data"
+    );
+
+    // Seal while on shamir: auto-unseal returns 400, existing shares still unseal.
+    client
+        .post(format!("{base}/v1/sys/seal"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let auto_on_shamir = client
+        .post(format!("{base}/v1/sys/unseal/auto"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auto_on_shamir.status(), StatusCode::BAD_REQUEST);
+    for share in shares.iter().take(2) {
+        client
+            .post(format!("{base}/v1/sys/unseal"))
+            .json(&json!({ "share": share }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+
+    // Migrate shamir -> auto (case-insensitive target accepted).
+    let migrated_auto: Value = client
+        .post(format!("{base}/v1/sys/seal/migrate"))
+        .bearer_auth(&token)
+        .json(&json!({ "target": "AUTO", "shares": &shares[..2] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(migrated_auto["seal_type"], "http_kms");
+    assert_eq!(migrated_auto["auto_unseal_enabled"], true);
+    assert_eq!(migrated_auto["generation"], 3);
+
+    handle.abort();
+
+    // Verify REST /v1/sys/unseal/auto and /v1/sys/seal/migrate enforce strict RateTier::Unseal limits.
+    let (rl_addr, rl_handle) = spawn_rest(
+        service,
+        auth,
+        RestConfig {
+            rate_limit: RateLimitConfig {
+                enabled: true,
+                requests_per_sec: 10,
+                burst: 10,
+                unseal_requests_per_sec: 1,
+                unseal_burst: 1,
+                max_tracked_ips: 16,
+            },
+            ..RestConfig::default()
+        },
+    )
+    .await;
+    let rl_base = format!("http://{rl_addr}");
+    let _ = client
+        .post(format!("{rl_base}/v1/sys/unseal/auto"))
+        .send()
+        .await
+        .unwrap();
+    let rl_auto = client
+        .post(format!("{rl_base}/v1/sys/unseal/auto"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_auto.status(), StatusCode::TOO_MANY_REQUESTS);
+    let rl_migrate = client
+        .post(format!("{rl_base}/v1/sys/seal/migrate"))
+        .bearer_auth(&token)
+        .json(&json!({ "target": "shamir", "shares": &shares[..2] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl_migrate.status(), StatusCode::TOO_MANY_REQUESTS);
+    rl_handle.abort();
+}
+
+#[tokio::test]
+async fn grpc_auto_unseal_recovery_and_seal_migration() {
+    let wrapper = Arc::new(MockAutoSealWrapper::new("pkcs11_uds", "hsm-key-1"));
+    let (service, auth) = build_auto_seal_stack(wrapper.clone());
+    let (addr, handle) = spawn_grpc(service.clone(), auth.clone()).await;
+    let mut client = VaultServiceClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap();
+
+    // Init 2-of-3 automatically unseals.
+    let init_resp = client
+        .init(proto::InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(init_resp.auto_unseal_warning.is_none());
+    assert_eq!(init_resp.metadata.unwrap().seal_type, "pkcs11_uds");
+    let token = init_resp.bootstrap_token;
+    let shares = init_resp.shares;
+
+    let status = client
+        .seal_status(proto::SealStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(status.state, proto::SealState::Unsealed as i32);
+    assert!(status.auto_unseal_enabled);
+    assert_eq!(status.seal_type, "pkcs11_uds");
+
+    // Seal stays Sealed, AutoUnseal restores Unsealed.
+    client
+        .seal(with_bearer(proto::SealRequest {}, &token))
+        .await
+        .unwrap();
+    let sealed_status = client
+        .seal_status(proto::SealStatusRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(sealed_status.state, proto::SealState::Sealed as i32);
+
+    let unsealed = client
+        .auto_unseal(proto::AutoUnsealRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(unsealed.state, proto::SealState::Unsealed as i32);
+    assert!(unsealed.auto_unseal_enabled);
+
+    // Outage fails closed; Shamir recovery shares unseal while wrapper is offline.
+    client
+        .seal(with_bearer(proto::SealRequest {}, &token))
+        .await
+        .unwrap();
+    wrapper.set_offline(true);
+    let err = client
+        .auto_unseal(proto::AutoUnsealRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Internal);
+    for share in shares.iter().take(2) {
+        client
+            .unseal(proto::UnsealRequest {
+                share: share.clone(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Bring wrapper back online; check auth and validation on MigrateSeal.
+    wrapper.set_offline(false);
+    let unauth_err = client
+        .migrate_seal(proto::MigrateSealRequest {
+            target: "shamir".into(),
+            shares: shares[..2].to_vec(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unauth_err.code(), Code::Unauthenticated);
+
+    let bad_target = client
+        .migrate_seal(with_bearer(
+            proto::MigrateSealRequest {
+                target: "invalid".into(),
+                shares: shares[..2].to_vec(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(bad_target.code(), Code::InvalidArgument);
+
+    let migrated_shamir = client
+        .migrate_seal(with_bearer(
+            proto::MigrateSealRequest {
+                target: "shamir".into(),
+                shares: shares[..2].to_vec(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(migrated_shamir.seal_type, "shamir");
+    assert!(!migrated_shamir.auto_unseal_enabled);
+    assert_eq!(migrated_shamir.generation, 2);
+
+    let migrated_auto = client
+        .migrate_seal(with_bearer(
+            proto::MigrateSealRequest {
+                target: "auto".into(),
+                shares: shares[..2].to_vec(),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(migrated_auto.seal_type, "pkcs11_uds");
+    assert!(migrated_auto.auto_unseal_enabled);
+    assert_eq!(migrated_auto.generation, 3);
+
+    handle.abort();
+
+    // Verify AutoUnseal and MigrateSeal enforce strict RateTier::Unseal rate limits.
+    let (rl_addr, rl_handle) = spawn_grpc_with_rate_limiter(
+        service,
+        auth,
+        Arc::new(RateLimiter::new(RateLimitConfig {
+            enabled: true,
+            requests_per_sec: 10,
+            burst: 10,
+            unseal_requests_per_sec: 1,
+            unseal_burst: 1,
+            max_tracked_ips: 16,
+        })),
+    )
+    .await;
+    let mut rl_client = VaultServiceClient::connect(format!("http://{rl_addr}"))
+        .await
+        .unwrap();
+    let _ = rl_client.auto_unseal(proto::AutoUnsealRequest {}).await;
+    let err = rl_client
+        .auto_unseal(proto::AutoUnsealRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::ResourceExhausted);
+    let err = rl_client
+        .migrate_seal(with_bearer(
+            proto::MigrateSealRequest {
+                target: "shamir".into(),
+                shares: shares[..2].to_vec(),
+            },
+            &token,
+        ))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::ResourceExhausted);

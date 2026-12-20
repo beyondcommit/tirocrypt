@@ -516,4 +516,153 @@ describe('ClusterPage', () => {
     const freshNonceInput = await screen.findByLabelText(/^rekey nonce$/i);
     expect(freshNonceInput).toHaveValue('');
   });
+
+  it('shows Shamir Recovery Shares labels, auto_unseal_warning, and seal_type badge when auto-unseal is enabled', async () => {
+    const user = userEvent.setup();
+    let initialized = false;
+    let state: 'Uninitialized' | 'Sealed' | 'Unsealed' = 'Uninitialized';
+    let autoUnsealCalls = 0;
+
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/sys/seal-status')) {
+        return Promise.resolve(
+          jsonResponse({
+            state,
+            seal_type: 'pkcs11_uds',
+            threshold: initialized ? 2 : null,
+            shares: initialized ? 3 : null,
+            progress: state === 'Unsealed' ? 2 : 0,
+            generation: initialized ? 1 : 0,
+            auto_unseal_enabled: true,
+          }),
+        );
+      }
+      if (url.endsWith('/v1/sys/health')) {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              status: state === 'Unsealed' ? 'ok' : 'sealed',
+              seal_state: state,
+              initialized,
+              sealed: state !== 'Unsealed',
+            },
+            state === 'Unsealed' ? 200 : 503,
+          ),
+        );
+      }
+      if (url.endsWith('/v1/sys/rekey/status')) {
+        return Promise.resolve(
+          jsonResponse({
+            active: false,
+            progress: 0,
+            required_threshold: 2,
+            new_shares: 3,
+            new_threshold: 2,
+            generation: 1,
+          }),
+        );
+      }
+      if (url.endsWith('/metrics')) {
+        return Promise.resolve(textResponse('', 404));
+      }
+      if (url.endsWith('/v1/sys/init') && init?.method === 'POST') {
+        initialized = true;
+        state = 'Sealed';
+        return Promise.resolve(
+          jsonResponse({
+            shares: ['rec-1', 'rec-2', 'rec-3'],
+            bootstrap_token: 'tc_tok_auto_bootstrap',
+            default_namespace_id: '00000000-0000-0000-0000-000000000001',
+            system_admin_policy_id: '00000000-0000-0000-0000-000000000002',
+            metadata: {
+              seal_type: 'pkcs11_uds',
+              threshold: 2,
+              shares: 3,
+              generation: 1,
+              created_at: '2026-12-20T00:00:00Z',
+            },
+            auto_unseal_warning:
+              'Post-init auto-unseal failed; cluster remains sealed.',
+          }),
+        );
+      }
+      if (url.endsWith('/v1/sys/unseal/auto') && init?.method === 'POST') {
+        autoUnsealCalls += 1;
+        if (autoUnsealCalls === 1) {
+          return Promise.resolve(
+            jsonResponse(
+              {
+                error: {
+                  code: 'INTERNAL',
+                  message: 'external wrapper unavailable',
+                },
+              },
+              500,
+            ),
+          );
+        }
+        state = 'Unsealed';
+        return Promise.resolve(
+          jsonResponse({
+            state: 'Unsealed',
+            seal_type: 'pkcs11_uds',
+            threshold: 2,
+            shares: 3,
+            progress: 2,
+            generation: 1,
+            auto_unseal_enabled: true,
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    renderCluster({ authenticated: true });
+
+    expect(
+      await screen.findByLabelText(/shamir recovery shares/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText('pkcs11_uds')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /initialize cluster/i }));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(
+      screen.getAllByText('Post-init auto-unseal failed; cluster remains sealed.')
+        .length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('Shamir Recovery Share 1')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: /clear & close/i }));
+
+    // Warning remains visible after closing SecretReveal, and Sealed UI offers Retry Auto-Unseal.
+    expect(
+      await screen.findByText(
+        'Post-init auto-unseal failed; cluster remains sealed.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByLabelText(/^shamir recovery share$/i),
+    ).toBeInTheDocument();
+
+    const retryBtn = screen.getByRole('button', { name: /retry auto-unseal/i });
+    await user.click(retryBtn);
+    expect(
+      await screen.findByText('external wrapper unavailable'),
+    ).toBeInTheDocument();
+    expect(autoUnsealCalls).toBe(1);
+
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(autoUnsealCalls).toBe(2);
+    });
+    expect(
+      await screen.findByRole('button', { name: /^seal cluster$/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('pkcs11_uds')).toBeInTheDocument();
+    expect(
+      screen.getByText(/rotate the shamir recovery shares/i),
+    ).toBeInTheDocument();
+  });
 });

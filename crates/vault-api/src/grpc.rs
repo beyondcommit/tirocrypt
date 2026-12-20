@@ -11,17 +11,18 @@ use vault_core::{
     Action, AuditEvent, AuditOutcome, AuditPage, AuditQuery, AuthMethod, AuthRequest,
     Authenticator, ChainStatus, CipherAlgorithm, CoreError, Effect, KeySpec, KeyState,
     KeyUsageFlags, KeyVersionMetadata, Namespace, Pagination, Policy, PolicyBinding, PolicyRule,
-    RekeyStatus, RotationPolicy, SealState, SecretBytes, ServiceTokenMetadata, SubjectType,
-    VersionState,
+    RekeyStatus, RotationPolicy, SealMigrationTarget, SealState, SecretBytes,
+    ServiceTokenMetadata, SubjectType, VersionState,
 };
 use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
     GenerateDataKeyRequest, InitRequest, RekeyInitRequest, RekeyUpdateRequest, RequestContext,
-    RewrapRequest, UpdateKeySpecPolicyRequest, VaultService,
+    RewrapRequest, SealStatusResponse, UpdateKeySpecPolicyRequest, VaultService,
 };
 use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::error::{error_code, to_error_body, to_tonic_status};
 use crate::proto::vault_service_server::VaultService as TonicVaultService;
@@ -271,6 +272,28 @@ fn to_proto_seal_state(s: SealState) -> i32 {
         SealState::Uninitialized => proto::SealState::Uninitialized as i32,
         SealState::Sealed => proto::SealState::Sealed as i32,
         SealState::Unsealed => proto::SealState::Unsealed as i32,
+    }
+}
+
+fn to_proto_seal_status(s: SealStatusResponse) -> proto::SealStatusResponse {
+    proto::SealStatusResponse {
+        state: to_proto_seal_state(s.state),
+        seal_type: s.seal_type,
+        threshold: s.threshold.map(u32::from),
+        shares: s.shares.map(u32::from),
+        progress: u32::from(s.progress),
+        generation: s.generation,
+        auto_unseal_enabled: s.auto_unseal_enabled,
+    }
+}
+
+fn parse_seal_migration_target(raw: &str) -> Result<SealMigrationTarget, CoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SealMigrationTarget::Auto),
+        "shamir" => Ok(SealMigrationTarget::Shamir),
+        _ => Err(CoreError::InvalidInput(
+            "invalid seal migration target: expected 'auto' or 'shamir'".into(),
+        )),
     }
 }
 
@@ -635,14 +658,7 @@ impl TonicVaultService for GrpcVaultService {
         self.finish(
             "seal_status",
             started,
-            Ok(Response::new(proto::SealStatusResponse {
-                state: to_proto_seal_state(s.state),
-                seal_type: s.seal_type,
-                threshold: s.threshold.map(u32::from),
-                shares: s.shares.map(u32::from),
-                progress: u32::from(s.progress),
-                generation: s.generation,
-            })),
+            Ok(Response::new(to_proto_seal_status(s))),
         )
     }
 
@@ -720,6 +736,7 @@ impl TonicVaultService for GrpcVaultService {
                     created_at: Some(to_proto_ts(resp.metadata.created_at)),
                     generation: resp.metadata.generation,
                 }),
+                auto_unseal_warning: resp.auto_unseal_warning,
             })),
         )
     }
@@ -748,6 +765,23 @@ impl TonicVaultService for GrpcVaultService {
         self.finish("unseal", started, res)
     }
 
+    async fn auto_unseal(
+        &self,
+        request: Request<proto::AutoUnsealRequest>,
+    ) -> Result<Response<proto::SealStatusResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::Unseal) {
+            return self.finish("auto_unseal", started, Err(status));
+        }
+        let res = self
+            .service
+            .auto_unseal()
+            .await
+            .map(|status| Response::new(to_proto_seal_status(status)))
+            .map_err(to_tonic_status);
+        self.finish("auto_unseal", started, res)
+    }
+
     async fn seal(
         &self,
         request: Request<proto::SealRequest>,
@@ -772,6 +806,44 @@ impl TonicVaultService for GrpcVaultService {
             })
             .map_err(to_tonic_status);
         self.finish("seal", started, res)
+    }
+
+    async fn migrate_seal(
+        &self,
+        request: Request<proto::MigrateSealRequest>,
+    ) -> Result<Response<proto::SealStatusResponse>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::Unseal) {
+            return self.finish("seal_migrate", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => {
+                let mut req = request.into_inner();
+                for s in &mut req.shares {
+                    s.zeroize();
+                }
+                return self.finish("seal_migrate", started, Err(status));
+            }
+        };
+        let mut req = request.into_inner();
+        let target = match parse_seal_migration_target(&req.target) {
+            Ok(t) => t,
+            Err(err) => {
+                for s in &mut req.shares {
+                    s.zeroize();
+                }
+                return self.finish("seal_migrate", started, Err(to_tonic_status(err)));
+            }
+        };
+        let shares = req.shares.drain(..).map(SecretBytes::new).collect();
+        let res = self
+            .service
+            .migrate_seal(&ctx, target, shares)
+            .await
+            .map(|status| Response::new(to_proto_seal_status(status)))
+            .map_err(to_tonic_status);
+        self.finish("seal_migrate", started, res)
     }
 
     async fn rekey_init(

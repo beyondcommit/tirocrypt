@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use vault_audit::verify::verify_jsonl_file;
 use vault_core::{Action, CipherAlgorithm, Effect, KeyState, PolicyRule, SubjectType};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::VaultClient;
 
@@ -94,8 +94,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: RekeyCommand,
     },
-    /// Immediately seal the vault node.
-    Seal,
+    /// Immediately seal the vault node, or manage seal migration.
+    Seal(SealArgs),
     /// Show node health and seal status.
     Status,
     /// Fetch the node's current Ed25519 audit public key.
@@ -149,10 +149,51 @@ pub struct InitArgs {
 #[derive(Debug, Args)]
 pub struct UnsealArgs {
     /// Base64-encoded Shamir share, or '-' to read from stdin.
+    #[arg(conflicts_with = "auto")]
     pub share: Option<String>,
     /// Read base64-encoded Shamir share from stdin.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "auto")]
     pub stdin: bool,
+    /// Retry automatic unseal using the configured external seal wrapper.
+    #[arg(long)]
+    pub auto: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SealArgs {
+    #[command(subcommand)]
+    pub cmd: Option<SealCommand>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SealTargetArg {
+    Auto,
+    Shamir,
+}
+
+impl SealTargetArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            SealTargetArg::Auto => "auto",
+            SealTargetArg::Shamir => "shamir",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SealCommand {
+    /// Migrate persisted seal metadata between Shamir and configured auto-seal.
+    Migrate {
+        /// Target seal mode ("auto" or "shamir").
+        #[arg(long, value_enum)]
+        target: SealTargetArg,
+        /// Base64-encoded current Shamir share (repeatable).
+        #[arg(long = "share", conflicts_with = "stdin")]
+        shares: Vec<String>,
+        /// Read base64-encoded current Shamir shares from stdin (one per line).
+        #[arg(long)]
+        stdin: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -509,6 +550,43 @@ fn resolve_share_input(share: Option<&str>, stdin: bool) -> Result<Zeroizing<Str
     }
 }
 
+fn resolve_shares_list(
+    mut shares: Vec<String>,
+    stdin: bool,
+) -> Result<Vec<Zeroizing<String>>, String> {
+    if stdin {
+        let raw = read_stdin_bytes()?;
+        let text = Zeroizing::new(
+            String::from_utf8(raw.to_vec())
+                .map_err(|_| "shares from stdin must be valid UTF-8".to_string())?,
+        );
+        let parsed: Vec<Zeroizing<String>> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| Zeroizing::new(line.to_string()))
+            .collect();
+        if parsed.is_empty() {
+            return Err("at least one Shamir share is required on stdin".into());
+        }
+        return Ok(parsed);
+    }
+
+    let mut out = Vec::with_capacity(shares.len());
+    for mut s in shares.drain(..) {
+        let trimmed = Zeroizing::new(s.trim().to_string());
+        s.zeroize();
+        if trimmed.is_empty() {
+            return Err("share must not be empty".into());
+        }
+        out.push(trimmed);
+    }
+    if out.is_empty() {
+        return Err("at least one Shamir share is required (pass --share <B64> or --stdin)".into());
+    }
+    Ok(out)
+}
+
 fn resolve_policy_rules(
     rules_json: Option<String>,
     rules_file: Option<PathBuf>,
@@ -592,6 +670,10 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
             print_json(&res)
         }
         Command::Unseal(args) => {
+            if args.auto {
+                let res = client.post_empty("/v1/sys/unseal/auto", false).await?;
+                return print_json(&res);
+            }
             let share = resolve_share_input(args.share.as_deref(), args.stdin)?;
             let payload = Zeroizing::new(json!({ "share": share.as_str() }).to_string());
             let body: Value = serde_json::from_str(&payload)
@@ -638,10 +720,33 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 print_json(&res)
             }
         },
-        Command::Seal => {
-            let res = client.post_empty("/v1/sys/seal", true).await?;
-            print_json(&res)
-        }
+        Command::Seal(args) => match args.cmd {
+            None => {
+                let res = client.post_empty("/v1/sys/seal", true).await?;
+                print_json(&res)
+            }
+            Some(SealCommand::Migrate {
+                target,
+                shares,
+                stdin,
+            }) => {
+                let resolved = resolve_shares_list(shares, stdin)?;
+                let share_refs: Vec<&str> = resolved.iter().map(|s| s.as_str()).collect();
+                let payload = Zeroizing::new(
+                    json!({
+                        "target": target.as_str(),
+                        "shares": share_refs,
+                    })
+                    .to_string(),
+                );
+                let body: Value = serde_json::from_str(&payload)
+                    .map_err(|e| format!("internal JSON error: {e}"))?;
+                let res = client
+                    .post_json("/v1/sys/seal/migrate", &body, true)
+                    .await?;
+                print_json(&res)
+            }
+        },
         Command::Status => {
             let (_health_code, health) = client.get_allow_503("/v1/sys/health").await?;
             let seal_status = client.get("/v1/sys/seal-status").await?;
@@ -1325,5 +1430,104 @@ mod tests {
             "15"
         ])
         .is_ok());
+
+        // Auto-unseal and backward-compatible seal / seal migrate parsing.
+        match Harness::try_parse_from([vault_core::brand::CLI_NAME, "seal"])
+            .unwrap()
+            .cmd
+        {
+            Command::Seal(SealArgs { cmd: None }) => {}
+            _ => panic!("expected bare 'seal' to parse with no subcommand"),
+        }
+
+        match Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "seal",
+            "migrate",
+            "--target",
+            "auto",
+            "--share",
+            "c2hhcmUx",
+            "--share",
+            "c2hhcmUy",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Command::Seal(SealArgs {
+                cmd:
+                    Some(SealCommand::Migrate {
+                        target: SealTargetArg::Auto,
+                        shares,
+                        stdin: false,
+                    }),
+            }) => {
+                assert_eq!(shares, vec!["c2hhcmUx", "c2hhcmUy"]);
+            }
+            _ => panic!("expected 'seal migrate' to parse cleanly"),
+        }
+
+        match Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "seal",
+            "migrate",
+            "--target",
+            "shamir",
+            "--stdin",
+        ])
+        .unwrap()
+        .cmd
+        {
+            Command::Seal(SealArgs {
+                cmd:
+                    Some(SealCommand::Migrate {
+                        target: SealTargetArg::Shamir,
+                        shares,
+                        stdin: true,
+                    }),
+            }) => {
+                assert!(shares.is_empty());
+            }
+            _ => panic!("expected 'seal migrate --stdin' to parse cleanly"),
+        }
+
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "seal",
+            "migrate",
+            "--target",
+            "auto",
+            "--share",
+            "c2hhcmUx",
+            "--stdin",
+        ])
+        .is_err());
+
+        match Harness::try_parse_from([vault_core::brand::CLI_NAME, "unseal", "--auto"])
+            .unwrap()
+            .cmd
+        {
+            Command::Unseal(args) => {
+                assert!(args.auto);
+                assert!(args.share.is_none());
+                assert!(!args.stdin);
+            }
+            _ => panic!("expected 'unseal --auto' to parse cleanly"),
+        }
+
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "unseal",
+            "--auto",
+            "c2hhcmUx",
+        ])
+        .is_err());
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "unseal",
+            "--auto",
+            "--stdin",
+        ])
+        .is_err());
     }
 }

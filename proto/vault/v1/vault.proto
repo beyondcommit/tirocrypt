@@ -11,7 +11,9 @@ service VaultService {
   rpc AuditPubkey(AuditPubkeyRequest) returns (AuditPubkeyResponse);
   rpc Init(InitRequest) returns (InitResponse);
   rpc Unseal(UnsealRequest) returns (UnsealResponse);
+  rpc AutoUnseal(AutoUnsealRequest) returns (SealStatusResponse);
   rpc Seal(SealRequest) returns (SealResponse);
+  rpc MigrateSeal(MigrateSealRequest) returns (SealStatusResponse);
   rpc RekeyInit(RekeyInitRequest) returns (RekeyInitResponse);
   rpc RekeyStatus(RekeyStatusRequest) returns (RekeyStatusResponse);
   rpc RekeyUpdate(RekeyUpdateRequest) returns (RekeyUpdateResponse);
@@ -175,6 +177,7 @@ message SealStatusResponse {
   optional uint32 shares = 4;
   uint32 progress = 5;
   uint32 generation = 6;
+  bool auto_unseal_enabled = 7;
 }
 
 message AuditPubkeyRequest {}
@@ -203,6 +206,7 @@ message InitResponse {
   string default_namespace_id = 3;
   string system_admin_policy_id = 4;
   SealMetadata metadata = 5;
+  optional string auto_unseal_warning = 6;
 }
 
 message UnsealRequest {
@@ -215,11 +219,18 @@ message UnsealResponse {
   uint32 progress = 3;
 }
 
+message AutoUnsealRequest {}
+
 message SealRequest {}
 
 message SealResponse {
   bool sealed = 1;
   optional string audit_warning = 2;
+}
+
+message MigrateSealRequest {
+  string target = 1;
+  repeated bytes shares = 2;
 }
 
 message RekeyInitRequest {

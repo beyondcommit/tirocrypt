@@ -27,6 +27,7 @@ import type {
   InitResponse,
   KeySpec,
   KeyVersionMetadata,
+  MigrateSealRequest,
   Namespace,
   Page,
   PaginationParams,
@@ -365,10 +366,26 @@ export const api = {
       skipSealInterceptor: true,
     }),
 
+  autoUnseal: (opts?: RequestOptions) =>
+    apiFetch<SealStatusResponse>('/v1/sys/unseal/auto', {
+      ...opts,
+      method: 'POST',
+      auth: false,
+      skipAuthInterceptor: true,
+      skipSealInterceptor: true,
+    }),
+
   sealCluster: (opts?: RequestOptions) =>
     apiFetch<SealResponse>('/v1/sys/seal', {
       ...opts,
       method: 'POST',
+    }),
+
+  migrateSeal: (body: MigrateSealRequest, opts?: RequestOptions) =>
+    apiFetch<SealStatusResponse>('/v1/sys/seal/migrate', {
+      ...opts,
+      method: 'POST',
+      body,
     }),
 
   getRekeyStatus: (opts?: RequestOptions) =>

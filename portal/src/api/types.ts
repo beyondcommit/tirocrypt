@@ -116,6 +116,7 @@ export interface SealStatusResponse {
   shares: number | null;
   progress: number;
   generation: number;
+  auto_unseal_enabled?: boolean;
 }
 
 export interface AuditPubkeyResponse {
@@ -143,6 +144,7 @@ export interface InitResponse {
   default_namespace_id: string;
   system_admin_policy_id: string;
   metadata: SealMetadata;
+  auto_unseal_warning?: string | null;
 }
 
 export interface UnsealRequest {
@@ -158,6 +160,13 @@ export interface UnsealResponse {
 export interface SealResponse {
   sealed: boolean;
   audit_warning: string | null;
+}
+
+export type SealMigrationTarget = 'auto' | 'shamir';
+
+export interface MigrateSealRequest {
+  target: SealMigrationTarget;
+  shares: string[];
 }
 
 export interface RekeyStatus {

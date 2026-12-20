@@ -23,15 +23,15 @@ use serde::{Deserialize, Serialize, Serializer};
 use vault_core::types::DEFAULT_MAX_PAYLOAD_BYTES;
 use vault_core::{
     AuditQuery, AuthMethod, AuthRequest, Authenticator, CipherAlgorithm, CoreError, KeyState,
-    KeyUsageFlags, Pagination, PolicyRule, RekeyStatus, RotationPolicy, SealState, SecretBytes,
-    SubjectType,
+    KeyUsageFlags, Pagination, PolicyRule, RekeyStatus, RotationPolicy, SealMigrationTarget,
+    SealState, SecretBytes, SubjectType,
 };
 use vault_crypto::{decode_rest, encode_hex_32, encode_rest};
 use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
     GenerateDataKeyRequest, InitRequest, RekeyInitRequest, RekeyUpdateRequest, RequestContext,
-    RewrapRequest, UpdateKeySpecPolicyRequest, VaultService,
+    RewrapRequest, SealStatusResponse, UpdateKeySpecPolicyRequest, VaultService,
 };
 use tower::limit::ConcurrencyLimitLayer;
 use tower::ServiceBuilder;
@@ -472,6 +472,8 @@ pub fn build_router(
     let unseal_routes = Router::new()
         .route("/v1/sys/init", post(sys_init))
         .route("/v1/sys/unseal", post(sys_unseal))
+        .route("/v1/sys/unseal/auto", post(sys_unseal_auto))
+        .route("/v1/sys/seal/migrate", post(sys_seal_migrate))
         .route("/v1/sys/rekey/update", post(sys_rekey_update))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -658,23 +660,35 @@ struct SealStatusBody {
     shares: Option<u8>,
     progress: u8,
     generation: u32,
+    auto_unseal_enabled: bool,
+}
+
+fn into_seal_status_body(s: SealStatusResponse) -> SealStatusBody {
+    SealStatusBody {
+        state: s.state,
+        seal_type: s.seal_type,
+        threshold: s.threshold,
+        shares: s.shares,
+        progress: s.progress,
+        generation: s.generation,
+        auto_unseal_enabled: s.auto_unseal_enabled,
+    }
+}
+
+fn parse_seal_migration_target(raw: &str) -> Result<SealMigrationTarget, CoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SealMigrationTarget::Auto),
+        "shamir" => Ok(SealMigrationTarget::Shamir),
+        _ => Err(CoreError::InvalidInput(
+            "invalid seal migration target: expected 'auto' or 'shamir'".into(),
+        )),
+    }
 }
 
 async fn sys_seal_status(State(state): State<AppState>) -> Response {
     let started = Instant::now();
     let s = state.service.seal_status().await;
-    let resp = (
-        StatusCode::OK,
-        Json(SealStatusBody {
-            state: s.state,
-            seal_type: s.seal_type,
-            threshold: s.threshold,
-            shares: s.shares,
-            progress: s.progress,
-            generation: s.generation,
-        }),
-    )
-        .into_response();
+    let resp = (StatusCode::OK, Json(into_seal_status_body(s))).into_response();
     finish(&state, "seal_status", started, resp)
 }
 
@@ -733,6 +747,7 @@ struct InitResponseBody {
     default_namespace_id: Uuid,
     system_admin_policy_id: Uuid,
     metadata: SealMetadataBody,
+    auto_unseal_warning: Option<String>,
 }
 
 async fn sys_init(State(state): State<AppState>, ApiJson(body): ApiJson<InitBody>) -> Response {
@@ -767,6 +782,7 @@ async fn sys_init(State(state): State<AppState>, ApiJson(body): ApiJson<InitBody
                 generation: resp.metadata.generation,
                 created_at: resp.metadata.created_at,
             },
+            auto_unseal_warning: resp.auto_unseal_warning,
         }),
     )
         .into_response();
@@ -789,6 +805,76 @@ async fn sys_unseal(State(state): State<AppState>, ApiJson(body): ApiJson<Unseal
         Err(err) => to_http_response(err),
     };
     finish(&state, "unseal", started, resp)
+}
+
+async fn sys_unseal_auto(State(state): State<AppState>) -> Response {
+    let started = Instant::now();
+    let resp = match state.service.auto_unseal().await {
+        Ok(status) => (StatusCode::OK, Json(into_seal_status_body(status))).into_response(),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "auto_unseal", started, resp)
+}
+
+// Intentionally omit Debug so raw Shamir shares are never formatted.
+#[derive(Deserialize)]
+struct MigrateSealBody {
+    target: String,
+    shares: Vec<String>,
+}
+
+async fn sys_seal_migrate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(mut body): ApiJson<MigrateSealBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match authenticate(
+        &state,
+        &headers,
+        peer.as_ref().map(|e| &e.0),
+        connect_info.as_ref().map(|e| &e.0),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            for s in &mut body.shares {
+                s.zeroize();
+            }
+            return finish(&state, "seal_migrate", started, to_http_response(err));
+        }
+    };
+    let target = match parse_seal_migration_target(&body.target) {
+        Ok(t) => t,
+        Err(err) => {
+            for s in &mut body.shares {
+                s.zeroize();
+            }
+            return finish(&state, "seal_migrate", started, to_http_response(err));
+        }
+    };
+    let mut shares = Vec::with_capacity(body.shares.len());
+    let mut decode_err = None;
+    for mut encoded in body.shares.drain(..) {
+        if decode_err.is_none() {
+            match decode_std_base64_secret(&encoded, "shares") {
+                Ok(s) => shares.push(s),
+                Err(err) => decode_err = Some(err),
+            }
+        }
+        encoded.zeroize();
+    }
+    if let Some(err) = decode_err {
+        return finish(&state, "seal_migrate", started, to_http_response(err));
+    }
+    let resp = match state.service.migrate_seal(&ctx, target, shares).await {
+        Ok(status) => (StatusCode::OK, Json(into_seal_status_body(status))).into_response(),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "seal_migrate", started, resp)
 }
 
 #[derive(Serialize)]

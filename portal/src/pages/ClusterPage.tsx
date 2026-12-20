@@ -50,6 +50,7 @@ export interface JoinRekeyPanelProps {
   onStatusChange?: (status: RekeyStatus) => void;
   onComplete: (response: RekeyUpdateResponse) => void;
   idPrefix?: string;
+  recoveryShares?: boolean;
 }
 
 /**
@@ -63,6 +64,7 @@ export function JoinRekeyPanel({
   onStatusChange,
   onComplete,
   idPrefix = 'rekey-join',
+  recoveryShares = false,
 }: JoinRekeyPanelProps) {
   const [nonce, setNonce] = useState(initialNonce);
   const [showNonce, setShowNonce] = useState(false);
@@ -117,7 +119,11 @@ export function JoinRekeyPanel({
       return;
     }
     if (!trimmedShare) {
-      setError('Enter your Shamir unseal share.');
+      setError(
+        recoveryShares
+          ? 'Enter your Shamir recovery share.'
+          : 'Enter your Shamir unseal share.',
+      );
       return;
     }
 
@@ -249,7 +255,7 @@ export function JoinRekeyPanel({
             htmlFor={shareId}
             className="block text-xs font-medium text-[var(--tc-text-muted)]"
           >
-            Unseal Share
+            {recoveryShares ? 'Shamir Recovery Share' : 'Unseal Share'}
           </label>
           <div className="relative">
             <input
@@ -257,7 +263,11 @@ export function JoinRekeyPanel({
               type={showShare ? 'text' : 'password'}
               value={share}
               onChange={(e) => setShare(e.target.value)}
-              placeholder="Base64-encoded custodian share"
+              placeholder={
+                recoveryShares
+                  ? 'Base64-encoded Shamir recovery share'
+                  : 'Base64-encoded custodian share'
+              }
               autoComplete="off"
               spellCheck={false}
               className="w-full rounded-lg border border-[var(--tc-border-strong)] bg-[var(--tc-bg)] px-3 py-2 pr-9 font-mono text-sm text-[var(--tc-text)] placeholder:text-[var(--tc-text-subtle)] focus:border-[var(--tc-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--tc-accent)]/30"
@@ -316,6 +326,7 @@ export function ClusterPage({
   const [unsealShare, setUnsealShare] = useState('');
   const [showUnsealShare, setShowUnsealShare] = useState(false);
   const [unsealLoading, setUnsealLoading] = useState(false);
+  const [autoUnsealLoading, setAutoUnsealLoading] = useState(false);
   const [unsealError, setUnsealError] = useState<string | null>(null);
   const [unsealNotice, setUnsealNotice] = useState<string | null>(null);
 
@@ -338,6 +349,9 @@ export function ClusterPage({
   const [auditWarningBanner, setAuditWarningBanner] = useState<string | null>(
     null,
   );
+  const [autoUnsealWarningBanner, setAutoUnsealWarningBanner] = useState<
+    string | null
+  >(null);
 
   // Clear any sensitive transient state on unmount.
   useEffect(() => {
@@ -417,6 +431,9 @@ export function ClusterPage({
         shares: initShares,
         threshold: initThreshold,
       });
+      if (resp.auto_unseal_warning) {
+        setAutoUnsealWarningBanner(resp.auto_unseal_warning);
+      }
       // Keep SecretReveal mounted at the top level before refreshing seal status.
       setInitResult(resp);
     } catch (err) {
@@ -441,7 +458,11 @@ export function ClusterPage({
 
     const trimmed = unsealShare.trim();
     if (!trimmed) {
-      setUnsealError('Enter a Shamir unseal share.');
+      setUnsealError(
+        usesRecoveryShares
+          ? 'Enter a Shamir recovery share.'
+          : 'Enter a Shamir unseal share.',
+      );
       return;
     }
 
@@ -474,6 +495,29 @@ export function ClusterPage({
       setUnsealShare('');
       setShowUnsealShare(false);
       setUnsealLoading(false);
+    }
+  };
+
+  const handleAutoUnseal = async () => {
+    setUnsealError(null);
+    setUnsealNotice(null);
+    setAutoUnsealLoading(true);
+    try {
+      const resp = await api.autoUnseal();
+      queryClient.setQueryData(['seal-status'], resp);
+      if (resp.state === 'Unsealed') {
+        setUnsealNotice('Cluster auto-unsealed successfully.');
+      } else {
+        setUnsealNotice(`Seal status updated: ${resp.state}.`);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['seal-status'] });
+      void queryClient.invalidateQueries({ queryKey: ['health'] });
+    } catch (err) {
+      setUnsealError(
+        err instanceof Error ? err.message : 'Auto-unseal failed.',
+      );
+    } finally {
+      setAutoUnsealLoading(false);
     }
   };
 
@@ -592,12 +636,19 @@ export function ClusterPage({
 
   const rekeyStatus = rekeyQuery.data;
   const sealData = sealQuery.data;
+  const autoUnsealEnabled = Boolean(sealData?.auto_unseal_enabled);
+  const usesRecoveryShares =
+    autoUnsealEnabled || Boolean(sealData && sealData.seal_type !== 'shamir');
   const unsealThreshold = sealData?.threshold ?? 0;
   const unsealProgress = sealData?.progress ?? 0;
   const unsealPct =
     unsealThreshold > 0
       ? Math.min(100, Math.round((unsealProgress / unsealThreshold) * 100))
       : 0;
+
+  const initUsesRecoveryShares =
+    usesRecoveryShares ||
+    Boolean(initResult && initResult.metadata.seal_type !== 'shamir');
 
   const initSecrets = initResult
     ? [
@@ -607,7 +658,9 @@ export function ClusterPage({
           hint: `Admin bearer token (${config.tokenPrefix}…)`,
         },
         ...initResult.shares.map((s, idx) => ({
-          label: `Unseal Share ${idx + 1}`,
+          label: initUsesRecoveryShares
+            ? `Shamir Recovery Share ${idx + 1}`
+            : `Unseal Share ${idx + 1}`,
           value: s,
           hint: `of ${initResult.metadata.shares} (threshold ${initResult.metadata.threshold})`,
         })),
@@ -616,7 +669,9 @@ export function ClusterPage({
 
   const rekeySecrets = completedRekey
     ? completedRekey.shares.map((s, idx) => ({
-        label: `New Unseal Share ${idx + 1}`,
+        label: usesRecoveryShares
+          ? `New Shamir Recovery Share ${idx + 1}`
+          : `New Unseal Share ${idx + 1}`,
         value: s,
         hint: `Generation ${completedRekey.generation} (${completedRekey.newThreshold} of ${completedRekey.newShares})`,
       }))
@@ -664,6 +719,16 @@ export function ClusterPage({
         </Button>
       </div>
 
+      {autoUnsealWarningBanner && (
+        <Alert
+          variant="warning"
+          title="Auto-unseal warning"
+          onDismiss={() => setAutoUnsealWarningBanner(null)}
+        >
+          {autoUnsealWarningBanner}
+        </Alert>
+      )}
+
       {auditWarningBanner && (
         <Alert
           variant="warning"
@@ -697,13 +762,21 @@ export function ClusterPage({
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle>Initialize Cluster</CardTitle>
-              <Badge variant="info" dot>
-                Uninitialized
-              </Badge>
+              <div className="flex items-center gap-2">
+                {sealData?.seal_type && (
+                  <Badge variant={sealData.seal_type === 'shamir' ? 'neutral' : 'info'}>
+                    {sealData.seal_type}
+                  </Badge>
+                )}
+                <Badge variant="info" dot>
+                  Uninitialized
+                </Badge>
+              </div>
             </div>
             <CardDescription>
-              Generate the root Shamir key shares and initial bootstrap admin token.
-              Values are shown once and never stored by the portal.
+              {usesRecoveryShares
+                ? 'Generate the mandatory Shamir Recovery Shares and initial bootstrap admin token alongside auto-unseal. Values are shown once and never stored by the portal.'
+                : 'Generate the root Shamir key shares and initial bootstrap admin token. Values are shown once and never stored by the portal.'}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -718,7 +791,9 @@ export function ClusterPage({
                     htmlFor={initSharesId}
                     className="block text-xs font-medium text-[var(--tc-text-muted)]"
                   >
-                    Key Shares (1–255)
+                    {usesRecoveryShares
+                      ? 'Shamir Recovery Shares (1–255)'
+                      : 'Key Shares (1–255)'}
                   </label>
                   <input
                     id={initSharesId}
@@ -774,13 +849,19 @@ export function ClusterPage({
           <CardHeader>
             <div className="flex items-center justify-between gap-2">
               <CardTitle>Unseal Cluster</CardTitle>
-              <Badge variant="warning" dot>
-                Sealed
-              </Badge>
+              <div className="flex items-center gap-2">
+                <Badge variant={sealData.seal_type === 'shamir' ? 'neutral' : 'info'}>
+                  {sealData.seal_type}
+                </Badge>
+                <Badge variant="warning" dot>
+                  Sealed
+                </Badge>
+              </div>
             </div>
             <CardDescription>
-              Submit quorum Shamir unseal shares to decrypt the root key and unlock
-              cluster operations.
+              {usesRecoveryShares
+                ? 'Retry automatic unseal via the configured external wrapper, or submit quorum Shamir Recovery Shares to unlock cluster operations.'
+                : 'Submit quorum Shamir unseal shares to decrypt the root key and unlock cluster operations.'}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
@@ -847,7 +928,7 @@ export function ClusterPage({
                   htmlFor={unsealShareId}
                   className="block text-xs font-medium text-[var(--tc-text-muted)]"
                 >
-                  Unseal Share
+                  {usesRecoveryShares ? 'Shamir Recovery Share' : 'Unseal Share'}
                 </label>
                 <div className="relative">
                   <input
@@ -855,7 +936,11 @@ export function ClusterPage({
                     type={showUnsealShare ? 'text' : 'password'}
                     value={unsealShare}
                     onChange={(e) => setUnsealShare(e.target.value)}
-                    placeholder="Base64-encoded Shamir share"
+                    placeholder={
+                      usesRecoveryShares
+                        ? 'Base64-encoded Shamir recovery share'
+                        : 'Base64-encoded Shamir share'
+                    }
                     autoComplete="off"
                     spellCheck={false}
                     className="w-full rounded-lg border border-[var(--tc-border-strong)] bg-[var(--tc-bg)] px-3 py-2 pr-9 font-mono text-sm text-[var(--tc-text)] placeholder:text-[var(--tc-text-subtle)] focus:border-[var(--tc-accent)] focus:outline-none focus:ring-2 focus:ring-[var(--tc-accent)]/30"
@@ -876,13 +961,28 @@ export function ClusterPage({
                   </button>
                 </div>
               </div>
-              <Button
-                type="submit"
-                loading={unsealLoading}
-                leftIcon={<Unlock className="h-4 w-4" aria-hidden="true" />}
-              >
-                Submit Unseal Share
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="submit"
+                  loading={unsealLoading}
+                  leftIcon={<Unlock className="h-4 w-4" aria-hidden="true" />}
+                >
+                  {usesRecoveryShares
+                    ? 'Submit Recovery Share'
+                    : 'Submit Unseal Share'}
+                </Button>
+                {autoUnsealEnabled && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    loading={autoUnsealLoading}
+                    onClick={() => void handleAutoUnseal()}
+                    leftIcon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+                  >
+                    Retry Auto-Unseal
+                  </Button>
+                )}
+              </div>
             </form>
           </CardContent>
         </Card>
@@ -895,9 +995,12 @@ export function ClusterPage({
             <Card>
               <CardContent className="space-y-1 py-4">
                 <p className="text-xs text-[var(--tc-text-subtle)]">Seal State</p>
-                <div className="pt-0.5">
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <Badge variant="success" dot>
                     Unsealed
+                  </Badge>
+                  <Badge variant={sealData.seal_type === 'shamir' ? 'neutral' : 'info'}>
+                    {sealData.seal_type}
                   </Badge>
                 </div>
               </CardContent>
@@ -1038,7 +1141,9 @@ export function ClusterPage({
                 <div>
                   <CardTitle>Quorum Rekey</CardTitle>
                   <CardDescription className="mt-0.5">
-                    Rotate the root Shamir key shares without sealing the cluster.
+                    {usesRecoveryShares
+                      ? 'Rotate the Shamir Recovery Shares and external auto-seal wrap without sealing the cluster.'
+                      : 'Rotate the root Shamir key shares without sealing the cluster.'}
                   </CardDescription>
                 </div>
                 <Badge variant={rekeyStatus?.active ? 'warning' : 'neutral'} dot>
@@ -1054,6 +1159,7 @@ export function ClusterPage({
                   <JoinRekeyPanel
                     status={rekeyStatus}
                     initialNonce={activeNonce}
+                    recoveryShares={usesRecoveryShares}
                     onStatusChange={(next) =>
                       queryClient.setQueryData(['rekey-status'], next)
                     }
@@ -1170,8 +1276,19 @@ export function ClusterPage({
       <SecretReveal
         open={initResult !== null}
         title="Cluster Initialized — Save Your Keys"
-        description="Save the bootstrap token and every Shamir unseal share offline before closing. They cannot be retrieved again."
+        description={
+          initUsesRecoveryShares
+            ? 'Save the bootstrap token and every Shamir Recovery Share offline before closing. They cannot be retrieved again.'
+            : 'Save the bootstrap token and every Shamir unseal share offline before closing. They cannot be retrieved again.'
+        }
         secrets={initSecrets}
+        warningBanner={
+          initResult?.auto_unseal_warning ? (
+            <Alert variant="warning" title="Auto-unseal warning">
+              {initResult.auto_unseal_warning}
+            </Alert>
+          ) : undefined
+        }
         downloadFilename="cluster-init-keys.json"
         downloadPayload={
           initResult
@@ -1181,6 +1298,9 @@ export function ClusterPage({
                 default_namespace_id: initResult.default_namespace_id,
                 system_admin_policy_id: initResult.system_admin_policy_id,
                 metadata: initResult.metadata,
+                ...(initResult.auto_unseal_warning
+                  ? { auto_unseal_warning: initResult.auto_unseal_warning }
+                  : {}),
               }
             : undefined
         }
