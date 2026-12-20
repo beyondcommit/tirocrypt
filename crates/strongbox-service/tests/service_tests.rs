@@ -18,10 +18,11 @@ use strongbox_crypto::{
 use strongbox_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
-    GenerateDataKeyRequest, InitRequest, RequestContext, RewrapRequest, ServiceConfig,
+    GenerateDataKeyRequest, InitRequest, KeyCache, RequestContext, RewrapRequest, ServiceConfig,
     UpdateKeySpecPolicyRequest, VaultService,
 };
 use strongbox_storage::InMemoryStorage;
+use uuid::Uuid;
 
 struct MockClock {
     now: RwLock<DateTime<Utc>>,
@@ -1905,4 +1906,299 @@ async fn audit_chain_truncates_to_micros_and_verifies_across_seal_unseal_cycle()
     let report = verify_events(&events, &pubkey).unwrap();
     assert!(report.unsealed_pending_events >= 3);
     assert!(report.signed_events >= 4);
+}
+
+#[tokio::test]
+async fn batch_decrypt_and_batch_rewrap_enforce_state_and_ops_after_refresh() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+    let engine = CipherRegistry::new_default()
+        .get(CipherAlgorithm::HkdfAes256Gcm)
+        .unwrap();
+    let rk = h.seal.root_key().await.unwrap();
+
+    // Helper: create a key, warm cache at v1, rotate directly in storage to v2, and return (spec, ct_v1, ct_v2).
+    async fn setup_stale_key(
+        h: &Harness,
+        admin: &Principal,
+        engine: &Arc<dyn strongbox_core::CipherEngine>,
+        rk: &SecretBytes,
+        name: &str,
+    ) -> (strongbox_core::KeySpec, Vec<u8>, Vec<u8>) {
+        let spec = h
+            .service
+            .create_key_spec(&ctx(admin.clone(), "ck"), default_key_req("default", name))
+            .await
+            .unwrap();
+        let ct_v1 = h
+            .service
+            .encrypt(
+                &ctx(admin.clone(), "e1"),
+                EncryptRequest {
+                    namespace: "default".into(),
+                    key_spec: name.into(),
+                    plaintext: SecretBytes::from_slice(b"v1"),
+                    aad: None,
+                },
+            )
+            .await
+            .unwrap()
+            .ciphertext;
+
+        let ns_kek = derive_namespace_kek(rk, spec.namespace_id).unwrap();
+        let dek_v2 = SecretBytes::from_slice(&[0x55; 32]);
+        let (wrapped_dek, wrap_nonce) =
+            wrap_dek(&ns_kek, spec.namespace_id, spec.id, 2, spec.algorithm, &dek_v2).unwrap();
+        let rotated = h
+            .storage
+            .try_rotate_key_spec(
+                spec.id,
+                1,
+                None,
+                strongbox_core::KeyVersion {
+                    key_spec_id: spec.id,
+                    version: 2,
+                    wrapped_dek,
+                    wrap_nonce,
+                    state: VersionState::Active,
+                    created_at: h.clock.now(),
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("rotated in storage");
+        let ct_v2 = engine
+            .encrypt(&strongbox_core::CipherInput {
+                namespace_id: spec.namespace_id,
+                key_spec_id: spec.id,
+                version: 2,
+                dek: &dek_v2,
+                payload: b"v2",
+                aad_or_tweak: None,
+                usage: strongbox_core::CipherUsage::Direct,
+                explicit_version: None,
+                params: &spec.algorithm_params,
+            })
+            .unwrap()
+            .bytes;
+        (rotated, ct_v1, ct_v2)
+    }
+
+    // 1. batch_decrypt refreshes to Disabled on item 0 -> both item 0 and item 1 (v1) fail.
+    let (mut spec_dec_dis, ct1, ct2) =
+        setup_stale_key(&h, &admin, &engine, &rk, "bd-disabled").await;
+    spec_dec_dis.state = KeyState::Disabled;
+    h.storage.update_key_spec(&spec_dec_dis).await.unwrap();
+
+    let res = h
+        .service
+        .batch_decrypt(
+            &ctx(admin.clone(), "bd1"),
+            "default".into(),
+            "bd-disabled".into(),
+            vec![
+                BatchDecryptItem {
+                    ciphertext: ct2,
+                    aad: None,
+                    key_version: None,
+                },
+                BatchDecryptItem {
+                    ciphertext: ct1,
+                    aad: None,
+                    key_version: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].as_ref().unwrap_err(), &CoreError::KeyDisabled);
+    assert_eq!(res[1].as_ref().unwrap_err(), &CoreError::KeyDisabled);
+
+    // 2. batch_decrypt refreshes to revoked DECRYPT op on item 0 -> both items fail.
+    let (mut spec_dec_ops, ct1, ct2) = setup_stale_key(&h, &admin, &engine, &rk, "bd-ops").await;
+    spec_dec_ops.allowed_ops = KeyUsageFlags::ENCRYPT;
+    h.storage.update_key_spec(&spec_dec_ops).await.unwrap();
+
+    let res = h
+        .service
+        .batch_decrypt(
+            &ctx(admin.clone(), "bd2"),
+            "default".into(),
+            "bd-ops".into(),
+            vec![
+                BatchDecryptItem {
+                    ciphertext: ct2,
+                    aad: None,
+                    key_version: None,
+                },
+                BatchDecryptItem {
+                    ciphertext: ct1,
+                    aad: None,
+                    key_version: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].as_ref().unwrap_err(), &CoreError::PermissionDenied);
+    assert_eq!(res[1].as_ref().unwrap_err(), &CoreError::PermissionDenied);
+
+    // 3. batch_rewrap refreshes to Disabled on item 0 -> both items fail.
+    let (mut spec_rw_dis, ct1, ct2) =
+        setup_stale_key(&h, &admin, &engine, &rk, "br-disabled").await;
+    spec_rw_dis.state = KeyState::Disabled;
+    h.storage.update_key_spec(&spec_rw_dis).await.unwrap();
+
+    let res = h
+        .service
+        .batch_rewrap(
+            &ctx(admin.clone(), "br1"),
+            "default".into(),
+            "br-disabled".into(),
+            vec![
+                BatchRewrapItem {
+                    ciphertext: ct2,
+                    aad: None,
+                    key_version: None,
+                },
+                BatchRewrapItem {
+                    ciphertext: ct1,
+                    aad: None,
+                    key_version: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].as_ref().unwrap_err(), &CoreError::KeyDisabled);
+    assert_eq!(res[1].as_ref().unwrap_err(), &CoreError::KeyDisabled);
+
+    // 4. batch_rewrap refreshes to revoked REWRAP op on item 0 -> both items fail.
+    let (mut spec_rw_ops, ct1, ct2) = setup_stale_key(&h, &admin, &engine, &rk, "br-ops").await;
+    spec_rw_ops.allowed_ops = KeyUsageFlags::ENCRYPT;
+    h.storage.update_key_spec(&spec_rw_ops).await.unwrap();
+
+    let res = h
+        .service
+        .batch_rewrap(
+            &ctx(admin, "br2"),
+            "default".into(),
+            "br-ops".into(),
+            vec![
+                BatchRewrapItem {
+                    ciphertext: ct2,
+                    aad: None,
+                    key_version: None,
+                },
+                BatchRewrapItem {
+                    ciphertext: ct1,
+                    aad: None,
+                    key_version: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res[0].as_ref().unwrap_err(), &CoreError::PermissionDenied);
+    assert_eq!(res[1].as_ref().unwrap_err(), &CoreError::PermissionDenied);
+}
+
+#[tokio::test]
+async fn run_purges_once_skips_when_sealed_or_uninitialized() {
+    let h = make_harness();
+    let scheduler = h.service.scheduler();
+
+    // Uninitialized -> skips cleanly
+    assert_eq!(scheduler.run_purges_once().await.unwrap(), 0);
+
+    let init = h
+        .service
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    // Initialized but Sealed -> skips cleanly
+    assert_eq!(scheduler.run_purges_once().await.unwrap(), 0);
+
+    // Unseal, create key, schedule deletion, advance past grace period, then seal.
+    assert!(h.service.unseal(init.shares[0].clone()).await.unwrap().sealed);
+    assert!(!h.service.unseal(init.shares[1].clone()).await.unwrap().sealed);
+    let admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(init.bootstrap_token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let spec = h
+        .service
+        .create_key_spec(&ctx(admin.clone(), "r1"), default_key_req("default", "purge-me"))
+        .await
+        .unwrap();
+    h.service
+        .schedule_key_deletion(
+            &ctx(admin.clone(), "r2"),
+            "default".into(),
+            "purge-me".into(),
+            Some(86_400),
+        )
+        .await
+        .unwrap();
+    h.clock.advance(Duration::seconds(86_400));
+
+    h.service.seal(&ctx(admin, "r-seal")).await.unwrap();
+    assert_eq!(h.service.seal_status().await.state, SealState::Sealed);
+
+    // Due purge must NOT run while Sealed.
+    assert_eq!(scheduler.run_purges_once().await.unwrap(), 0);
+    let v1_sealed = h.storage.get_key_version(spec.id, 1).await.unwrap().unwrap();
+    assert_eq!(v1_sealed.state, VersionState::Active);
+    assert!(!v1_sealed.wrapped_dek.is_empty());
+    assert!(h.audit.events().iter().all(|e| e.action != "key.purge"));
+
+    // Once unsealed again, due purge executes normally.
+    assert!(h.service.unseal(init.shares[0].clone()).await.unwrap().sealed);
+    assert!(!h.service.unseal(init.shares[1].clone()).await.unwrap().sealed);
+    assert_eq!(scheduler.run_purges_once().await.unwrap(), 1);
+    let v1_purged = h.storage.get_key_version(spec.id, 1).await.unwrap().unwrap();
+    assert_eq!(v1_purged.state, VersionState::Destroyed);
+    assert!(v1_purged.wrapped_dek.is_empty());
+}
+
+#[test]
+fn cache_epoch_rejects_stale_secret_insert_after_clear() {
+    let clock = Arc::new(MockClock::new(start_time()));
+    let cache = KeyCache::new(30, 100, clock);
+    let ns_id = Uuid::now_v7();
+    let spec_id = Uuid::now_v7();
+
+    let epoch0 = cache.epoch();
+    cache.clear_and_zeroize();
+    let epoch1 = cache.epoch();
+    assert_ne!(epoch0, epoch1);
+
+    let kek = SecretBytes::from_slice(&[0x11; 32]);
+    let dek = SecretBytes::from_slice(&[0x22; 32]);
+    let tok_key = SecretBytes::from_slice(&[0x33; 32]);
+
+    assert!(!cache.insert_ns_kek_if_epoch(ns_id, kek.clone(), epoch0));
+    assert!(!cache.insert_dek_if_epoch(spec_id, 1, dek.clone(), epoch0));
+    assert!(!cache.set_token_hash_key_if_epoch(tok_key.clone(), epoch0));
+    assert!(cache.get_ns_kek(ns_id).is_none());
+    assert!(cache.get_dek(spec_id, 1).is_none());
+    assert!(cache.get_token_hash_key().is_none());
+    assert!(cache.is_empty());
+
+    assert!(cache.insert_ns_kek_if_epoch(ns_id, kek.clone(), epoch1));
+    assert!(cache.insert_dek_if_epoch(spec_id, 1, dek.clone(), epoch1));
+    assert!(cache.set_token_hash_key_if_epoch(tok_key.clone(), epoch1));
+    assert_eq!(cache.get_ns_kek(ns_id), Some(kek));
+    assert_eq!(cache.get_dek(spec_id, 1), Some(dek));
+    assert_eq!(cache.get_token_hash_key(), Some(tok_key));
 }

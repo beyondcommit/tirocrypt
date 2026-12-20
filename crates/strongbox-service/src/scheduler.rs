@@ -6,8 +6,8 @@ use std::time::Duration as StdDuration;
 use chrono::Duration;
 use rand_core::{OsRng, RngCore};
 use strongbox_core::{
-    AuditOutcome, Clock, CoreError, KeyState, KeyVersion, Seal, SecretBytes, StorageBackend,
-    VersionState,
+    AuditOutcome, Clock, CoreError, KeyState, KeyVersion, Seal, SealState, SecretBytes,
+    StorageBackend, VersionState,
 };
 use strongbox_crypto::{derive_namespace_kek, wrap_dek, DEK_LEN};
 use tokio::sync::watch;
@@ -53,6 +53,7 @@ impl RotationScheduler {
     ///
     /// Returns `Ok(0)` while the node is `Sealed` or `Uninitialized`.
     pub async fn tick_once(&self) -> Result<usize, CoreError> {
+        let cache_epoch = self.cache.epoch();
         let root_key = match self.seal.root_key().await {
             Ok(rk) => rk,
             Err(CoreError::Sealed | CoreError::Uninitialized) => return Ok(0),
@@ -96,7 +97,8 @@ impl RotationScheduler {
                 Some(kek) => kek,
                 None => {
                     let kek = derive_namespace_kek(&root_key, spec.namespace_id)?;
-                    self.cache.insert_ns_kek(spec.namespace_id, kek.clone());
+                    self.cache
+                        .insert_ns_kek_if_epoch(spec.namespace_id, kek.clone(), cache_epoch);
                     kek
                 }
             };
@@ -157,7 +159,12 @@ impl RotationScheduler {
     }
 
     /// Runs a single purge sweep over `PendingDeletion` keys past their grace period.
+    ///
+    /// Returns `Ok(0)` while the node is `Sealed` or `Uninitialized`.
     pub async fn run_purges_once(&self) -> Result<usize, CoreError> {
+        if self.seal.state().await != SealState::Unsealed {
+            return Ok(0);
+        }
         let now = self.clock.now();
         let candidates = self.storage.list_due_purges(now).await?;
         let mut purged_count = 0usize;

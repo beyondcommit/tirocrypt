@@ -21,7 +21,7 @@ use strongbox_crypto::{
     derive_namespace_kek, derive_token_hash_key, hash_token, unwrap_dek, wrap_dek, AuditKeypair,
     CipherRegistry, DEK_LEN,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -417,6 +417,7 @@ pub struct VaultService {
     clock: Arc<dyn Clock>,
     cache: Arc<KeyCache>,
     audit_chain: Arc<AuditChainCoordinator>,
+    lifecycle_lock: Mutex<()>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -453,6 +454,7 @@ impl VaultService {
             clock,
             cache,
             audit_chain,
+            lifecycle_lock: Mutex::new(()),
             shutdown_tx,
         }
     }
@@ -746,13 +748,24 @@ impl VaultService {
             return Ok(progress);
         }
 
-        if !self.audit_chain.has_keypair().await {
-            let root_key = self.seal.root_key().await?;
+        let attach_epoch = {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            if self.audit_chain.has_keypair().await {
+                return Ok(progress);
+            }
+
+            let cache_epoch = self.cache.epoch();
+            let root_key = match self.seal.root_key().await {
+                Ok(rk) => rk,
+                Err(CoreError::Sealed | CoreError::Uninitialized) => {
+                    return Err(CoreError::Sealed);
+                }
+                Err(err) => return Err(err),
+            };
             let audit_keypair = AuditKeypair::from_root_key(&root_key)?;
             let token_hash_key = derive_token_hash_key(&root_key)?;
             drop(root_key);
 
-            self.cache.set_token_hash_key(token_hash_key);
             let last_link = match self.audit_chain.last_chain_link().await {
                 Ok(link) => link,
                 Err(err) => {
@@ -761,31 +774,44 @@ impl VaultService {
                     return Err(CoreError::AuditUnavailable(err.to_string()));
                 }
             };
-            self.audit_chain.attach_keypair(audit_keypair, last_link).await;
 
-            if let Err(err) = self
-                .audit_chain
-                .record(AuditEventDraft {
-                    request_id: Uuid::now_v7().to_string(),
-                    namespace_id: None,
-                    principal_id: None,
-                    auth_method: None,
-                    action: "sys.unseal_complete".into(),
-                    resource_key_spec: None,
-                    resource_key_version: None,
-                    outcome: AuditOutcome::Success,
-                    error_code: None,
-                    aad_sha256: None,
-                    client_addr: None,
-                })
-                .await
-            {
-                // Fail closed: never remain unsealed if the anchor audit event cannot be written.
+            if self.seal.state().await != SealState::Unsealed {
+                return Err(CoreError::Sealed);
+            }
+
+            self.cache
+                .set_token_hash_key_if_epoch(token_hash_key, cache_epoch);
+            self.audit_chain
+                .attach_keypair(audit_keypair, last_link)
+                .await;
+            cache_epoch
+        };
+
+        if let Err(err) = self
+            .audit_chain
+            .record(AuditEventDraft {
+                request_id: Uuid::now_v7().to_string(),
+                namespace_id: None,
+                principal_id: None,
+                auth_method: None,
+                action: "sys.unseal_complete".into(),
+                resource_key_spec: None,
+                resource_key_version: None,
+                outcome: AuditOutcome::Success,
+                error_code: None,
+                aad_sha256: None,
+                client_addr: None,
+            })
+            .await
+        {
+            // Fail closed: roll back only if no newer seal/unseal cycle superseded this epoch.
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            if self.cache.epoch() == attach_epoch {
                 let _ = self.seal.seal().await;
                 self.cache.clear_and_zeroize();
                 let _ = self.audit_chain.detach_keypair().await;
-                return Err(err);
             }
+            return Err(err);
         }
 
         Ok(progress)
@@ -831,11 +857,14 @@ impl VaultService {
         client_addr: Option<String>,
         action: &str,
     ) -> SealResponse {
-        if let Err(err) = self.seal.seal().await {
-            tracing::error!(error = %err, "seal transition returned error during fail-safe seal");
-        }
-        self.cache.clear_and_zeroize();
-        let detached_kp = self.audit_chain.detach_keypair().await;
+        let detached_kp = {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            if let Err(err) = self.seal.seal().await {
+                tracing::error!(error = %err, "seal transition returned error during fail-safe seal");
+            }
+            self.cache.clear_and_zeroize();
+            self.audit_chain.detach_keypair().await
+        };
 
         let audit_res = self
             .audit_chain
@@ -935,7 +964,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: CreateKeySpecRequest,
     ) -> Result<KeySpec, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, &req.name, Action::KeyCreate)
             .await?;
@@ -951,7 +980,7 @@ impl VaultService {
         let rotation_policy = self.validate_rotation_policy(&req.rotation_policy, now)?;
 
         let spec_id = Uuid::now_v7();
-        let ns_kek = self.get_or_derive_ns_kek(&root_key, ns.id)?;
+        let ns_kek = self.get_or_derive_ns_kek(&root_key, cache_epoch, ns.id)?;
         let mut raw_dek = Zeroizing::new([0u8; DEK_LEN]);
         OsRng.fill_bytes(raw_dek.as_mut());
         let dek = SecretBytes::from_slice(raw_dek.as_slice());
@@ -1114,12 +1143,12 @@ impl VaultService {
         namespace: String,
         name: String,
     ) -> Result<KeySpec, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&namespace).await?;
         self.authorize_namespace(ctx, &ns, &name, Action::KeyRotate)
             .await?;
 
-        let ns_kek = self.get_or_derive_ns_kek(&root_key, ns.id)?;
+        let ns_kek = self.get_or_derive_ns_kek(&root_key, cache_epoch, ns.id)?;
 
         for _ in 0..MAX_MANUAL_ROTATE_RETRIES {
             let spec = self.get_key_spec_fresh(ns.id, &name).await?;
@@ -1469,7 +1498,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: CreateTokenRequest,
     ) -> Result<CreateTokenResponse, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
         let caller_policies = self
             .authorize_namespace(ctx, &ns, "*", Action::TokenAdmin)
@@ -1510,7 +1539,7 @@ impl VaultService {
         let raw_token = generate_token_string();
         let raw_str = std::str::from_utf8(raw_token.as_bytes())
             .map_err(|_| CoreError::Internal("generated token is not valid UTF-8".into()))?;
-        let token_hash_key = self.get_or_derive_token_hash_key(&root_key)?;
+        let token_hash_key = self.get_or_derive_token_hash_key(&root_key, cache_epoch)?;
         let token_hash = hash_token(&token_hash_key, raw_str)?;
 
         let now = self.clock.now();
@@ -1623,7 +1652,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: EncryptRequest,
     ) -> Result<EncryptResponse, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, &req.key_spec, Action::Encrypt)
             .await?;
@@ -1640,7 +1669,7 @@ impl VaultService {
 
         let engine = self.ciphers.get(spec.algorithm)?;
         let dek = self
-            .get_or_unwrap_dek(&root_key, &spec, spec.current_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
             .await?;
         let out = engine.encrypt(&CipherInput {
             namespace_id: ns.id,
@@ -1676,7 +1705,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: DecryptRequest,
     ) -> Result<DecryptResponse, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, &req.key_spec, Action::Decrypt)
             .await?;
@@ -1710,7 +1739,7 @@ impl VaultService {
         check_aad_requirement(&spec, req.aad.as_deref())?;
 
         let dek = self
-            .get_or_unwrap_dek(&root_key, &spec, target_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, target_version)
             .await?;
         let plaintext = engine.decrypt(&CipherInput {
             namespace_id: ns.id,
@@ -1746,7 +1775,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: RewrapRequest,
     ) -> Result<RewrapResponse, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
 
         // Check caller holds at least one rewrap permission before probing key existence.
@@ -1785,7 +1814,7 @@ impl VaultService {
         check_aad_requirement(&spec, req.aad.as_deref())?;
 
         let src_dek = self
-            .get_or_unwrap_dek(&root_key, &spec, src_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, src_version)
             .await?;
         let plaintext = engine.decrypt(&CipherInput {
             namespace_id: ns.id,
@@ -1800,7 +1829,7 @@ impl VaultService {
         })?;
 
         let dst_dek = self
-            .get_or_unwrap_dek(&root_key, &spec, spec.current_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
             .await?;
         let out = engine.encrypt(&CipherInput {
             namespace_id: ns.id,
@@ -1839,7 +1868,7 @@ impl VaultService {
         key_spec: String,
         items: Vec<BatchEncryptItem>,
     ) -> Result<Vec<Result<EncryptResponse, CoreError>>, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         self.check_batch_size(items.len())?;
 
         let ns = self.resolve_namespace(&namespace).await?;
@@ -1855,7 +1884,7 @@ impl VaultService {
 
         let engine = self.ciphers.get(spec.algorithm)?;
         let dek = self
-            .get_or_unwrap_dek(&root_key, &spec, spec.current_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
             .await?;
 
         let mut results = Vec::with_capacity(items.len());
@@ -1911,7 +1940,7 @@ impl VaultService {
         key_spec: String,
         items: Vec<BatchDecryptItem>,
     ) -> Result<Vec<Result<DecryptResponse, CoreError>>, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         self.check_batch_size(items.len())?;
 
         let ns = self.resolve_namespace(&namespace).await?;
@@ -1944,14 +1973,14 @@ impl VaultService {
                 }
                 if target_version > spec.current_version {
                     spec = self.get_key_spec_fresh(ns.id, &key_spec).await?;
-                    if !spec.allowed_ops.contains(KeyUsageFlags::DECRYPT) {
-                        return Err(CoreError::PermissionDenied);
-                    }
-                    check_key_state_for_decrypt(&spec)?;
                 }
+                if !spec.allowed_ops.contains(KeyUsageFlags::DECRYPT) {
+                    return Err(CoreError::PermissionDenied);
+                }
+                check_key_state_for_decrypt(&spec)?;
                 check_aad_requirement(&spec, item.aad.as_deref())?;
                 let dek = self
-                    .get_or_unwrap_dek(&root_key, &spec, target_version)
+                    .get_or_unwrap_dek(&root_key, cache_epoch, &spec, target_version)
                     .await?;
                 let plaintext = engine.decrypt(&CipherInput {
                     namespace_id: ns.id,
@@ -2000,7 +2029,7 @@ impl VaultService {
         key_spec: String,
         items: Vec<BatchRewrapItem>,
     ) -> Result<Vec<Result<RewrapResponse, CoreError>>, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         self.check_batch_size(items.len())?;
 
         let ns = self.resolve_namespace(&namespace).await?;
@@ -2041,15 +2070,15 @@ impl VaultService {
                 }
                 if src_version > spec.current_version {
                     spec = self.get_key_spec_fresh(ns.id, &key_spec).await?;
-                    if !spec.allowed_ops.contains(KeyUsageFlags::REWRAP) {
-                        return Err(CoreError::PermissionDenied);
-                    }
-                    check_key_state_for_encrypt(&spec)?;
                 }
+                if !spec.allowed_ops.contains(KeyUsageFlags::REWRAP) {
+                    return Err(CoreError::PermissionDenied);
+                }
+                check_key_state_for_encrypt(&spec)?;
                 check_aad_requirement(&spec, item.aad.as_deref())?;
 
                 let src_dek = self
-                    .get_or_unwrap_dek(&root_key, &spec, src_version)
+                    .get_or_unwrap_dek(&root_key, cache_epoch, &spec, src_version)
                     .await?;
                 let plaintext = engine.decrypt(&CipherInput {
                     namespace_id: ns.id,
@@ -2063,7 +2092,7 @@ impl VaultService {
                     params: &spec.algorithm_params,
                 })?;
                 let dst_dek = self
-                    .get_or_unwrap_dek(&root_key, &spec, spec.current_version)
+                    .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
                     .await?;
                 let out = engine.encrypt(&CipherInput {
                     namespace_id: ns.id,
@@ -2110,7 +2139,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: GenerateDataKeyRequest,
     ) -> Result<GenerateDataKeyResponse, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, &req.key_spec, Action::GenerateDataKey)
             .await?;
@@ -2126,7 +2155,7 @@ impl VaultService {
 
         let engine = self.ciphers.get(spec.algorithm)?;
         let dek = self
-            .get_or_unwrap_dek(&root_key, &spec, spec.current_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, spec.current_version)
             .await?;
 
         let mut raw_data_key = Zeroizing::new([0u8; DATA_KEY_LEN]);
@@ -2168,7 +2197,7 @@ impl VaultService {
         ctx: &RequestContext,
         req: DecryptDataKeyRequest,
     ) -> Result<DecryptDataKeyResponse, CoreError> {
-        let root_key = self.ensure_unsealed().await?;
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
         self.authorize_namespace(ctx, &ns, &req.key_spec, Action::DecryptDataKey)
             .await?;
@@ -2202,7 +2231,7 @@ impl VaultService {
         check_aad_requirement(&spec, req.aad.as_deref())?;
 
         let dek = self
-            .get_or_unwrap_dek(&root_key, &spec, target_version)
+            .get_or_unwrap_dek(&root_key, cache_epoch, &spec, target_version)
             .await?;
         let plaintext = engine.decrypt(&CipherInput {
             namespace_id: ns.id,
@@ -2236,8 +2265,12 @@ impl VaultService {
     // Internal Helpers
     // -----------------------------------------------------------------------
 
-    async fn ensure_unsealed(&self) -> Result<SecretBytes, CoreError> {
-        self.seal.root_key().await
+    async fn ensure_unsealed(&self) -> Result<(SecretBytes, u64), CoreError> {
+        // Capture the cache epoch before reading the root key so a concurrent seal
+        // always invalidates any subsequent secret-cache write from this call.
+        let cache_epoch = self.cache.epoch();
+        let root_key = self.seal.root_key().await?;
+        Ok((root_key, cache_epoch))
     }
 
     fn validate_max_payload_bytes(&self, max_payload_bytes: u32) -> Result<(), CoreError> {
@@ -2362,31 +2395,36 @@ impl VaultService {
     fn get_or_derive_ns_kek(
         &self,
         root_key: &SecretBytes,
+        cache_epoch: u64,
         ns_id: Uuid,
     ) -> Result<SecretBytes, CoreError> {
         if let Some(kek) = self.cache.get_ns_kek(ns_id) {
             return Ok(kek);
         }
         let kek = derive_namespace_kek(root_key, ns_id)?;
-        self.cache.insert_ns_kek(ns_id, kek.clone());
+        self.cache
+            .insert_ns_kek_if_epoch(ns_id, kek.clone(), cache_epoch);
         Ok(kek)
     }
 
     fn get_or_derive_token_hash_key(
         &self,
         root_key: &SecretBytes,
+        cache_epoch: u64,
     ) -> Result<SecretBytes, CoreError> {
         if let Some(key) = self.cache.get_token_hash_key() {
             return Ok(key);
         }
         let key = derive_token_hash_key(root_key)?;
-        self.cache.set_token_hash_key(key.clone());
+        self.cache
+            .set_token_hash_key_if_epoch(key.clone(), cache_epoch);
         Ok(key)
     }
 
     async fn get_or_unwrap_dek(
         &self,
         root_key: &SecretBytes,
+        cache_epoch: u64,
         spec: &KeySpec,
         version: u32,
     ) -> Result<SecretBytes, CoreError> {
@@ -2413,7 +2451,7 @@ impl VaultService {
             });
         }
 
-        let ns_kek = self.get_or_derive_ns_kek(root_key, spec.namespace_id)?;
+        let ns_kek = self.get_or_derive_ns_kek(root_key, cache_epoch, spec.namespace_id)?;
         let dek = unwrap_dek(
             &ns_kek,
             spec.namespace_id,
@@ -2423,7 +2461,8 @@ impl VaultService {
             &kv.wrapped_dek,
             &kv.wrap_nonce,
         )?;
-        self.cache.insert_dek(spec.id, version, dek.clone());
+        self.cache
+            .insert_dek_if_epoch(spec.id, version, dek.clone(), cache_epoch);
         Ok(dek)
     }
 

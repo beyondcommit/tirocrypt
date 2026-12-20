@@ -15,6 +15,7 @@ struct CacheEntry<T> {
 
 #[derive(Default)]
 struct CacheState {
+    epoch: u64,
     namespaces_by_name: HashMap<String, CacheEntry<Namespace>>,
     namespaces_by_id: HashMap<Uuid, CacheEntry<Namespace>>,
     key_specs_by_name: HashMap<(Uuid, String), CacheEntry<KeySpec>>,
@@ -238,6 +239,11 @@ impl KeyCache {
         self.state.read().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Returns the monotonic epoch counter incremented by [`Self::clear_and_zeroize`].
+    pub fn epoch(&self) -> u64 {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
     /// Looks up a cached [`Namespace`] by name.
     pub fn get_namespace_by_name(&self, name: &str) -> Option<Namespace> {
         let now = self.clock.now();
@@ -454,11 +460,33 @@ impl KeyCache {
 
     /// Caches a namespace KEK (`NS_KEK`).
     pub fn insert_ns_kek(&self, namespace_id: Uuid, kek: SecretBytes) {
+        self.insert_ns_kek_inner(namespace_id, kek, None);
+    }
+
+    /// Caches a namespace KEK only if the cache epoch still equals `expected_epoch`.
+    pub fn insert_ns_kek_if_epoch(
+        &self,
+        namespace_id: Uuid,
+        kek: SecretBytes,
+        expected_epoch: u64,
+    ) -> bool {
+        self.insert_ns_kek_inner(namespace_id, kek, Some(expected_epoch))
+    }
+
+    fn insert_ns_kek_inner(
+        &self,
+        namespace_id: Uuid,
+        kek: SecretBytes,
+        expected_epoch: Option<u64>,
+    ) -> bool {
         if self.max_entries == 0 || self.ttl <= Duration::zero() {
-            return;
+            return false;
         }
         let now = self.clock.now();
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if expected_epoch.is_some_and(|epoch| guard.epoch != epoch) {
+            return false;
+        }
         if !guard.ns_keks.contains_key(&namespace_id) {
             guard.ensure_capacity(now, self.ttl, self.max_entries);
         }
@@ -469,6 +497,7 @@ impl KeyCache {
                 inserted_at: now,
             },
         );
+        true
     }
 
     /// Looks up a cached unwrapped DEK for `(key_spec_id, version)`.
@@ -489,12 +518,36 @@ impl KeyCache {
 
     /// Caches an unwrapped DEK for `(key_spec_id, version)`.
     pub fn insert_dek(&self, key_spec_id: Uuid, version: u32, dek: SecretBytes) {
+        self.insert_dek_inner(key_spec_id, version, dek, None);
+    }
+
+    /// Caches an unwrapped DEK only if the cache epoch still equals `expected_epoch`.
+    pub fn insert_dek_if_epoch(
+        &self,
+        key_spec_id: Uuid,
+        version: u32,
+        dek: SecretBytes,
+        expected_epoch: u64,
+    ) -> bool {
+        self.insert_dek_inner(key_spec_id, version, dek, Some(expected_epoch))
+    }
+
+    fn insert_dek_inner(
+        &self,
+        key_spec_id: Uuid,
+        version: u32,
+        dek: SecretBytes,
+        expected_epoch: Option<u64>,
+    ) -> bool {
         if self.max_entries == 0 || self.ttl <= Duration::zero() {
-            return;
+            return false;
         }
         let now = self.clock.now();
         let key = (key_spec_id, version);
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if expected_epoch.is_some_and(|epoch| guard.epoch != epoch) {
+            return false;
+        }
         if !guard.deks.contains_key(&key) {
             guard.ensure_capacity(now, self.ttl, self.max_entries);
         }
@@ -505,6 +558,7 @@ impl KeyCache {
                 inserted_at: now,
             },
         );
+        true
     }
 
     /// Returns the cached derived `TokenHashKey`, if present.
@@ -520,6 +574,16 @@ impl KeyCache {
     pub fn set_token_hash_key(&self, key: SecretBytes) {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.token_hash_key = Some(key);
+    }
+
+    /// Stores the derived `TokenHashKey` only if the cache epoch still equals `expected_epoch`.
+    pub fn set_token_hash_key_if_epoch(&self, key: SecretBytes, expected_epoch: u64) -> bool {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.epoch != expected_epoch {
+            return false;
+        }
+        guard.token_hash_key = Some(key);
+        true
     }
 
     /// Evicts a key spec and all cached unwrapped DEK versions belonging to it.
@@ -575,9 +639,10 @@ impl KeyCache {
             .retain(|(ns, _), _| *ns != namespace_id);
     }
 
-    /// Clears every entry and drops/zeroizes all cached key material.
+    /// Clears every entry, bumps the epoch, and drops/zeroizes all cached key material.
     pub fn clear_and_zeroize(&self) {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.epoch = guard.epoch.wrapping_add(1);
         guard.namespaces_by_name.clear();
         guard.namespaces_by_name.shrink_to_fit();
         guard.namespaces_by_id.clear();
