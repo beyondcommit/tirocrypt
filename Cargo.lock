@@ -2170,6 +2170,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "strongbox-service"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "rand_core 0.6.4",
+ "serde",
+ "sha2",
+ "strongbox-audit",
+ "strongbox-auth",
+ "strongbox-core",
+ "strongbox-crypto",
+ "strongbox-storage",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "strongbox-storage"
 version = "0.1.0"
 dependencies = [

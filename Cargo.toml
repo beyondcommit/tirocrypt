@@ -5,6 +5,7 @@ members = [
     "crates/strongbox-storage",
     "crates/strongbox-audit",
     "crates/strongbox-auth",
+    "crates/strongbox-service",
 ]
 resolver = "2"
 
