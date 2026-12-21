@@ -350,6 +350,12 @@ pub enum PolicyCommand {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Validate then sequentially create or update policies from a declarative JSON plan file.
+    Apply {
+        /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Get a policy by name.
     Get { name: String },
     /// List policies in the namespace.
@@ -722,6 +728,33 @@ fn read_policy_plan_file(path: &PathBuf) -> Result<Vec<PolicyPlanPolicy>, String
         .map_err(|e| format!("failed to read policy plan '{}': {e}", path.display()))?;
     parse_policy_plan_str(&raw)
         .map_err(|e| format!("invalid policy plan '{}': {e}", path.display()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PolicyApplyAction {
+    Create,
+    Update,
+    Unchanged,
+}
+
+impl PolicyApplyAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+fn policy_apply_action(existing: Option<&Value>, desired_rules: &Value) -> PolicyApplyAction {
+    match existing {
+        None => PolicyApplyAction::Create,
+        Some(policy) if policy.get("rules") == Some(desired_rules) => {
+            PolicyApplyAction::Unchanged
+        }
+        Some(_) => PolicyApplyAction::Update,
+    }
 }
 
 fn pagination_query(offset: Option<u64>, limit: Option<u64>) -> Vec<(String, String)> {
@@ -1309,6 +1342,70 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     "policies": results,
                 }))
             }
+            PolicyCommand::Apply { file } => {
+                let policies = read_policy_plan_file(&file)?;
+                // Validate the complete plan before mutating any policy.
+                for policy in &policies {
+                    client
+                        .post_json(
+                            &format!("/v1/namespaces/{namespace}/policies/validate"),
+                            &json!({ "name": policy.name, "rules": policy.rules }),
+                            true,
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!("policy '{}' failed validation: {e}", policy.name)
+                        })?;
+                }
+                let mut results = Vec::with_capacity(policies.len());
+                for policy in policies {
+                    let desired_rules = serde_json::to_value(&policy.rules)
+                        .map_err(|e| format!("failed to encode policy rules: {e}"))?;
+                    let policy_path =
+                        format!("/v1/namespaces/{namespace}/policies/{}", policy.name);
+                    let existing = client
+                        .get_optional(&policy_path)
+                        .await
+                        .map_err(|e| format!("policy '{}' lookup failed: {e}", policy.name))?;
+                    let action = policy_apply_action(existing.as_ref(), &desired_rules);
+                    match action {
+                        PolicyApplyAction::Create => {
+                            client
+                                .post_json(
+                                    &format!("/v1/namespaces/{namespace}/policies"),
+                                    &json!({ "name": policy.name, "rules": policy.rules }),
+                                    true,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    format!("policy '{}' create failed: {e}", policy.name)
+                                })?;
+                        }
+                        PolicyApplyAction::Update => {
+                            client
+                                .put_json(
+                                    &policy_path,
+                                    &json!({ "rules": policy.rules }),
+                                )
+                                .await
+                                .map_err(|e| {
+                                    format!("policy '{}' update failed: {e}", policy.name)
+                                })?;
+                        }
+                        PolicyApplyAction::Unchanged => {}
+                    }
+                    results.push(json!({
+                        "name": policy.name,
+                        "action": action.as_str(),
+                    }));
+                }
+                print_json(&json!({
+                    "namespace": namespace,
+                    "applied": true,
+                    "policy_count": results.len(),
+                    "policies": results,
+                }))
+            }
             PolicyCommand::Update {
                 name,
                 rules_json,
@@ -1715,6 +1812,24 @@ mod tests {
         )
         .unwrap_err()
         .contains("must not be empty"));
+    }
+
+    #[test]
+    fn policy_apply_action_distinguishes_create_update_and_unchanged() {
+        let rules = json!([{
+            "effect": "Allow",
+            "key_spec_pattern": "app-*",
+            "actions": ["Encrypt"]
+        }]);
+        assert_eq!(policy_apply_action(None, &rules), PolicyApplyAction::Create);
+        assert_eq!(
+            policy_apply_action(Some(&json!({ "rules": rules })), &rules),
+            PolicyApplyAction::Unchanged
+        );
+        assert_eq!(
+            policy_apply_action(Some(&json!({ "rules": [] })), &rules),
+            PolicyApplyAction::Update
+        );
     }
 
     #[test]

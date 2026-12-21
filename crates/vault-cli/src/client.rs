@@ -134,6 +134,23 @@ impl VaultClient {
         }
     }
 
+    /// GET a resource, returning `None` only for HTTP 404.
+    pub async fn get_optional(&self, path: &str) -> Result<Option<Value>, String> {
+        let resp = self
+            .send(Method::GET, path, Option::<&Value>::None, true)
+            .await?;
+        let status = resp.status();
+        let text = read_body_text(resp).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status.is_success() {
+            parse_json_text(&text).map(Some)
+        } else {
+            Err(format_api_error_text(status, &text))
+        }
+    }
+
     pub async fn get_with_query(
         &self,
         path: &str,

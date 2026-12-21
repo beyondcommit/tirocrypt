@@ -153,8 +153,8 @@ flowchart TD
 - [x] IAM-001: Workload authentication through OIDC and mTLS as applicable; verify issuer, audience, expiration and identity.
 - [x] IAM-002: Deny-by-default, tenant isolation, scoped encrypt/decrypt/rewrap permissions and separate administrative identities.
 - [x] IAM-003: Rate limits, quotas, input boundaries, per-key operation counters and bulk reveal controls; trusted context derived from authenticated identity. Prevent unrestricted encryption/decryption oracle access, enumerate-resistant errors and unauthorized cross-policy lookups.
-- [ ] POL-001 (partial — versioned RBAC policies and a declarative JSON policy plan with remote dry-run now ship; YAML files, algorithm/field/context policy fields, and declarative apply do not): Versioned declarative JSON/YAML policies, explicit algorithm, field/tenant scope, key reference, context and authorization.
-- [ ] POL-002 (partial — schema validation, immutable audit, and policy dry-run validation now ship across service, REST, gRPC, CLI, and OpenAPI; declarative plans support GitOps review, while apply/drift workflows do not): Policy schema validation, immutable versions, dry-run, GitOps and change review.
+- [ ] POL-001 (partial — versioned RBAC policies plus declarative JSON plan and sequential apply now ship; YAML files and algorithm/field/context policy fields do not): Versioned declarative JSON/YAML policies, explicit algorithm, field/tenant scope, key reference, context and authorization.
+- [ ] POL-002 (partial — schema validation, immutable audit, and policy dry-run validation now ship across service, REST, gRPC, CLI, and OpenAPI; declarative plan/apply supports sequential GitOps review and drift correction, while approval workflows and atomic multi-policy apply do not): Policy schema validation, immutable versions, dry-run, GitOps and change review.
 - [x] API-001: REST/OpenAPI, structured error contract, bounded requests and idempotency semantics where applicable.
 - [x] API-002: Batch encrypt/decrypt with record-level outcomes, request caps and clear atomicity semantics.
 - [x] API-003: Health/readiness, capabilities, policy validation, redacted audit and trace correlation. Define audit availability and backpressure: sensitive reveal operations fail closed if required security evidence cannot be recorded.
@@ -256,7 +256,7 @@ flowchart TD
 - [ ] INT-003 (partial — SDK local envelope mode ships with documented cache trade-offs; sidecar mode does not): Local sidecar/agent and embedded SDK modes; verify that local execution cannot bypass access controls, quotas or revocation guarantees.
 - [ ] INT-004: HTTP gateway, request/response protection and supported JSON selectors; explicit failure behavior and redacted diagnostics.
 - [ ] INT-005 (partial — Kubernetes/Helm deployment ships; Envoy/service-mesh integration does not): Envoy, Kubernetes and service mesh integration; workload identity and least privilege.
-- [ ] INT-006: Terraform and GitOps workflows with policy dry-run, drift detection and approval.
+- [ ] INT-006 (partial — CLI policy plan/apply provides dry-run, drift correction and sequential apply; Terraform provider and approval workflow do not): Terraform and GitOps workflows with policy dry-run, drift detection and approval.
 
 ### Connector sequence
 
