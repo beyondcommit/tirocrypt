@@ -1,5 +1,7 @@
 mod client;
 mod commands;
+mod sigv4;
+mod timestamp;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

@@ -88,13 +88,35 @@ def main():
                  {"ciphertext": ct, "aad": aad, "key_version": kv})
 
         dec = bench(do_decrypt, args.iterations)
+        comparative = None
+        vault_url = os.environ.get("VAULT_BENCH_URL")
+        if vault_url:
+            vtoken = os.environ.get("VAULT_BENCH_TOKEN", "")
+            vbase = vault_url.rstrip("/")
+            vpt = pt
+
+            def vcall(path, body):
+                req = urllib.request.Request(
+                    vbase + path, data=json.dumps(body).encode(), method="POST",
+                    headers={"X-Vault-Token": vtoken, "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return json.loads(r.read() or b"{}")
+
+            vlast = {}
+            venc = bench(lambda: vlast.update(
+                vcall("/v1/transit/encrypt/k", {"plaintext": vpt})), args.iterations)
+            vct = vlast["data"]["ciphertext"]
+            vdec = bench(lambda: vcall(
+                "/v1/transit/decrypt/k", {"ciphertext": vct}), args.iterations)
+            comparative = {"engine": "vault-transit", "encrypt": venc, "decrypt": vdec}
         report = {
             "engine": "tirocrypt",
             "mode": "rest-remote",
             "encrypt": enc,
             "decrypt": dec,
-            "comparative": None,
-            "note": "Comparative Vault/OpenBao rows require those servers on the host.",
+            "comparative": comparative,
+            "note": "Set VAULT_BENCH_URL/VAULT_BENCH_TOKEN (Transit key 'k') for comparative rows.",
         }
         text = json.dumps(report, indent=2)
         print(text)

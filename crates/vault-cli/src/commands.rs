@@ -488,6 +488,40 @@ pub enum AuditCommand {
         /// Path to the JSONL audit log file.
         file: PathBuf,
     },
+    /// Build an RFC 3161 TimeStampReq over a file's SHA-256 (optionally submit to a TSA).
+    Timestamp {
+        /// Output path for the DER TimeStampReq (.tsq).
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional TSA URL; when set, POSTs the request and saves the .tsr reply.
+        #[arg(long)]
+        tsa_url: Option<String>,
+        /// Output path for the DER TimeStampResp (.tsr); required with --tsa-url.
+        #[arg(long)]
+        tsr_out: Option<PathBuf>,
+        /// File to timestamp (typically an evidence bundle).
+        file: PathBuf,
+    },
+    /// Upload an evidence bundle to S3 with Object Lock (WORM) retention.
+    AnchorS3 {
+        /// S3 endpoint (e.g. https://s3.amazonaws.com or MinIO URL).
+        #[arg(long)]
+        endpoint: String,
+        /// Bucket name (must have Object Lock enabled).
+        #[arg(long)]
+        bucket: String,
+        /// Object key for the bundle.
+        #[arg(long)]
+        key: String,
+        /// Retention days in COMPLIANCE mode.
+        #[arg(long, default_value_t = 365)]
+        retain_days: u32,
+        /// AWS region.
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        /// Evidence bundle file to upload.
+        file: PathBuf,
+    },
 }
 
 fn read_stdin_bytes() -> Result<Zeroizing<Vec<u8>>, String> {
@@ -711,6 +745,159 @@ pub fn run_offline_audit_bundle(pubkey_b64: &str, file: &PathBuf, out: &PathBuf)
         "verified": true,
         "total_events": report.total_events,
         "sha256": bundle["audit_log"]["sha256"],
+    }))
+}
+
+pub fn run_audit_timestamp(
+    file: &PathBuf,
+    out: &PathBuf,
+) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(file).map_err(|e| format!("failed to read file: {e}"))?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let tsq = crate::timestamp::build_timestamp_req(&digest, nonce);
+    std::fs::write(out, &tsq).map_err(|e| format!("failed to write tsq: {e}"))?;
+    let sha256_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    print_json(&json!({
+        "tsq": out.display().to_string(),
+        "sha256": sha256_hex,
+        "nonce": nonce,
+    }))?;
+    Ok(digest)
+}
+
+pub async fn submit_timestamp(
+    tsq_path: &PathBuf,
+    tsa_url: &str,
+    tsr_out: &PathBuf,
+) -> Result<(), String> {
+    let tsq = std::fs::read(tsq_path).map_err(|e| format!("failed to read tsq: {e}"))?;
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(tsa_url)
+        .header("Content-Type", "application/timestamp-query")
+        .body(tsq)
+        .send()
+        .await
+        .map_err(|e| format!("TSA request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("TSA returned HTTP {}", resp.status()));
+    }
+    let der = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed to read TSA reply: {e}"))?;
+    let status = crate::timestamp::parse_timestamp_resp_status(&der)?;
+    if status > 1 {
+        return Err(format!("TSA rejected timestamp request (PKIStatus {status})"));
+    }
+    std::fs::write(tsr_out, &der).map_err(|e| format!("failed to write tsr: {e}"))?;
+    print_json(&json!({
+        "tsr": tsr_out.display().to_string(),
+        "pki_status": status,
+    }))
+}
+
+pub async fn run_audit_anchor_s3(
+    file: &PathBuf,
+    endpoint: &str,
+    bucket: &str,
+    key: &str,
+    retain_days: u32,
+    region: &str,
+) -> Result<(), String> {
+    let access = std::env::var("AWS_ACCESS_KEY_ID")
+        .map_err(|_| "AWS_ACCESS_KEY_ID not set".to_string())?;
+    let secret = Zeroizing::new(
+        std::env::var("AWS_SECRET_ACCESS_KEY")
+            .map_err(|_| "AWS_SECRET_ACCESS_KEY not set".to_string())?,
+    );
+    let body = std::fs::read(file).map_err(|e| format!("failed to read bundle: {e}"))?;
+    let payload_hash = crate::sigv4::sha256_hex(&body);
+    let now = time::OffsetDateTime::now_utc();
+    let amz_date = format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let retain_until = now + time::Duration::days(i64::from(retain_days));
+    let retain_str = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        retain_until.year(),
+        u8::from(retain_until.month()),
+        retain_until.day(),
+        retain_until.hour(),
+        retain_until.minute(),
+        retain_until.second()
+    );
+    let endpoint = endpoint.trim_end_matches('/');
+    let uri_path = format!("/{bucket}/{key}");
+    let url = format!("{endpoint}{uri_path}");
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|r| r.split('/').next())
+        .ok_or("invalid endpoint")?
+        .to_string();
+    let headers = vec![
+        ("host".to_string(), host),
+        ("x-amz-content-sha256".to_string(), payload_hash.clone()),
+        ("x-amz-date".to_string(), amz_date.clone()),
+        (
+            "x-amz-object-lock-mode".to_string(),
+            "COMPLIANCE".to_string(),
+        ),
+        (
+            "x-amz-object-lock-retain-until-date".to_string(),
+            retain_str.clone(),
+        ),
+    ];
+    let auth = crate::sigv4::sign(
+        &crate::sigv4::SigV4 {
+            access_key: &access,
+            secret_key: &secret,
+            region,
+            service: "s3",
+        },
+        "PUT",
+        &uri_path,
+        "",
+        &headers,
+        &payload_hash,
+        &amz_date,
+    );
+    let http = reqwest::Client::new();
+    let mut req = http.put(&url).header("Authorization", auth);
+    for (k, v) in &headers {
+        if k != "host" {
+            req = req.header(k.as_str(), v.as_str());
+        }
+    }
+    let resp = req
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("S3 PUT failed: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("S3 PUT returned HTTP {code}: {}", &text[..text.len().min(300)]));
+    }
+    print_json(&json!({
+        "anchored": true,
+        "bucket": bucket,
+        "key": key,
+        "object_lock_mode": "COMPLIANCE",
+        "retain_until": retain_str,
+        "sha256": payload_hash,
     }))
 }
 
@@ -1345,6 +1532,29 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
             AuditCommand::Verify { pubkey, file } => run_offline_audit_verify(&pubkey, &file),
             AuditCommand::Bundle { pubkey, out, file } => {
                 run_offline_audit_bundle(&pubkey, &file, &out)
+            }
+            AuditCommand::Timestamp {
+                out,
+                tsa_url,
+                tsr_out,
+                file,
+            } => {
+                run_audit_timestamp(&file, &out)?;
+                if let Some(url) = tsa_url {
+                    let tsr = tsr_out.ok_or("--tsr-out is required with --tsa-url")?;
+                    submit_timestamp(&out, &url, &tsr).await?;
+                }
+                Ok(())
+            }
+            AuditCommand::AnchorS3 {
+                endpoint,
+                bucket,
+                key,
+                retain_days,
+                region,
+                file,
+            } => {
+                run_audit_anchor_s3(&file, &endpoint, &bucket, &key, retain_days, &region).await
             }
         },
     }
