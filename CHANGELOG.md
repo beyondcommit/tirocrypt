@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `tirocrypt-cli policy drift --file` for read-only create/update/unchanged/extra policy drift reports.
+
 - Added `tirocrypt-cli policy apply --file` for validated, sequential declarative policy create/update with unchanged detection.
 
 - Added `tirocrypt-cli policy plan --file` for dry-run validation of declarative JSON policy plans.

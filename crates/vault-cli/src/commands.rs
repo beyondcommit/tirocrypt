@@ -356,6 +356,12 @@ pub enum PolicyCommand {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Report drift between a declarative JSON plan file and current policies.
+    Drift {
+        /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Get a policy by name.
     Get { name: String },
     /// List policies in the namespace.
@@ -755,6 +761,44 @@ fn policy_apply_action(existing: Option<&Value>, desired_rules: &Value) -> Polic
         }
         Some(_) => PolicyApplyAction::Update,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PolicyDriftEntry {
+    name: String,
+    action: &'static str,
+}
+
+fn build_policy_drift(
+    desired: &[PolicyPlanPolicy],
+    existing: &std::collections::HashMap<String, Value>,
+) -> Result<Vec<PolicyDriftEntry>, String> {
+    let mut entries = Vec::with_capacity(desired.len());
+    let mut desired_names = std::collections::HashSet::new();
+    for policy in desired {
+        desired_names.insert(policy.name.as_str());
+        let desired_rules = serde_json::to_value(&policy.rules)
+            .map_err(|e| format!("failed to encode policy rules: {e}"))?;
+        let action = match policy_apply_action(existing.get(&policy.name), &desired_rules) {
+            PolicyApplyAction::Create => "create",
+            PolicyApplyAction::Update => "update",
+            PolicyApplyAction::Unchanged => "unchanged",
+        };
+        entries.push(PolicyDriftEntry {
+            name: policy.name.clone(),
+            action,
+        });
+    }
+    let mut extras: Vec<&String> = existing
+        .keys()
+        .filter(|name| !desired_names.contains(name.as_str()))
+        .collect();
+    extras.sort();
+    entries.extend(extras.into_iter().map(|name| PolicyDriftEntry {
+        name: name.clone(),
+        action: "extra",
+    }));
+    Ok(entries)
 }
 
 fn pagination_query(offset: Option<u64>, limit: Option<u64>) -> Vec<(String, String)> {
@@ -1406,6 +1450,61 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     "policies": results,
                 }))
             }
+            PolicyCommand::Drift { file } => {
+                let policies = read_policy_plan_file(&file)?;
+                for policy in &policies {
+                    client
+                        .post_json(
+                            &format!("/v1/namespaces/{namespace}/policies/validate"),
+                            &json!({ "name": policy.name, "rules": policy.rules }),
+                            true,
+                        )
+                        .await
+                        .map_err(|e| {
+                            format!("policy '{}' failed validation: {e}", policy.name)
+                        })?;
+                }
+                let mut existing = std::collections::HashMap::new();
+                let mut offset = 0u64;
+                loop {
+                    let page = client
+                        .get_with_query(
+                            &format!("/v1/namespaces/{namespace}/policies"),
+                            &[
+                                ("offset".into(), offset.to_string()),
+                                ("limit".into(), "500".into()),
+                            ],
+                            true,
+                        )
+                        .await?;
+                    let items = page
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .ok_or("policy list response missing items")?;
+                    for item in items {
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or("policy list item missing name")?;
+                        existing.insert(name.to_string(), item.clone());
+                    }
+                    match page.get("next_offset").and_then(Value::as_u64) {
+                        Some(next) => offset = next,
+                        None => break,
+                    }
+                }
+                let entries = build_policy_drift(&policies, &existing)?;
+                let drift = entries.iter().any(|e| e.action != "unchanged");
+                print_json(&json!({
+                    "namespace": namespace,
+                    "drift": drift,
+                    "policy_count": entries.len(),
+                    "policies": entries.iter().map(|e| json!({
+                        "name": e.name,
+                        "action": e.action,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
             PolicyCommand::Update {
                 name,
                 rules_json,
@@ -1829,6 +1928,38 @@ mod tests {
         assert_eq!(
             policy_apply_action(Some(&json!({ "rules": [] })), &rules),
             PolicyApplyAction::Update
+        );
+    }
+
+    #[test]
+    fn policy_drift_reports_create_update_unchanged_and_extra() {
+        let desired = parse_policy_plan_str(
+            r#"{
+                "policies": [
+                    {"name": "same", "rules": [{"effect": "Allow", "key_spec_pattern": "app-*", "actions": ["Encrypt"]}]},
+                    {"name": "changed", "rules": [{"effect": "Allow", "key_spec_pattern": "app-*", "actions": ["Encrypt"]}]},
+                    {"name": "missing", "rules": []}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let existing = std::collections::HashMap::from([
+            (
+                "same".to_string(),
+                json!({"rules": [{"effect": "Allow", "key_spec_pattern": "app-*", "actions": ["Encrypt"]}]}),
+            ),
+            ("changed".to_string(), json!({"rules": []})),
+            ("extra".to_string(), json!({"rules": []})),
+        ]);
+        let entries = build_policy_drift(&desired, &existing).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                PolicyDriftEntry { name: "same".into(), action: "unchanged" },
+                PolicyDriftEntry { name: "changed".into(), action: "update" },
+                PolicyDriftEntry { name: "missing".into(), action: "create" },
+                PolicyDriftEntry { name: "extra".into(), action: "extra" },
+            ]
         );
     }
 
