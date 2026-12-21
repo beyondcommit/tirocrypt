@@ -1,0 +1,171 @@
+/** TiroCrypt TypeScript SDK: remote crypto over REST plus local envelope
+ * encryption with a TTL-bounded DEK cache. Byte-compatible with tcsdk:v1:. */
+
+export const LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:";
+const DOMAIN = new TextEncoder().encode("tirocrypt-sdk:v1");
+
+export interface ClientConfig {
+  baseUrl: string;
+  token?: string;
+  dekCacheTtlMs?: number;
+  dekCacheMaxEntries?: number;
+}
+
+interface CachedDek {
+  plaintext: Uint8Array;
+  wrapped: string;
+  keyVersion: number;
+  expiresAt: number;
+}
+
+const b64 = (b: Uint8Array): string => Buffer.from(b).toString("base64");
+const b64url = (b: Uint8Array): string => Buffer.from(b).toString("base64url");
+const unb64 = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, "base64"));
+const unb64url = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, "base64url"));
+
+function cacheId(ns: string, key: string, aad: Uint8Array): string {
+  return `${ns}\0${key}\0${b64(aad)}`;
+}
+
+function localAad(ns: string, key: string, aad: Uint8Array): Uint8Array {
+  const enc = new TextEncoder();
+  const parts = [DOMAIN, Uint8Array.of(0), enc.encode(ns), Uint8Array.of(0), enc.encode(key), Uint8Array.of(0), aad];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+async function importKey(dek: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", dek as BufferSource, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+export async function sealLocal(dek: Uint8Array, ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array, wrapped: string, keyVersion: number): Promise<string> {
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: nonce as BufferSource, additionalData: localAad(ns, key, aad) as BufferSource },
+    await importKey(dek), plaintext as BufferSource));
+  const sealed = new Uint8Array(nonce.length + ct.length);
+  sealed.set(nonce); sealed.set(ct, nonce.length);
+  return `${LOCAL_ENVELOPE_PREFIX}${keyVersion}:${b64url(new TextEncoder().encode(wrapped))}:${b64url(sealed)}`;
+}
+
+export async function openLocal(dek: Uint8Array, ns: string, key: string, sealed: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
+  if (sealed.length < 12 + 16) throw new Error("sealed payload too short");
+  const pt = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: sealed.slice(0, 12) as BufferSource, additionalData: localAad(ns, key, aad) as BufferSource },
+    await importKey(dek), sealed.slice(12) as BufferSource);
+  return new Uint8Array(pt);
+}
+
+export class Client {
+  private baseUrl: string;
+  private token?: string;
+  private ttlMs: number;
+  private maxEntries: number;
+  private cache = new Map<string, CachedDek>();
+
+  constructor(cfg: ClientConfig) {
+    this.baseUrl = cfg.baseUrl.replace(/\/$/, "");
+    this.token = cfg.token;
+    this.ttlMs = cfg.dekCacheTtlMs ?? 300_000;
+    this.maxEntries = cfg.dekCacheMaxEntries ?? 128;
+  }
+
+  private async post<T>(path: string, body: unknown): Promise<T> {
+    const resp = await fetch(`${this.baseUrl}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(this.token ? { authorization: `Bearer ${this.token}` } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await resp.text();
+    if (!resp.ok) throw new Error(`api error ${resp.status}: ${text.slice(0, 300)}`);
+    return JSON.parse(text) as T;
+  }
+
+  private nsKey(ns: string, key: string, suffix: string): string {
+    return `/v1/namespaces/${ns}/keys/${key}${suffix}`;
+  }
+
+  async encrypt(ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array): Promise<{ ciphertext: string; keyVersion: number }> {
+    const r = await this.post<{ ciphertext: string; key_version: number }>(
+      this.nsKey(ns, key, "/encrypt"),
+      { plaintext: b64(plaintext), aad: aad.length ? b64(aad) : null });
+    return { ciphertext: r.ciphertext, keyVersion: r.key_version };
+  }
+
+  async decrypt(ns: string, key: string, ciphertext: string, aad: Uint8Array, keyVersion?: number): Promise<Uint8Array> {
+    const r = await this.post<{ plaintext: string }>(
+      this.nsKey(ns, key, "/decrypt"),
+      { ciphertext, aad: aad.length ? b64(aad) : null, key_version: keyVersion ?? null });
+    return unb64(r.plaintext);
+  }
+
+  private cacheGet(id: string): CachedDek | undefined {
+    const e = this.cache.get(id);
+    if (!e) return undefined;
+    if (Date.now() > e.expiresAt) { e.plaintext.fill(0); this.cache.delete(id); return undefined; }
+    return e;
+  }
+
+  private cachePut(id: string, e: CachedDek): void {
+    if (this.cache.size >= this.maxEntries && !this.cache.has(id)) {
+      let oldestK: string | undefined; let oldest = Infinity;
+      for (const [k, v] of this.cache) if (v.expiresAt < oldest) { oldest = v.expiresAt; oldestK = k; }
+      if (oldestK) { this.cache.get(oldestK)!.plaintext.fill(0); this.cache.delete(oldestK); }
+    }
+    this.cache.set(id, e);
+  }
+
+  private async dataKey(ns: string, key: string, aad: Uint8Array): Promise<CachedDek> {
+    const id = cacheId(ns, key, aad);
+    const hit = this.cacheGet(id);
+    if (hit) return hit;
+    const r = await this.post<{ plaintext_key: string | null; wrapped_key: string; key_version: number }>(
+      this.nsKey(ns, key, "/datakey"),
+      { key_bits: 256, aad: aad.length ? b64(aad) : null, return_plaintext: true });
+    if (!r.plaintext_key) throw new Error("vault withheld plaintext data key");
+    const dek = unb64(r.plaintext_key);
+    if (dek.length !== 32) throw new Error("data key is not 32 bytes");
+    const e: CachedDek = { plaintext: dek, wrapped: r.wrapped_key, keyVersion: r.key_version, expiresAt: Date.now() + this.ttlMs };
+    this.cachePut(id, e);
+    return e;
+  }
+
+  private async unwrap(ns: string, key: string, wrapped: string, aad: Uint8Array, keyVersion: number): Promise<Uint8Array> {
+    const r = await this.post<{ plaintext_key: string }>(
+      this.nsKey(ns, key, "/datakey/decrypt"),
+      { wrapped_key: wrapped, aad: aad.length ? b64(aad) : null, key_version: keyVersion });
+    return unb64(r.plaintext_key);
+  }
+
+  async encryptLocal(ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array): Promise<string> {
+    const dek = await this.dataKey(ns, key, aad);
+    return sealLocal(dek.plaintext, ns, key, plaintext, aad, dek.wrapped, dek.keyVersion);
+  }
+
+  async decryptLocal(ns: string, key: string, envelope: string, aad: Uint8Array): Promise<Uint8Array> {
+    if (!envelope.startsWith(LOCAL_ENVELOPE_PREFIX)) throw new Error("not a tcsdk:v1 envelope");
+    const parts = envelope.slice(LOCAL_ENVELOPE_PREFIX.length).split(":");
+    if (parts.length !== 3) throw new Error("malformed tcsdk:v1 envelope");
+    const keyVersion = Number(parts[0]);
+    if (!Number.isInteger(keyVersion)) throw new Error("bad key_version in envelope");
+    const wrapped = new TextDecoder().decode(unb64url(parts[1]));
+    const sealed = unb64url(parts[2]);
+    const id = cacheId(ns, key, aad);
+    const hit = this.cacheGet(id);
+    if (hit && hit.wrapped === wrapped) return openLocal(hit.plaintext, ns, key, sealed, aad);
+    const dek = await this.unwrap(ns, key, wrapped, aad, keyVersion);
+    if (dek.length !== 32) throw new Error("unwrapped key is not 32 bytes");
+    this.cachePut(id, { plaintext: dek, wrapped, keyVersion, expiresAt: Date.now() + this.ttlMs });
+    return openLocal(dek, ns, key, sealed, aad);
+  }
+
+  // Test hooks (not part of the stable surface).
+  _cachePutForTest(id: string, e: CachedDek): void { this.cachePut(id, e); }
+  _cacheGetForTest(id: string): CachedDek | undefined { return this.cacheGet(id); }
+  static _cacheId(ns: string, key: string, aad: Uint8Array): string { return cacheId(ns, key, aad); }
+}

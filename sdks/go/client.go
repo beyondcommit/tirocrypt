@@ -1,0 +1,322 @@
+// Package tirocrypt is the Go SDK for TiroCrypt: remote crypto over REST
+// plus local envelope encryption with a TTL-bounded DEK cache.
+// Envelope format is byte-compatible with the Rust SDK (tcsdk:v1:).
+package tirocrypt
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const LocalEnvelopePrefix = "tcsdk:v1:"
+
+var localAADDomain = []byte("tirocrypt-sdk:v1")
+
+type Config struct {
+	BaseURL          string
+	Token            string
+	DEKCacheTTL      time.Duration
+	DEKCacheMaxItems int
+	HTTPClient       *http.Client
+}
+
+type cachedDEK struct {
+	plaintext []byte
+	wrapped   string
+	version   uint32
+	expiresAt time.Time
+}
+
+type Client struct {
+	baseURL string
+	token   string
+	ttl     time.Duration
+	max     int
+	http    *http.Client
+	mu      sync.Mutex
+	cache   map[string]cachedDEK
+}
+
+func New(cfg Config) *Client {
+	ttl := cfg.DEKCacheTTL
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	max := cfg.DEKCacheMaxItems
+	if max <= 0 {
+		max = 128
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	return &Client{
+		baseURL: strings.TrimRight(cfg.BaseURL, "/"),
+		token:   cfg.Token,
+		ttl:     ttl,
+		max:     max,
+		http:    hc,
+		cache:   map[string]cachedDEK{},
+	}
+}
+
+func (c *Client) post(path string, body any, out any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.baseURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode/100 != 2 {
+		if len(data) > 300 {
+			data = data[:300]
+		}
+		return fmt.Errorf("api error %d: %s", resp.StatusCode, data)
+	}
+	return json.Unmarshal(data, out)
+}
+
+func nsKey(ns, key, suffix string) string {
+	return "/v1/namespaces/" + ns + "/keys/" + key + suffix
+}
+
+func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+func optB64(b []byte) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return b64(b)
+}
+
+// Encrypt performs a remote encrypt; ciphertext is the opaque tc:v1: text.
+func (c *Client) Encrypt(ns, key string, plaintext, aad []byte) (string, uint32, error) {
+	var out struct {
+		Ciphertext string `json:"ciphertext"`
+		KeyVersion uint32 `json:"key_version"`
+	}
+	body := map[string]any{"plaintext": b64(plaintext), "aad": optB64(aad)}
+	if err := c.post(nsKey(ns, key, "/encrypt"), body, &out); err != nil {
+		return "", 0, err
+	}
+	return out.Ciphertext, out.KeyVersion, nil
+}
+
+// Decrypt performs a remote decrypt of a tc:v1: ciphertext.
+func (c *Client) Decrypt(ns, key, ciphertext string, aad []byte, keyVersion *uint32) ([]byte, error) {
+	var out struct {
+		Plaintext string `json:"plaintext"`
+	}
+	body := map[string]any{"ciphertext": ciphertext, "aad": optB64(aad), "key_version": keyVersion}
+	if err := c.post(nsKey(ns, key, "/decrypt"), body, &out); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(out.Plaintext)
+}
+
+func cacheID(ns, key string, aad []byte) string {
+	return ns + "\x00" + key + "\x00" + b64(aad)
+}
+
+func (c *Client) cacheGet(id string) (cachedDEK, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.cache[id]
+	if !ok {
+		return cachedDEK{}, false
+	}
+	if time.Now().After(e.expiresAt) {
+		for i := range e.plaintext {
+			e.plaintext[i] = 0
+		}
+		delete(c.cache, id)
+		return cachedDEK{}, false
+	}
+	cp := cachedDEK{version: e.version, wrapped: e.wrapped, expiresAt: e.expiresAt}
+	cp.plaintext = append([]byte(nil), e.plaintext...)
+	return cp, true
+}
+
+func (c *Client) cachePut(id string, e cachedDEK) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.cache) >= c.max {
+		if _, exists := c.cache[id]; !exists {
+			var oldestK string
+			var oldest time.Time
+			first := true
+			for k, v := range c.cache {
+				if first || v.expiresAt.Before(oldest) {
+					oldestK, oldest, first = k, v.expiresAt, false
+				}
+			}
+			if old := c.cache[oldestK]; old.plaintext != nil {
+				for i := range old.plaintext {
+					old.plaintext[i] = 0
+				}
+			}
+			delete(c.cache, oldestK)
+		}
+	}
+	c.cache[id] = e
+}
+
+func (c *Client) dataKey(ns, key string, aad []byte) (cachedDEK, error) {
+	id := cacheID(ns, key, aad)
+	if hit, ok := c.cacheGet(id); ok {
+		return hit, nil
+	}
+	var out struct {
+		PlaintextKey *string `json:"plaintext_key"`
+		WrappedKey   string  `json:"wrapped_key"`
+		KeyVersion   uint32  `json:"key_version"`
+	}
+	body := map[string]any{"key_bits": 256, "aad": optB64(aad), "return_plaintext": true}
+	if err := c.post(nsKey(ns, key, "/datakey"), body, &out); err != nil {
+		return cachedDEK{}, err
+	}
+	if out.PlaintextKey == nil {
+		return cachedDEK{}, fmt.Errorf("vault withheld plaintext data key")
+	}
+	raw, err := base64.StdEncoding.DecodeString(*out.PlaintextKey)
+	if err != nil {
+		return cachedDEK{}, err
+	}
+	if len(raw) != 32 {
+		return cachedDEK{}, fmt.Errorf("data key is not 32 bytes")
+	}
+	e := cachedDEK{plaintext: raw, wrapped: out.WrappedKey, version: out.KeyVersion, expiresAt: time.Now().Add(c.ttl)}
+	c.cachePut(id, e)
+	return e, nil
+}
+
+func (c *Client) unwrap(ns, key, wrapped string, aad []byte, version uint32) ([]byte, error) {
+	var out struct {
+		PlaintextKey string `json:"plaintext_key"`
+	}
+	body := map[string]any{"wrapped_key": wrapped, "aad": optB64(aad), "key_version": version}
+	if err := c.post(nsKey(ns, key, "/datakey/decrypt"), body, &out); err != nil {
+		return nil, err
+	}
+	return base64.StdEncoding.DecodeString(out.PlaintextKey)
+}
+
+func localAAD(ns, key string, aad []byte) []byte {
+	var v []byte
+	v = append(v, localAADDomain...)
+	v = append(v, 0)
+	v = append(v, ns...)
+	v = append(v, 0)
+	v = append(v, key...)
+	v = append(v, 0)
+	v = append(v, aad...)
+	return v
+}
+
+func sealLocal(dek []byte, ns, key string, plaintext, aad []byte, wrapped string, version uint32) (string, error) {
+	block, err := aes.NewCipher(dek)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := gcm.Seal(nonce, nonce, plaintext, localAAD(ns, key, aad))
+	return LocalEnvelopePrefix + strconv.Itoa(int(version)) + ":" +
+		base64.RawURLEncoding.EncodeToString([]byte(wrapped)) + ":" +
+		base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func openLocal(dek []byte, ns, key string, sealed, aad []byte) ([]byte, error) {
+	block, err := aes.NewCipher(dek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nsLen := gcm.NonceSize()
+	if len(sealed) < nsLen+16 {
+		return nil, fmt.Errorf("sealed payload too short")
+	}
+	return gcm.Open(nil, sealed[:nsLen], sealed[nsLen:], localAAD(ns, key, aad))
+}
+
+// EncryptLocal encrypts locally under a cached vault data key.
+func (c *Client) EncryptLocal(ns, key string, plaintext, aad []byte) (string, error) {
+	dek, err := c.dataKey(ns, key, aad)
+	if err != nil {
+		return "", err
+	}
+	return sealLocal(dek.plaintext, ns, key, plaintext, aad, dek.wrapped, dek.version)
+}
+
+// DecryptLocal decrypts a tcsdk:v1: envelope, unwrapping its DEK if uncached.
+func (c *Client) DecryptLocal(ns, key, envelope string, aad []byte) ([]byte, error) {
+	rest, ok := strings.CutPrefix(envelope, LocalEnvelopePrefix)
+	if !ok {
+		return nil, fmt.Errorf("not a tcsdk:v1 envelope")
+	}
+	parts := strings.Split(rest, ":")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("malformed tcsdk:v1 envelope")
+	}
+	version64, err := strconv.ParseUint(parts[0], 10, 32)
+	if err != nil {
+		return nil, fmt.Errorf("bad key_version in envelope")
+	}
+	wrappedRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	wrapped := string(wrappedRaw)
+	sealed, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, err
+	}
+	id := cacheID(ns, key, aad)
+	if hit, ok := c.cacheGet(id); ok && hit.wrapped == wrapped {
+		return openLocal(hit.plaintext, ns, key, sealed, aad)
+	}
+	dek, err := c.unwrap(ns, key, wrapped, aad, uint32(version64))
+	if err != nil {
+		return nil, err
+	}
+	if len(dek) != 32 {
+		return nil, fmt.Errorf("unwrapped key is not 32 bytes")
+	}
+	c.cachePut(id, cachedDEK{plaintext: append([]byte(nil), dek...), wrapped: wrapped, version: uint32(version64), expiresAt: time.Now().Add(c.ttl)})
+	return openLocal(dek, ns, key, sealed, aad)
+}

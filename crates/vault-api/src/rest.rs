@@ -58,6 +58,9 @@ pub struct RestConfig {
     pub max_concurrency: usize,
     pub metrics_enabled: bool,
     pub rate_limit: RateLimitConfig,
+    /// Namespace for the Vault/OpenBao Transit compatibility layer.
+    /// `None` disables the `/v1/transit/*` routes.
+    pub transit_namespace: Option<String>,
 }
 
 impl Default for RestConfig {
@@ -69,6 +72,7 @@ impl Default for RestConfig {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             metrics_enabled: false,
             rate_limit: RateLimitConfig::default(),
+            transit_namespace: None,
         }
     }
 }
@@ -79,6 +83,7 @@ struct AppState {
     service: Arc<VaultService>,
     authenticator: Arc<dyn Authenticator>,
     rate_limiter: Arc<RateLimiter>,
+    transit_namespace: Option<String>,
 }
 
 /// Structured JSON extractor returning a sanitized `INVALID_INPUT` JSON envelope on failure.
@@ -453,6 +458,7 @@ pub fn build_router(
         service,
         authenticator,
         rate_limiter,
+        transit_namespace: config.transit_namespace.clone(),
     };
     let cors = build_cors_layer(&config.cors_allowed_origins);
 
@@ -572,10 +578,33 @@ pub fn build_router(
             rate_limit_general,
         ));
 
+    let transit_routes = if config.transit_namespace.is_some() {
+        Router::new()
+            .route("/v1/transit/encrypt/{name}", post(transit_encrypt))
+            .route("/v1/transit/decrypt/{name}", post(transit_decrypt))
+            .route("/v1/transit/rewrap/{name}", post(transit_rewrap))
+            .route(
+                "/v1/transit/datakey/plaintext/{name}",
+                post(transit_datakey),
+            )
+            .route(
+                "/v1/transit/keys/{name}",
+                post(transit_create_key).get(transit_read_key),
+            )
+            .route("/v1/transit/keys/{name}/rotate", post(transit_rotate_key))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                rate_limit_general,
+            ))
+    } else {
+        Router::new()
+    };
+
     Router::new()
         .merge(probe_routes)
         .merge(unseal_routes)
         .merge(general_routes)
+        .merge(transit_routes)
         .layer(DefaultBodyLimit::max(config.max_body_bytes))
         .layer(middleware)
         .with_state(state)
@@ -2641,4 +2670,357 @@ async fn decrypt_data_key(
         Err(err) => to_http_response(err),
     };
     finish(&state, "decrypt_data_key", started, resp)
+}
+
+// ---------------------------------------------------------------------------
+// Vault/OpenBao Transit compatibility layer (spec 2026-12-20-sdk-transit)
+// ---------------------------------------------------------------------------
+
+const VAULT_CT_PREFIX: &str = "vault:v1:";
+
+fn transit_ns(state: &AppState) -> String {
+    state.transit_namespace.clone().unwrap_or_default()
+}
+
+fn to_vault_ct(native: String) -> String {
+    match native.strip_prefix(vault_core::brand::CIPHERTEXT_PREFIX) {
+        Some(rest) => format!("{VAULT_CT_PREFIX}{rest}"),
+        None => native,
+    }
+}
+
+fn from_vault_ct(s: &str) -> Result<Vec<u8>, CoreError> {
+    let rest = s.strip_prefix(VAULT_CT_PREFIX).ok_or_else(|| {
+        CoreError::InvalidInput(format!("ciphertext must start with '{VAULT_CT_PREFIX}'"))
+    })?;
+    decode_rest_ciphertext_safe(
+        &format!("{}{rest}", vault_core::brand::CIPHERTEXT_PREFIX),
+        "ciphertext",
+    )
+}
+
+fn transit_data(value: serde_json::Value) -> Response {
+    (StatusCode::OK, Json(serde_json::json!({ "data": value }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct TransitEncryptBody {
+    plaintext: String,
+    context: Option<String>,
+    #[allow(dead_code)]
+    key_version: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TransitDecryptBody {
+    ciphertext: String,
+    context: Option<String>,
+    key_version: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TransitCreateKeyBody {
+    #[serde(rename = "type")]
+    key_type: Option<String>,
+}
+
+async fn transit_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: &Option<Extension<PeerIdentities>>,
+    connect_info: &Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<RequestContext, CoreError> {
+    authenticate(
+        state,
+        headers,
+        peer.as_ref().map(|e| &e.0),
+        connect_info.as_ref().map(|e| &e.0),
+    )
+    .await
+}
+
+async fn transit_encrypt(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<TransitEncryptBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_encrypt", started, to_http_response(err)),
+    };
+    let plaintext = match decode_std_base64_secret(&body.plaintext, "plaintext") {
+        Ok(p) => p,
+        Err(err) => return finish(&state, "transit_encrypt", started, to_http_response(err)),
+    };
+    let aad = match decode_std_base64_opt(body.context.as_deref(), "context") {
+        Ok(a) => a,
+        Err(err) => return finish(&state, "transit_encrypt", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .encrypt(
+            &ctx,
+            EncryptRequest {
+                namespace: transit_ns(&state),
+                key_spec: name,
+                plaintext,
+                aad,
+            },
+        )
+        .await
+    {
+        Ok(r) => transit_data(serde_json::json!({
+            "ciphertext": to_vault_ct(encode_direct(r.algorithm, &r.ciphertext)),
+            "key_version": r.key_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_encrypt", started, resp)
+}
+
+async fn transit_decrypt(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<TransitDecryptBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_decrypt", started, to_http_response(err)),
+    };
+    let ciphertext = match from_vault_ct(&body.ciphertext) {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_decrypt", started, to_http_response(err)),
+    };
+    let aad = match decode_std_base64_opt(body.context.as_deref(), "context") {
+        Ok(a) => a,
+        Err(err) => return finish(&state, "transit_decrypt", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .decrypt(
+            &ctx,
+            DecryptRequest {
+                namespace: transit_ns(&state),
+                key_spec: name,
+                ciphertext,
+                aad,
+                key_version: body.key_version,
+            },
+        )
+        .await
+    {
+        Ok(r) => transit_data(serde_json::json!({
+            "plaintext": SecretBase64::from_secret(&r.plaintext),
+            "key_version": r.key_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_decrypt", started, resp)
+}
+
+async fn transit_rewrap(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<TransitDecryptBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_rewrap", started, to_http_response(err)),
+    };
+    let ciphertext = match from_vault_ct(&body.ciphertext) {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_rewrap", started, to_http_response(err)),
+    };
+    let aad = match decode_std_base64_opt(body.context.as_deref(), "context") {
+        Ok(a) => a,
+        Err(err) => return finish(&state, "transit_rewrap", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .rewrap(
+            &ctx,
+            RewrapRequest {
+                namespace: transit_ns(&state),
+                key_spec: name,
+                ciphertext,
+                aad,
+                key_version: body.key_version,
+            },
+        )
+        .await
+    {
+        Ok(r) => transit_data(serde_json::json!({
+            "ciphertext": to_vault_ct(encode_direct(r.algorithm, &r.ciphertext)),
+            "key_version": r.key_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_rewrap", started, resp)
+}
+
+#[derive(Deserialize, Default)]
+struct TransitDatakeyBody {
+    context: Option<String>,
+}
+
+async fn transit_datakey(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<TransitDatakeyBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_datakey", started, to_http_response(err)),
+    };
+    let aad = match decode_std_base64_opt(body.context.as_deref(), "context") {
+        Ok(a) => a,
+        Err(err) => return finish(&state, "transit_datakey", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .generate_data_key(
+            &ctx,
+            GenerateDataKeyRequest {
+                namespace: transit_ns(&state),
+                key_spec: name,
+                aad,
+                return_plaintext: true,
+            },
+        )
+        .await
+    {
+        Ok(r) => transit_data(serde_json::json!({
+            "plaintext": r.plaintext.as_ref().map(SecretBase64::from_secret),
+            "ciphertext": to_vault_ct(encode_rest(&r.wrapped_key)),
+            "key_version": r.key_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_datakey", started, resp)
+}
+
+async fn transit_create_key(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<TransitCreateKeyBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_key_create", started, to_http_response(err)),
+    };
+    if let Some(t) = &body.key_type {
+        if t != "aes256-gcm96" {
+            return finish(
+                &state,
+                "transit_key_create",
+                started,
+                to_http_response(CoreError::InvalidInput(format!(
+                    "unsupported transit key type '{t}': only aes256-gcm96"
+                ))),
+            );
+        }
+    }
+    let resp = match state
+        .service
+        .create_key_spec(
+            &ctx,
+            CreateKeySpecRequest {
+                namespace: transit_ns(&state),
+                name: name.clone(),
+                algorithm: CipherAlgorithm::HkdfAes256Gcm,
+                ff1_format: None,
+                allowed_ops: KeyUsageFlags::ALL,
+                require_aad: false,
+                max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES as u32,
+                rotation_policy: RotationPolicy {
+                    auto_rotate: false,
+                    interval_secs: None,
+                    next_rotation_at: None,
+                },
+            },
+        )
+        .await
+    {
+        Ok(spec) => transit_data(serde_json::json!({
+            "name": spec.name,
+            "type": "aes256-gcm96",
+            "latest_version": spec.current_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_key_create", started, resp)
+}
+
+async fn transit_read_key(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_key_read", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .get_key_spec(&ctx, transit_ns(&state), name)
+        .await
+    {
+        Ok(spec) => transit_data(serde_json::json!({
+            "name": spec.name,
+            "type": "aes256-gcm96",
+            "latest_version": spec.current_version,
+            "min_decryption_version": spec.min_decryption_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_key_read", started, resp)
+}
+
+async fn transit_rotate_key(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match transit_auth(&state, &headers, &peer, &connect_info).await {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "transit_key_rotate", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .rotate_key_spec(&ctx, transit_ns(&state), name)
+        .await
+    {
+        Ok(spec) => transit_data(serde_json::json!({
+            "name": spec.name,
+            "latest_version": spec.current_version,
+        })),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "transit_key_rotate", started, resp)
 }

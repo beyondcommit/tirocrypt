@@ -781,6 +781,10 @@ pub async fn run(cfg: ServerConfig, insecure_allow_plaintext: bool, dev: bool) -
             max_concurrency: cfg.server.max_concurrency,
             metrics_enabled: rest_metrics_enabled,
             rate_limit: rate_limit_cfg.clone(),
+            transit_namespace: cfg
+                .transit_compat
+                .enabled
+                .then(|| cfg.transit_compat.namespace.clone()),
         },
     );
     let grpc_rate_limiter = Arc::new(RateLimiter::new(rate_limit_cfg));

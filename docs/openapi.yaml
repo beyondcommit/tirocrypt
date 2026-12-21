@@ -1338,6 +1338,196 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/DecryptDataKeyBody'
+  /v1/transit/encrypt/{name}:
+    post:
+      operationId: transit_encrypt
+      summary: 'Transit encrypt (Vault/OpenBao compat, vault:v1: ciphertext)'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransitEncryptBody'
+  /v1/transit/decrypt/{name}:
+    post:
+      operationId: transit_decrypt
+      summary: Transit decrypt (Vault/OpenBao compat)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransitDecryptBody'
+  /v1/transit/rewrap/{name}:
+    post:
+      operationId: transit_rewrap
+      summary: Transit rewrap (Vault/OpenBao compat)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransitDecryptBody'
+  /v1/transit/datakey/plaintext/{name}:
+    post:
+      operationId: transit_datakey
+      summary: Transit datakey plaintext (Vault/OpenBao compat)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransitDatakeyBody'
+  /v1/transit/keys/{name}:
+    post:
+      operationId: transit_create_key
+      summary: Transit create key (Vault/OpenBao compat)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransitCreateKeyBody'
+    get:
+      operationId: transit_read_key
+      summary: Transit read key (Vault/OpenBao compat)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+  /v1/transit/keys/{name}/rotate:
+    post:
+      operationId: transit_rotate_key
+      summary: Transit rotate key (Vault/OpenBao compat)
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransitEnvelope'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
 components:
   securitySchemes:
     Bearer:
@@ -1933,6 +2123,66 @@ components:
             $ref: '#/components/schemas/RewrapBody'
       required:
       - items
+    TransitEnvelope:
+      type: object
+      properties:
+        data:
+          type: object
+          additionalProperties: true
+      required:
+      - data
+    TransitEncryptBody:
+      type: object
+      properties:
+        plaintext:
+          type: string
+          contentEncoding: base64
+        context:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        key_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+      required:
+      - plaintext
+    TransitDecryptBody:
+      type: object
+      properties:
+        ciphertext:
+          type: string
+        context:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+        key_version:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 4294967295
+          - type: 'null'
+      required:
+      - ciphertext
+    TransitDatakeyBody:
+      type: object
+      properties:
+        context:
+          anyOf:
+          - type: string
+            contentEncoding: base64
+          - type: 'null'
+    TransitCreateKeyBody:
+      type: object
+      properties:
+        type:
+          anyOf:
+          - type: string
+          - type: 'null'
     GenerateDataKeyBody:
       type: object
       properties:

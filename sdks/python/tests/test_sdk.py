@@ -1,0 +1,51 @@
+import base64
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from tirocrypt import Client, _CachedDek, open_local, seal_local  # noqa: E402
+
+
+def unb64url(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+class EnvelopeTests(unittest.TestCase):
+    def test_round_trip_and_aad_binding(self):
+        dek = bytes([7]) * 32
+        env = seal_local(dek, "ns", "k", b"hello", b"ctx", "tc:v1:fake", 3)
+        self.assertTrue(env.startswith("tcsdk:v1:3:"))
+        parts = env[len("tcsdk:v1:"):].split(":")
+        self.assertEqual(len(parts), 3)
+        sealed = unb64url(parts[2])
+        self.assertEqual(open_local(dek, "ns", "k", sealed, b"ctx"), b"hello")
+        with self.assertRaises(Exception):
+            open_local(dek, "ns", "other", sealed, b"ctx")
+        with self.assertRaises(Exception):
+            open_local(dek, "ns", "k", sealed, b"wrong")
+        with self.assertRaises(Exception):
+            open_local(bytes([9]) * 32, "ns", "k", sealed, b"ctx")
+
+    def test_cache_expiry_and_eviction(self):
+        c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)
+        mk = lambda b, w, ttl: _CachedDek(bytearray([b]) * 32, w, 1, time.time() + ttl)
+        c._cache_put("a", mk(1, "w-a", 60))
+        self.assertIsNotNone(c._cache_get("a"))
+        c._cache_put("b", mk(2, "w-b", 60))
+        self.assertIsNone(c._cache_get("a"))
+        c._cache_put("c", mk(3, "w-c", -1))
+        self.assertIsNone(c._cache_get("c"))
+
+    def test_rejects_foreign_and_malformed(self):
+        c = Client(base_url="http://127.0.0.1:1")
+        with self.assertRaisesRegex(ValueError, "tcsdk:v1"):
+            c.decrypt_local("ns", "k", "tc:v1:nope")
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            c.decrypt_local("ns", "k", "tcsdk:v1:only-one")
+
+
+if __name__ == "__main__":
+    unittest.main()

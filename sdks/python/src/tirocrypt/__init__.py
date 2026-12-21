@@ -1,0 +1,169 @@
+"""TiroCrypt Python SDK.
+
+Remote crypto over REST plus local envelope encryption with a TTL-bounded
+DEK cache. Byte-compatible with the Rust SDK's ``tcsdk:v1:`` envelopes.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import time
+import urllib.request
+from dataclasses import dataclass, field
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:"
+_DOMAIN = b"tirocrypt-sdk:v1"
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+def _b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _unb64url(s: str) -> bytes:
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _local_aad(namespace: str, key: str, aad: bytes) -> bytes:
+    return _DOMAIN + b"\x00" + namespace.encode() + b"\x00" + key.encode() + b"\x00" + aad
+
+
+def seal_local(dek: bytes, namespace: str, key: str, plaintext: bytes, aad: bytes,
+               wrapped: str, key_version: int) -> str:
+    nonce = os.urandom(12)
+    ct = AESGCM(dek).encrypt(nonce, plaintext, _local_aad(namespace, key, aad))
+    sealed = nonce + ct
+    return f"{LOCAL_ENVELOPE_PREFIX}{key_version}:{_b64url(wrapped.encode())}:{_b64url(sealed)}"
+
+
+def open_local(dek: bytes, namespace: str, key: str, sealed: bytes, aad: bytes) -> bytes:
+    if len(sealed) < 12 + 16:
+        raise ValueError("sealed payload too short")
+    return AESGCM(dek).decrypt(sealed[:12], sealed[12:], _local_aad(namespace, key, aad))
+
+
+@dataclass
+class _CachedDek:
+    plaintext: bytearray
+    wrapped: str
+    key_version: int
+    expires_at: float
+
+
+@dataclass
+class Client:
+    base_url: str
+    token: str | None = None
+    dek_cache_ttl: float = 300.0
+    dek_cache_max_entries: int = 128
+    _cache: dict[str, _CachedDek] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.base_url = self.base_url.rstrip("/")
+
+    def _post(self, path: str, body: dict) -> dict:
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": f"Bearer {self.token}"} if self.token else {})},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"api error {e.code}: {e.read()[:300]!r}") from e
+
+    @staticmethod
+    def _ns_key(ns: str, key: str, suffix: str) -> str:
+        return f"/v1/namespaces/{ns}/keys/{key}{suffix}"
+
+    @staticmethod
+    def _cache_id(ns: str, key: str, aad: bytes) -> str:
+        return f"{ns}\x00{key}\x00{_b64(aad)}"
+
+    def encrypt(self, ns: str, key: str, plaintext: bytes, aad: bytes = b"") -> tuple[str, int]:
+        r = self._post(self._ns_key(ns, key, "/encrypt"),
+                       {"plaintext": _b64(plaintext), "aad": _b64(aad) if aad else None})
+        return r["ciphertext"], r["key_version"]
+
+    def decrypt(self, ns: str, key: str, ciphertext: str, aad: bytes = b"",
+                key_version: int | None = None) -> bytes:
+        r = self._post(self._ns_key(ns, key, "/decrypt"),
+                       {"ciphertext": ciphertext, "aad": _b64(aad) if aad else None,
+                        "key_version": key_version})
+        return base64.b64decode(r["plaintext"])
+
+    def _cache_get(self, cid: str) -> _CachedDek | None:
+        e = self._cache.get(cid)
+        if e is None:
+            return None
+        if time.time() > e.expires_at:
+            for i in range(len(e.plaintext)):
+                e.plaintext[i] = 0
+            del self._cache[cid]
+            return None
+        return e
+
+    def _cache_put(self, cid: str, e: _CachedDek) -> None:
+        if len(self._cache) >= self.dek_cache_max_entries and cid not in self._cache:
+            oldest = min(self._cache, key=lambda k: self._cache[k].expires_at)
+            old = self._cache.pop(oldest)
+            for i in range(len(old.plaintext)):
+                old.plaintext[i] = 0
+        self._cache[cid] = e
+
+    def _data_key(self, ns: str, key: str, aad: bytes) -> _CachedDek:
+        cid = self._cache_id(ns, key, aad)
+        hit = self._cache_get(cid)
+        if hit is not None:
+            return hit
+        r = self._post(self._ns_key(ns, key, "/datakey"),
+                       {"key_bits": 256, "aad": _b64(aad) if aad else None,
+                        "return_plaintext": True})
+        if not r.get("plaintext_key"):
+            raise RuntimeError("vault withheld plaintext data key")
+        dek = base64.b64decode(r["plaintext_key"])
+        if len(dek) != 32:
+            raise RuntimeError("data key is not 32 bytes")
+        e = _CachedDek(bytearray(dek), r["wrapped_key"], r["key_version"],
+                       time.time() + self.dek_cache_ttl)
+        self._cache_put(cid, e)
+        return e
+
+    def _unwrap(self, ns: str, key: str, wrapped: str, aad: bytes, key_version: int) -> bytes:
+        r = self._post(self._ns_key(ns, key, "/datakey/decrypt"),
+                       {"wrapped_key": wrapped, "aad": _b64(aad) if aad else None,
+                        "key_version": key_version})
+        return base64.b64decode(r["plaintext_key"])
+
+    def encrypt_local(self, ns: str, key: str, plaintext: bytes, aad: bytes = b"") -> str:
+        dek = self._data_key(ns, key, aad)
+        return seal_local(bytes(dek.plaintext), ns, key, plaintext, aad, dek.wrapped, dek.key_version)
+
+    def decrypt_local(self, ns: str, key: str, envelope: str, aad: bytes = b"") -> bytes:
+        if not envelope.startswith(LOCAL_ENVELOPE_PREFIX):
+            raise ValueError("not a tcsdk:v1 envelope")
+        parts = envelope[len(LOCAL_ENVELOPE_PREFIX):].split(":")
+        if len(parts) != 3:
+            raise ValueError("malformed tcsdk:v1 envelope")
+        key_version = int(parts[0])
+        wrapped = _unb64url(parts[1]).decode()
+        sealed = _unb64url(parts[2])
+        cid = self._cache_id(ns, key, aad)
+        hit = self._cache_get(cid)
+        if hit is not None and hit.wrapped == wrapped:
+            return open_local(bytes(hit.plaintext), ns, key, sealed, aad)
+        dek = self._unwrap(ns, key, wrapped, aad, key_version)
+        if len(dek) != 32:
+            raise RuntimeError("unwrapped key is not 32 bytes")
+        self._cache_put(cid, _CachedDek(bytearray(dek), wrapped, key_version,
+                                        time.time() + self.dek_cache_ttl))
+        return open_local(dek, ns, key, sealed, aad)

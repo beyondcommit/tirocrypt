@@ -50,6 +50,11 @@ startup_retry_delay_secs = 2
 # previous_key_ids = []          # unwrap-only allowlist during wrap-key rotation
 # timeout_secs = 10
 
+# [transit_compat]
+# Vault/OpenBao Transit compatibility layer (off by default).
+# enabled = true
+# namespace = "transit"  # native namespace that Transit keys live in
+
 [rate_limit]
 enabled = true
 requests_per_sec = 500

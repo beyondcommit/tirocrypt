@@ -477,6 +477,17 @@ pub enum AuditCommand {
         /// Path to the JSONL audit log file.
         file: PathBuf,
     },
+    /// Verify a JSONL audit log and write a portable evidence bundle (JSON).
+    Bundle {
+        /// Base64-encoded 32-byte Ed25519 public key.
+        #[arg(long)]
+        pubkey: String,
+        /// Output path for the evidence bundle JSON.
+        #[arg(long)]
+        out: PathBuf,
+        /// Path to the JSONL audit log file.
+        file: PathBuf,
+    },
 }
 
 fn read_stdin_bytes() -> Result<Zeroizing<Vec<u8>>, String> {
@@ -654,6 +665,52 @@ pub fn run_offline_audit_verify(pubkey_b64: &str, file: &PathBuf) -> Result<(), 
         "signed_events": report.signed_events,
         "unsealed_pending_events": report.unsealed_pending_events,
         "nodes_verified": report.nodes_verified,
+    }))
+}
+
+pub fn run_offline_audit_bundle(pubkey_b64: &str, file: &PathBuf, out: &PathBuf) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let raw_pk = STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| format!("invalid base64 in --pubkey: {e}"))?;
+    let pubkey: [u8; 32] = raw_pk
+        .try_into()
+        .map_err(|_| "Ed25519 --pubkey must decode to exactly 32 bytes".to_string())?;
+
+    let report = verify_jsonl_file(file, &pubkey)
+        .map_err(|e| format!("audit verification failed: {e}"))?;
+    let bytes = std::fs::read(file).map_err(|e| format!("failed to read audit log: {e}"))?;
+    let digest = Sha256::digest(&bytes);
+    let sha256_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+    let bundle = json!({
+        "bundle_version": 1,
+        "kind": "tirocrypt.audit-evidence",
+        "generated_by": format!("tirocrypt-cli {}", env!("CARGO_PKG_VERSION")),
+        "audit_log": {
+            "file_name": file.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "sha256": sha256_hex,
+            "bytes": bytes.len(),
+        },
+        "audit_pubkey_b64": pubkey_b64.trim(),
+        "verification": {
+            "verified": true,
+            "total_events": report.total_events,
+            "signed_events": report.signed_events,
+            "unsealed_pending_events": report.unsealed_pending_events,
+            "nodes_verified": report.nodes_verified,
+        },
+    });
+    let text = serde_json::to_string_pretty(&bundle)
+        .map_err(|e| format!("failed to format bundle: {e}"))?;
+    std::fs::write(out, format!("{text}\n"))
+        .map_err(|e| format!("failed to write bundle '{}': {e}", out.display()))?;
+    print_json(&json!({
+        "bundle": out.display().to_string(),
+        "verified": true,
+        "total_events": report.total_events,
+        "sha256": bundle["audit_log"]["sha256"],
     }))
 }
 
@@ -1286,6 +1343,9 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 print_json(&res)
             }
             AuditCommand::Verify { pubkey, file } => run_offline_audit_verify(&pubkey, &file),
+            AuditCommand::Bundle { pubkey, out, file } => {
+                run_offline_audit_bundle(&pubkey, &file, &out)
+            }
         },
     }
 }

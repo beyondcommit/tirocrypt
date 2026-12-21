@@ -2552,3 +2552,158 @@ async fn grpc_auto_unseal_recovery_and_seal_migration() {
     assert_eq!(err.code(), Code::ResourceExhausted);
     rl_handle.abort();
 }
+
+#[tokio::test]
+async fn transit_compat_encrypt_decrypt_datakey_and_rotate() {
+    let (service, auth) = build_stack();
+    let (addr, handle) = spawn_rest(
+        service,
+        auth,
+        RestConfig {
+            transit_namespace: Some("transit".into()),
+            ..RestConfig::default()
+        },
+    )
+    .await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    let init_resp: Value = client
+        .post(format!("{base}/v1/sys/init"))
+        .json(&json!({ "threshold": 1, "shares": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = init_resp["bootstrap_token"].as_str().unwrap().to_string();
+    let share = init_resp["shares"][0].clone();
+    client
+        .post(format!("{base}/v1/sys/unseal"))
+        .json(&json!({ "share": share }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Native namespace backing the Transit mount.
+    client
+        .post(format!("{base}/v1/namespaces"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "transit" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Transit: create key.
+    let created: Value = client
+        .post(format!("{base}/v1/transit/keys/app"))
+        .bearer_auth(&token)
+        .json(&json!({ "type": "aes256-gcm96" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["data"]["name"], "app");
+    assert_eq!(created["data"]["latest_version"], 1);
+
+    // Transit: encrypt -> vault:v1: prefix, decrypt round-trips.
+    let plaintext_b64 = STANDARD.encode(b"transit-secret");
+    let enc: Value = client
+        .post(format!("{base}/v1/transit/encrypt/app"))
+        .bearer_auth(&token)
+        .json(&json!({ "plaintext": plaintext_b64 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vault_ct = enc["data"]["ciphertext"].as_str().unwrap().to_string();
+    assert!(vault_ct.starts_with("vault:v1:"), "got {vault_ct}");
+
+    let dec: Value = client
+        .post(format!("{base}/v1/transit/decrypt/app"))
+        .bearer_auth(&token)
+        .json(&json!({ "ciphertext": vault_ct }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec["data"]["plaintext"], plaintext_b64);
+
+    // Native ciphertexts are rejected by the Transit decrypt endpoint.
+    let bad = client
+        .post(format!("{base}/v1/transit/decrypt/app"))
+        .bearer_auth(&token)
+        .json(&json!({ "ciphertext": "tc:v1:AAAA" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Transit: datakey returns plaintext + wrapped ciphertext.
+    let dk: Value = client
+        .post(format!("{base}/v1/transit/datakey/plaintext/app"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(dk["data"]["ciphertext"].as_str().unwrap().starts_with("vault:v1:"));
+    assert_eq!(
+        STANDARD.decode(dk["data"]["plaintext"].as_str().unwrap()).unwrap().len(),
+        32
+    );
+
+    // Transit: rotate bumps latest_version; old ciphertext still decrypts.
+    let rot: Value = client
+        .post(format!("{base}/v1/transit/keys/app/rotate"))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rot["data"]["latest_version"], 2);
+    let dec2: Value = client
+        .post(format!("{base}/v1/transit/decrypt/app"))
+        .bearer_auth(&token)
+        .json(&json!({ "ciphertext": vault_ct, "key_version": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dec2["data"]["plaintext"], plaintext_b64);
+
+    handle.abort();
+}

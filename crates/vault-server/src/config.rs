@@ -39,6 +39,24 @@ pub struct ServerConfig {
     pub auth: AuthConfig,
     pub service: ServiceSettings,
     pub rate_limit: RateLimitSettings,
+    pub transit_compat: TransitCompatSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransitCompatSettings {
+    pub enabled: bool,
+    /// Native namespace that Transit keys live in.
+    pub namespace: String,
+}
+
+impl Default for TransitCompatSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            namespace: "transit".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

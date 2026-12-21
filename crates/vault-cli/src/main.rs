@@ -9,7 +9,7 @@ use vault_core::brand;
 use zeroize::Zeroizing;
 
 use crate::client::{ClientConfig, VaultClient};
-use crate::commands::{run_offline_audit_verify, AuditCommand, Command};
+use crate::commands::{run_offline_audit_bundle, run_offline_audit_verify, AuditCommand, Command};
 
 #[derive(Debug, Parser)]
 #[command(name = brand::CLI_NAME, version)]
@@ -97,6 +97,18 @@ async fn main() -> ExitCode {
     } = &cli.command
     {
         return match run_offline_audit_verify(pubkey, file) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Command::Audit {
+        cmd: AuditCommand::Bundle { pubkey, out, file },
+    } = &cli.command
+    {
+        return match run_offline_audit_bundle(pubkey, file, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");

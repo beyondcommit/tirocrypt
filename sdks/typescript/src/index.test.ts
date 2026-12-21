@@ -1,0 +1,36 @@
+import assert from "node:assert";
+import { test } from "node:test";
+import { Client, LOCAL_ENVELOPE_PREFIX, openLocal, sealLocal } from "./index.ts";
+
+const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
+
+test("seal/open round-trip and AAD binding", async () => {
+  const dek = new Uint8Array(32).fill(7);
+  const env = await sealLocal(dek, "ns", "k", new TextEncoder().encode("hello"), new TextEncoder().encode("ctx"), "tc:v1:fake", 3);
+  assert.ok(env.startsWith("tcsdk:v1:3:"));
+  const parts = env.slice(LOCAL_ENVELOPE_PREFIX.length).split(":");
+  assert.equal(parts.length, 3);
+  const sealed = unb64url(parts[2]);
+  const pt = await openLocal(dek, "ns", "k", sealed, new TextEncoder().encode("ctx"));
+  assert.equal(new TextDecoder().decode(pt), "hello");
+  await assert.rejects(() => openLocal(dek, "ns", "other", sealed, new TextEncoder().encode("ctx")));
+  await assert.rejects(() => openLocal(dek, "ns", "k", sealed, new TextEncoder().encode("wrong")));
+  await assert.rejects(() => openLocal(new Uint8Array(32).fill(9), "ns", "k", sealed, new TextEncoder().encode("ctx")));
+});
+
+test("cache expiry and eviction", () => {
+  const c = new Client({ baseUrl: "http://127.0.0.1:1", dekCacheMaxEntries: 1 });
+  const mk = (b: number, w: string, ttl: number) => ({ plaintext: new Uint8Array(32).fill(b), wrapped: w, keyVersion: 1, expiresAt: Date.now() + ttl });
+  c._cachePutForTest("a", mk(1, "w-a", 60_000));
+  assert.ok(c._cacheGetForTest("a"));
+  c._cachePutForTest("b", mk(2, "w-b", 60_000));
+  assert.equal(c._cacheGetForTest("a"), undefined);
+  c._cachePutForTest("c", mk(3, "w-c", -1));
+  assert.equal(c._cacheGetForTest("c"), undefined);
+});
+
+test("decryptLocal rejects foreign and malformed envelopes without network", async () => {
+  const c = new Client({ baseUrl: "http://127.0.0.1:1" });
+  await assert.rejects(() => c.decryptLocal("ns", "k", "tc:v1:nope", new Uint8Array()), /tcsdk:v1/);
+  await assert.rejects(() => c.decryptLocal("ns", "k", "tcsdk:v1:only-one", new Uint8Array()), /malformed/);
+});

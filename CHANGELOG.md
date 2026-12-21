@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Added Rust SDK (`crates/vault-sdk`) with remote encrypt/decrypt, local `tcsdk:v1:` envelope encryption, and a TTL-bounded zeroizing DEK cache; design in `docs/superpowers/specs/2026-12-20-sdk-transit-design.md`.
+- Added Go, TypeScript, and Python SDKs (`sdks/`) with the same envelope format and DEK caching, plus a Vault/OpenBao Transit compatibility layer (`/v1/transit/*`, `[transit_compat]` config).
+- Added `tirocrypt-cli audit bundle` evidence bundles and `scripts/check-benchmarks.py` throughput harness.
 - Fixed `ha-backup-dr` CI failure by pinning `postgresql-client-16` to match the PostgreSQL 16 service (newer `pg_dump` output is rejected by PG16 `pg_restore`), and de-flaked `vault-pkcs11` socket tests.
 
 - Added active-active cross-node `seal_metadata` synchronization over PostgreSQL `LISTEN/NOTIFY` (`InvalidationEvent::SealMetadataChanged`, `FullFlush` reconnect refresh, bounded peer auto-join preserving emergency `Sealed` state), multi-replica cloud-managed PostgreSQL HA support in the Helm chart (with PDB, anti-affinity, `TIROCRYPT_NODE_ID`, `http_kms`, and native sidecar `pkcs11_uds`), encrypted backup/restore operator runbook in `docs/guide.md`, and the `ha-backup-dr` CI suite (`scripts/check-ha-backup.py`).

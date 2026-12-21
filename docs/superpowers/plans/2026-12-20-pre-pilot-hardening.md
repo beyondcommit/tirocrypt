@@ -57,7 +57,9 @@ See the [reproduction instructions](../../../deploy/helm/tirocrypt/README.md).
   - 2026-12-20 resume: local dry-run green (release tarballs for `tirocrypt` + `tirocrypt-pkcs11` built, checksummed, smoke-tested; both Docker images build). GitHub checks: repository is private on a plan without branch protection/rulesets (403) and private vulnerability reporting returns 404 — both need a plan upgrade or public launch decision. Real `v0.1.0` tag pending green CI on the fix commit.
 - [ ] Build Rust, Go, TypeScript and Python SDKs with local DEK caching and a Vault/OpenBao Transit compatibility layer.
   - 2026-12-20 resume: design approved in `docs/superpowers/specs/2026-12-20-sdk-transit-design.md`; Rust reference SDK (`crates/vault-sdk`) delivered with DEK cache (TTL + bounded eviction, zeroized) and live `--dev` smoke. Go/TypeScript/Python SDKs and the server-side Transit shim remain.
+  - 2026-12-21 continuation: Go (`sdks/go`), TypeScript (`sdks/typescript`), and Python (`sdks/python`) SDKs delivered with the same `tcsdk:v1:` envelope (cross-checked Go→Python) and DEK caches; Vault/OpenBao Transit shim delivered (`/v1/transit/*`, `vault:v1:` prefix translation, `[transit_compat]` config, OpenAPI 55 ops, e2e covered).
 - [ ] Add S3 WORM and RFC 3161 audit anchoring, Portal evidence bundles, hybrid ML-KEM wrapping and comparative benchmarks. *(not started)*
+  - 2026-12-21 continuation: evidence bundles delivered (`tirocrypt-cli audit bundle`, verified JSON bundle with SHA-256 + chain report); local benchmark harness delivered (`scripts/check-benchmarks.py`, ~1.35k encrypt / ~1.89k decrypt ops/sec on dev hardware, 50 iters). S3 WORM, RFC 3161, and hybrid ML-KEM remain gated on external infra/dependency decisions (ML-KEM needs a new crypto crate, which breaks the zero-new-deps budget and needs an explicit exception).
 
 ## Global Constraints
 
