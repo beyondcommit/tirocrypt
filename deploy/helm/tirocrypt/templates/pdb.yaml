@@ -1,0 +1,17 @@
+{{- include "tirocrypt.validate" . -}}
+{{- if eq (include "tirocrypt.pdbEnabled" .) "true" }}
+{{- $name := include "tirocrypt.fullname" . -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+spec:
+  {{- if include "tirocrypt.hasMaxUnavailable" . }}
+  maxUnavailable: {{ .Values.pdb.maxUnavailable | toJson }}
+  {{- else }}
+  minAvailable: {{ .Values.pdb.minAvailable | toJson }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $name }}
+{{- end }}

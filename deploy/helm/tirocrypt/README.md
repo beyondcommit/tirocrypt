@@ -22,9 +22,181 @@ for private packages. The chart supports `storage.className`, `storage.size`,
 
 Initialize once and submit shares through the internal operator service on
 HTTPS port 8200. The ordinary service routes to ready pods only. Avoid Helm
-`--wait` until operators can unseal the pod. After restarts, unseal again.
-Restrict operator and workload traffic using cluster network policy. The
-operator service provides discovery of unready pods, not access control.
+`--wait` until operators can unseal the pod. After restarts, unseal again
+(unless auto-unseal is configured). Restrict operator and workload traffic
+using cluster network policy. The operator service provides discovery of
+unready pods, not access control.
+
+## High availability (external cloud-managed PostgreSQL)
+
+By default the chart installs a single-node SQLite `StatefulSet`. For active-active
+multi-replica TiroCrypt HA, set `storage.backend: postgres` and `replicas >= 2`.
+
+> **PostgreSQL HA is out of scope for this chart.** Database replication,
+> primary failover, and automated snapshots are provided externally by your
+> cloud-managed PostgreSQL service (for example AWS RDS Multi-AZ, Google Cloud
+> SQL HA, or Azure Database for PostgreSQL Flexible Server). Do not expect this
+> chart to deploy or manage PostgreSQL.
+
+Create a Secret holding the PostgreSQL connection string (never put database
+credentials in Helm values or ConfigMaps):
+
+```sh
+kubectl -n vault create secret generic tirocrypt-pg \
+  --from-literal=database-url="postgres://tirocrypt:<password>@<managed-pg-host>:5432/tirocrypt?sslmode=require"
+```
+
+Key HA behaviors:
+
+- **Stable pod identities:** The chart still uses a `StatefulSet` in Postgres
+  mode and injects `TIROCRYPT_NODE_ID` from `metadata.name`
+  (`<release>-vault-0`, `<release>-vault-1`, ...), preserving per-node Ed25519
+  audit chains across pod restarts.
+- **Stateless pods by default:** When `storage.backend=postgres`,
+  `audit.postgres.enabled` defaults to `true` and `audit.jsonFile.enabled`
+  defaults to `false`, so no `volumeClaimTemplates` or `/data` mount are
+  created. Set `audit.jsonFile.enabled=true` only if you also want per-pod
+  local JSONL audit logs backed by a PVC.
+- **Disruption & placement resilience:** When `replicas > 1`, the chart
+  auto-enables a `PodDisruptionBudget` (`pdb.enabled: null`,
+  `pdb.minAvailable: 1`; set `pdb.maxUnavailable` to use `maxUnavailable`
+  instead) and applies `podAntiAffinity` on `kubernetes.io/hostname`
+  (`antiAffinity: soft` default; supports `soft`, `hard`, or `none`).
+- **Validation guards:** The chart rejects `replicas > 1` with `sqlite`,
+  `audit.postgres.enabled=true` with `sqlite`, missing Postgres Secret name or
+  key, and `storage.postgres.maxConnections < 2` (the invalidation listener
+  reserves 1 connection).
+
+### Auto-unseal with `http_kms`
+
+Create Secrets for the KMS bearer token (and optional CA cert or mTLS client
+certificate/key pair). Secrets are mounted read-only at mode `0440` and never
+rendered into `vault.toml`.
+
+```sh
+kubectl -n vault create secret generic tirocrypt-kms-token \
+  --from-literal=token="$KMS_BEARER_TOKEN"
+```
+
+Example `values-ha-http-kms.yaml`:
+
+```yaml
+tlsSecret: vault-tls
+replicas: 3
+antiAffinity: soft
+storage:
+  backend: postgres
+  postgres:
+    databaseUrlSecret:
+      name: tirocrypt-pg
+      key: database-url
+    maxConnections: 16
+seal:
+  type: http_kms
+  startupRetries: 3
+  startupRetryDelaySecs: 2
+  httpKms:
+    profile: generic # or transit
+    endpoint: https://kms.internal:8443
+    keyId: root-wrap-v2
+    previousKeyIds: ["root-wrap-v1"]
+    timeoutSecs: 10
+    tokenSecret:
+      name: tirocrypt-kms-token
+      key: token
+    # caCertSecret:
+    #   name: tirocrypt-kms-ca
+    #   key: ca.crt
+    # clientTlsSecret:
+    #   name: tirocrypt-kms-client-tls # standard kubernetes.io/tls Secret
+```
+
+```sh
+helm upgrade --install pilot deploy/helm/tirocrypt -n vault \
+  -f values-ha-http-kms.yaml --set-string image.digest="$ENGINE_DIGEST"
+```
+
+### Auto-unseal with `pkcs11_uds` (native sidecar)
+
+`seal.type: pkcs11_uds` runs `tirocrypt-pkcs11` as a **Kubernetes native
+sidecar** (`initContainers` with `restartPolicy: Always`) with a `startupProbe`
+checking `test -S /run/tirocrypt-pkcs11/sock/pkcs11.sock` before `tirocryptd`
+starts. This requires **Kubernetes ≥ 1.29** (the chart intentionally omits a
+`kubeVersion` constraint in `Chart.yaml` so default SQLite installs remain
+unrestricted).
+
+Requirements:
+
+- Set `seal.pkcs11.image.tag` or `seal.pkcs11.image.digest` explicitly (the
+  chart never defaults to `:latest`).
+- Set **exactly one** of `seal.pkcs11.slotId` (`0` is valid) or
+  `seal.pkcs11.tokenLabel`.
+- Provide the HSM User PIN via `seal.pkcs11.pinSecret` (mounted only into the
+  `pkcs11` sidecar container at mode `0440` and passed via `--pin-file`).
+- Mount your vendor PKCS#11 library (`.so`) and any HSM client config via
+  `seal.pkcs11.extraVolumes` / `seal.pkcs11.extraVolumeMounts`, and pass vendor
+  environment variables via `seal.pkcs11.extraEnv`. Set
+  `seal.pkcs11.tmpEmptyDir: true` if your vendor library needs a writable `/tmp`
+  under `readOnlyRootFilesystem: true`.
+- Both `vault` and `pkcs11` run as UID/GID `10001` with `fsGroup: 10001`,
+  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and
+  `capabilities.drop: ["ALL"]`, sharing an `emptyDir` at `/run/tirocrypt-pkcs11`
+  where `tirocrypt-pkcs11` creates `sock/` (`0700`) and `pkcs11.sock` (`0600`).
+
+Example `values-ha-pkcs11.yaml`:
+
+```yaml
+tlsSecret: vault-tls
+replicas: 3
+storage:
+  backend: postgres
+  postgres:
+    databaseUrlSecret:
+      name: tirocrypt-pg
+      key: database-url
+seal:
+  type: pkcs11_uds
+  pkcs11:
+    image:
+      repository: ghcr.io/beyondcommit/tirocrypt-pkcs11
+      digest: sha256:... # or tag: v0.1.0
+    libraryPath: /opt/hsm/lib/libpkcs11.so
+    slotId: 0 # or leave null and set tokenLabel
+    keyLabel: root-wrap-v2
+    previousKeyIds: ["root-wrap-v1"]
+    mechanism: aes-key-wrap-pad # or aes-gcm
+    pinSecret:
+      name: tirocrypt-hsm-pin
+      key: pin
+    tmpEmptyDir: true
+    extraEnv: []
+    extraVolumeMounts:
+      - name: hsm-lib
+        mountPath: /opt/hsm
+        readOnly: true
+    extraVolumes:
+      - name: hsm-lib
+        hostPath:
+          path: /opt/hsm
+```
+
+`previousKeyIds` is wired into both `vault.toml` (`previous_key_ids`) and
+repeatable `--previous-key-label` flags on the `pkcs11` sidecar for zero-downtime
+wrapping-key rotation. Keep retired wrapping key IDs in `previousKeyIds` until
+all retained backups referencing those key IDs have aged out.
+
+### Rolling upgrades & disaster recovery
+
+- **Rolling upgrades:** `checksum/config` hashes the full rendered `vault.toml`,
+  so configuration updates trigger deterministic `StatefulSet` rolling restarts.
+  With `replicas > 1`, the `PodDisruptionBudget` preserves quorum availability
+  during voluntary node drains. Auto-unseal replicas re-unseal automatically on
+  restart; Shamir replicas must be unsealed manually before readiness passes.
+- **Disaster recovery:** Back up the external cloud-managed PostgreSQL database
+  (automated snapshots / PITR or `pg_dump -Fc`) with authenticated encryption
+  and store Shamir recovery shares strictly out-of-band (never alongside backup
+  archives or decryption keys). See `docs/guide.md` for full backup/restore
+  procedures and verification checklists.
 
 ## Local macOS test with Minikube
 

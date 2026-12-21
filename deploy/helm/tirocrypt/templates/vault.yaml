@@ -1,28 +1,17 @@
-{{- $name := printf "%s-vault" .Release.Name -}}
-{{- $repo := required "Set image.repository to the engine image repository" .Values.image.repository -}}
-{{- $tag := default (printf "v%s" .Chart.AppVersion) .Values.image.tag -}}
-{{- $image := printf "%s:%s" $repo $tag -}}
-{{- if .Values.image.digest -}}
-{{- $image = printf "%s@%s" $repo .Values.image.digest -}}
-{{- end -}}
-{{- $config := printf "[server]\nrest_listen_addr = \"0.0.0.0:8200\"\ngrpc_listen_addr = \"0.0.0.0:8201\"\ntrusted_proxies = %s\nmetrics_enabled = false\n" (toJson .Values.trustedProxies) -}}
+{{- include "tirocrypt.validate" . -}}
+{{- $name := include "tirocrypt.fullname" . -}}
+{{- $image := include "tirocrypt.image" . -}}
+{{- $vaultToml := include "tirocrypt.vaultToml" . -}}
+{{- $needsDataVolume := eq (include "tirocrypt.needsDataVolume" .) "true" -}}
+{{- $replicas := int64 .Values.replicas -}}
+{{- $sealType := .Values.seal.type -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $name }}
 data:
   vault.toml: |
-    {{- $config | nindent 4 }}
-    [tls]
-    cert_path = "/tls/tls.crt"
-    key_path = "/tls/tls.key"
-    [storage]
-    backend = "sqlite"
-    database_url = "sqlite:///data/vault.db"
-    [audit.json_file]
-    enabled = true
-    fsync = true
-    path = "/data/audit.jsonl"
+    {{- $vaultToml | nindent 4 }}
 ---
 apiVersion: v1
 kind: Service
@@ -55,7 +44,7 @@ metadata:
   name: {{ $name }}
 spec:
   serviceName: {{ $name }}-ops
-  replicas: 1
+  replicas: {{ $replicas }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ $name }}
@@ -64,7 +53,7 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ $name }}
       annotations:
-        checksum/config: {{ $config | sha256sum }}
+        checksum/config: {{ $vaultToml | sha256sum }}
     spec:
       automountServiceAccountToken: false
       imagePullSecrets: {{ .Values.imagePullSecrets | toJson }}
@@ -74,10 +63,98 @@ spec:
         runAsGroup: 10001
         fsGroup: 10001
         seccompProfile: {type: RuntimeDefault}
+      {{- if and (gt $replicas 1) (ne .Values.antiAffinity "none") }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.antiAffinity "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/instance: {{ $name }}
+              topologyKey: kubernetes.io/hostname
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/instance: {{ $name }}
+                topologyKey: kubernetes.io/hostname
+          {{- end }}
+      {{- end }}
+      {{- if eq $sealType "pkcs11_uds" }}
+      {{- $p11 := .Values.seal.pkcs11 }}
+      initContainers:
+        - name: pkcs11
+          image: {{ include "tirocrypt.pkcs11Image" . | quote }}
+          restartPolicy: Always
+          args:
+            - "--socket"
+            - "/run/tirocrypt-pkcs11/sock/pkcs11.sock"
+            - "--library"
+            - {{ trim $p11.libraryPath | quote }}
+            {{- if eq (include "tirocrypt.hasSlotId" .) "true" }}
+            - "--slot-id"
+            - {{ include "tirocrypt.pkcs11SlotId" . | quote }}
+            {{- else }}
+            - "--token-label"
+            - {{ trim $p11.tokenLabel | quote }}
+            {{- end }}
+            - "--pin-file"
+            - "/run/tirocrypt-pkcs11-pin/pin"
+            - "--key-label"
+            - {{ trim $p11.keyLabel | quote }}
+            {{- range $prev := ($p11.previousKeyIds | default (list)) }}
+            - "--previous-key-label"
+            - {{ $prev | quote }}
+            {{- end }}
+            - "--mechanism"
+            - {{ $p11.mechanism | quote }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          startupProbe:
+            exec:
+              command: ["test", "-S", "/run/tirocrypt-pkcs11/sock/pkcs11.sock"]
+            periodSeconds: 1
+            failureThreshold: 60
+          {{- with $p11.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $p11.resources }}
+          resources: {{ toJson . }}
+          {{- end }}
+          volumeMounts:
+            - {name: pkcs11-sock, mountPath: /run/tirocrypt-pkcs11}
+            - {name: pkcs11-pin, mountPath: /run/tirocrypt-pkcs11-pin, readOnly: true}
+            {{- if $p11.tmpEmptyDir }}
+            - {name: pkcs11-tmp, mountPath: /tmp}
+            {{- end }}
+            {{- with $p11.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      {{- end }}
       containers:
         - name: vault
           image: {{ $image | quote }}
           args: ["--config", "/config/vault.toml"]
+          env:
+            - name: TIROCRYPT_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if eq .Values.storage.backend "postgres" }}
+            - name: TIROCRYPT_STORAGE_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ trim .Values.storage.postgres.databaseUrlSecret.name | quote }}
+                  key: {{ trim .Values.storage.postgres.databaseUrlSecret.key | quote }}
+            {{- end }}
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -91,9 +168,23 @@ spec:
             httpGet: {path: /v1/sys/health/ready, port: https, scheme: HTTPS}
           resources: {{ .Values.resources | toJson }}
           volumeMounts:
+            {{- if $needsDataVolume }}
             - {name: data, mountPath: /data}
+            {{- end }}
             - {name: tls, mountPath: /tls, readOnly: true}
             - {name: config, mountPath: /config, readOnly: true}
+            {{- if eq $sealType "http_kms" }}
+            {{- $http := .Values.seal.httpKms }}
+            - {name: kms-token, mountPath: /run/tirocrypt-kms-token, readOnly: true}
+            {{- if trim (default "" $http.caCertSecret.name) }}
+            - {name: kms-ca, mountPath: /run/tirocrypt-kms-ca, readOnly: true}
+            {{- end }}
+            {{- if trim (default "" $http.clientTlsSecret.name) }}
+            - {name: kms-client-tls, mountPath: /run/tirocrypt-kms-client-tls, readOnly: true}
+            {{- end }}
+            {{- else if eq $sealType "pkcs11_uds" }}
+            - {name: pkcs11-sock, mountPath: /run/tirocrypt-pkcs11}
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -102,6 +193,55 @@ spec:
           secret:
             secretName: {{ required "Set tlsSecret to an existing kubernetes.io/tls Secret" .Values.tlsSecret | quote }}
             defaultMode: 0440
+        {{- if eq $sealType "http_kms" }}
+        {{- $http := .Values.seal.httpKms }}
+        - name: kms-token
+          secret:
+            secretName: {{ trim $http.tokenSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ trim $http.tokenSecret.key | quote }}
+                path: token
+        {{- if trim (default "" $http.caCertSecret.name) }}
+        - name: kms-ca
+          secret:
+            secretName: {{ trim $http.caCertSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ trim $http.caCertSecret.key | quote }}
+                path: ca.crt
+        {{- end }}
+        {{- if trim (default "" $http.clientTlsSecret.name) }}
+        - name: kms-client-tls
+          secret:
+            secretName: {{ trim $http.clientTlsSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- end }}
+        {{- else if eq $sealType "pkcs11_uds" }}
+        {{- $p11 := .Values.seal.pkcs11 }}
+        - name: pkcs11-sock
+          emptyDir: {}
+        - name: pkcs11-pin
+          secret:
+            secretName: {{ trim $p11.pinSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ trim $p11.pinSecret.key | quote }}
+                path: pin
+        {{- if $p11.tmpEmptyDir }}
+        - name: pkcs11-tmp
+          emptyDir: {}
+        {{- end }}
+        {{- with $p11.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+  {{- if $needsDataVolume }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -113,3 +253,4 @@ spec:
         resources:
           requests:
             storage: {{ .Values.storage.size | quote }}
+  {{- end }}

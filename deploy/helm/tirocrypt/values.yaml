@@ -5,9 +5,81 @@ image:
 imagePullSecrets: []
 tlsSecret: ""
 trustedProxies: []
+replicas: 1
+# Pod anti-affinity across nodes (kubernetes.io/hostname) when replicas > 1: soft | hard | none
+antiAffinity: soft
+pdb:
+  # null auto-enables PodDisruptionBudget when replicas > 1
+  enabled: null
+  minAvailable: 1
+  # When set (non-null), maxUnavailable is used instead of minAvailable
+  maxUnavailable: null
 storage:
+  # Storage backend: sqlite | postgres
+  backend: sqlite
   size: 10Gi
   className: ""
+  # External cloud-managed PostgreSQL connection settings (HA/failover managed externally)
+  postgres:
+    databaseUrlSecret:
+      name: ""
+      key: "database-url"
+    maxConnections: 16
+audit:
+  postgres:
+    # null defaults to true when storage.backend=postgres, false when sqlite
+    enabled: null
+  jsonFile:
+    # null defaults to true when storage.backend=sqlite, false when postgres
+    enabled: null
+    path: "/data/audit.jsonl"
+    fsync: true
+  stdout:
+    enabled: false
+seal:
+  # Seal driver: shamir | http_kms | pkcs11_uds
+  type: shamir
+  startupRetries: 3
+  startupRetryDelaySecs: 2
+  httpKms:
+    # HTTP KMS profile: generic | transit
+    profile: generic
+    endpoint: ""
+    keyId: ""
+    previousKeyIds: []
+    mount: transit
+    vaultNamespace: ""
+    timeoutSecs: 10
+    tokenSecret:
+      name: ""
+      key: "token"
+    caCertSecret:
+      name: ""
+      key: "ca.crt"
+    clientTlsSecret:
+      name: ""
+  pkcs11:
+    image:
+      repository: ghcr.io/beyondcommit/tirocrypt-pkcs11
+      tag: ""
+      digest: ""
+    libraryPath: ""
+    # Set exactly one of slotId (0 is valid) or tokenLabel
+    slotId: null
+    tokenLabel: ""
+    keyLabel: ""
+    previousKeyIds: []
+    # Wrapping mechanism: aes-gcm | aes-key-wrap-pad
+    mechanism: aes-gcm
+    timeoutSecs: 10
+    pinSecret:
+      name: ""
+      key: "pin"
+    resources: {}
+    extraEnv: []
+    extraVolumeMounts: []
+    extraVolumes: []
+    tmpEmptyDir: false
 resources:
   requests: {cpu: 100m, memory: 128Mi}
   limits: {memory: 512Mi}
