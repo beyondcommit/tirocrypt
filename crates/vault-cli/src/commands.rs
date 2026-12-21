@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use vault_audit::verify::verify_jsonl_file;
 use vault_core::{Action, CipherAlgorithm, Effect, KeyState, PolicyRule, SubjectType};
@@ -343,6 +344,12 @@ pub enum PolicyCommand {
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
     },
+    /// Dry-run validate every policy in a declarative JSON plan file.
+    Plan {
+        /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Get a policy by name.
     Get { name: String },
     /// List policies in the namespace.
@@ -676,6 +683,45 @@ fn resolve_policy_rules(
     } else {
         Err("provide --rules-json, --rules-file, or (--pattern and --actions)".into())
     }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct PolicyPlanFile {
+    policies: Vec<PolicyPlanPolicy>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+struct PolicyPlanPolicy {
+    name: String,
+    rules: Vec<PolicyRule>,
+}
+
+fn parse_policy_plan_str(raw: &str) -> Result<Vec<PolicyPlanPolicy>, String> {
+    let parsed: PolicyPlanFile =
+        serde_json::from_str(raw).map_err(|e| format!("invalid policy plan JSON: {e}"))?;
+    if parsed.policies.is_empty() {
+        return Err("policy plan must contain at least one policy".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    for policy in &parsed.policies {
+        if policy.name.trim().is_empty() {
+            return Err("policy plan policy name must not be empty".into());
+        }
+        if !names.insert(policy.name.as_str()) {
+            return Err(format!(
+                "policy plan contains duplicate policy name '{}'",
+                policy.name
+            ));
+        }
+    }
+    Ok(parsed.policies)
+}
+
+fn read_policy_plan_file(path: &PathBuf) -> Result<Vec<PolicyPlanPolicy>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read policy plan '{}': {e}", path.display()))?;
+    parse_policy_plan_str(&raw)
+        .map_err(|e| format!("invalid policy plan '{}': {e}", path.display()))
 }
 
 fn pagination_query(offset: Option<u64>, limit: Option<u64>) -> Vec<(String, String)> {
@@ -1242,6 +1288,27 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
+            PolicyCommand::Plan { file } => {
+                let policies = read_policy_plan_file(&file)?;
+                let mut results = Vec::with_capacity(policies.len());
+                for policy in policies {
+                    let res = client
+                        .post_json(
+                            &format!("/v1/namespaces/{namespace}/policies/validate"),
+                            &json!({ "name": policy.name, "rules": policy.rules }),
+                            true,
+                        )
+                        .await
+                        .map_err(|e| format!("policy '{}' failed validation: {e}", policy.name))?;
+                    results.push(res);
+                }
+                print_json(&json!({
+                    "namespace": namespace,
+                    "valid": true,
+                    "policy_count": results.len(),
+                    "policies": results,
+                }))
+            }
             PolicyCommand::Update {
                 name,
                 rules_json,
@@ -1609,6 +1676,45 @@ mod tests {
             Some("dGVuYW50".into())
         );
         assert!(resolve_aad_b64(Some("a".into()), Some("b".into())).is_err());
+    }
+
+    #[test]
+    fn policy_plan_parses_valid_document_and_rejects_duplicates_and_empty() {
+        let policies = parse_policy_plan_str(
+            r#"{
+                "policies": [{
+                    "name": "app",
+                    "rules": [{
+                        "effect": "Allow",
+                        "key_spec_pattern": "app-*",
+                        "actions": ["Encrypt"]
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].name, "app");
+        assert_eq!(policies[0].rules[0].actions, vec![Action::Encrypt]);
+
+        assert!(parse_policy_plan_str(r#"{ "policies": [] }"#)
+            .unwrap_err()
+            .contains("at least one policy"));
+        assert!(parse_policy_plan_str(
+            r#"{
+                "policies": [
+                    {"name": "app", "rules": []},
+                    {"name": "app", "rules": []}
+                ]
+            }"#,
+        )
+        .unwrap_err()
+        .contains("duplicate policy name 'app'"));
+        assert!(parse_policy_plan_str(
+            r#"{ "policies": [{"name": " ", "rules": []}] }"#,
+        )
+        .unwrap_err()
+        .contains("must not be empty"));
     }
 
     #[test]
