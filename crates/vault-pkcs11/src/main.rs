@@ -353,12 +353,17 @@ mod server {
         struct TempDir(PathBuf);
         impl TempDir {
             fn new(mode: u32) -> Self {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
                 let p = std::env::temp_dir().join(format!(
-                    "tc-p11-srv-{}",
+                    "tc-p11-srv-{}-{}-{}",
+                    std::process::id(),
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap()
-                        .as_nanos()
+                        .as_nanos(),
+                    seq
                 ));
                 fs::create_dir(&p).unwrap();
                 fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();

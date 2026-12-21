@@ -243,7 +243,9 @@ Use your cloud provider's **encrypted automated snapshots and point-in-time reco
 umask 077
 STAGE="$(mktemp -d)"
 
-# 1. Logical custom-format dump (use a dedicated read/backup role)
+# 1. Logical custom-format dump (use a dedicated read/backup role).
+#    pg_dump/pg_restore must match the server major version (16):
+#    a newer pg_dump emits SET transaction_timeout, which PG16 rejects.
 pg_dump -Fc -f "$STAGE/tirocrypt.dump" "$DATABASE_URL"
 
 # 2. Wrap with authenticated encryption (never store plaintext dumps or rely on unauthenticated enc alone)
