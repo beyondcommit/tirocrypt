@@ -96,6 +96,47 @@ impl std::error::Error for SdkError {}
 
 pub type Result<T> = std::result::Result<T, SdkError>;
 
+/// Transform method for the unified SDK transform interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformMethod {
+    /// Remote reversible encryption under a vault key.
+    Encrypt,
+    /// Local irreversible full redaction.
+    Redact,
+    /// Local irreversible partial masking revealing a trailing suffix.
+    MaskLast(usize),
+    /// Local irreversible scoped HMAC pseudonymization. A dedicated
+    /// pseudonym key must be supplied separately to `Client::transform`.
+    Pseudonymize { context: String },
+}
+
+impl TransformMethod {
+    pub fn reversible(&self) -> bool {
+        matches!(self, Self::Encrypt)
+    }
+}
+
+/// Method-specific output from `Client::transform`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformOutput {
+    Ciphertext { value: String, key_version: u32 },
+    Masked(String),
+    Pseudonym(String),
+}
+
+impl TransformOutput {
+    pub fn reversible(&self) -> bool {
+        matches!(self, Self::Ciphertext { .. })
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Ciphertext { value, .. } => value,
+            Self::Masked(value) | Self::Pseudonym(value) => value,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientConfig {
     pub base_url: String,
@@ -289,6 +330,51 @@ impl Client {
         STANDARD
             .decode(r.plaintext.as_bytes())
             .map_err(|e| SdkError::InvalidInput(e.to_string()))
+    }
+
+    /// Apply one transform method through the unified interface.
+    /// Encryption is remote and reversible; masking, redaction and
+    /// pseudonymization are local and irreversible.
+    pub async fn transform(
+        &self,
+        namespace: &str,
+        key: &str,
+        plaintext: &[u8],
+        aad: &[u8],
+        method: &TransformMethod,
+        pseudonym_key: Option<&[u8]>,
+    ) -> Result<TransformOutput> {
+        match method {
+            TransformMethod::Encrypt => {
+                let (value, key_version) = self.encrypt(namespace, key, plaintext, aad).await?;
+                Ok(TransformOutput::Ciphertext { value, key_version })
+            }
+            TransformMethod::Redact => {
+                let text = std::str::from_utf8(plaintext).map_err(|_| {
+                    SdkError::InvalidInput("masking transforms require UTF-8 plaintext".into())
+                })?;
+                Ok(TransformOutput::Masked(redact(text).to_string()))
+            }
+            TransformMethod::MaskLast(visible) => {
+                let text = std::str::from_utf8(plaintext).map_err(|_| {
+                    SdkError::InvalidInput("masking transforms require UTF-8 plaintext".into())
+                })?;
+                Ok(TransformOutput::Masked(mask_last(text, *visible)))
+            }
+            TransformMethod::Pseudonymize { context } => {
+                let key = pseudonym_key.ok_or_else(|| {
+                    SdkError::InvalidInput(
+                        "pseudonymize transform requires a dedicated pseudonym key".into(),
+                    )
+                })?;
+                let text = std::str::from_utf8(plaintext).map_err(|_| {
+                    SdkError::InvalidInput("masking transforms require UTF-8 plaintext".into())
+                })?;
+                Ok(TransformOutput::Pseudonym(pseudonymize(
+                    key, context, text,
+                )?))
+            }
+        }
     }
 
     /// Fetch (or reuse) a data key for local envelope encryption.
