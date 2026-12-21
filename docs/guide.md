@@ -240,15 +240,18 @@ TiroCrypt runs **active-active** as stateless application replicas against a sha
 Use your cloud provider's **encrypted automated snapshots and point-in-time recovery (PITR)** as the primary recovery mechanism. Supplement PITR with periodic **logical exports** stored off-site in encrypted object storage:
 
 ```sh
+umask 077
+STAGE="$(mktemp -d)"
+
 # 1. Logical custom-format dump (use a dedicated read/backup role)
-pg_dump -Fc -f /tmp/tirocrypt.dump "$DATABASE_URL"
+pg_dump -Fc -f "$STAGE/tirocrypt.dump" "$DATABASE_URL"
 
 # 2. Wrap with authenticated encryption (never store plaintext dumps or rely on unauthenticated enc alone)
-# Example using Encrypt-then-MAC helpers in scripts/check-ha-backup.py, age, or KMS envelope encryption.
+# Example using Encrypt-then-MAC (demonstrated in scripts/check-ha-backup.py, a test harness — not an operator CLI), age, or KMS envelope encryption.
 # Always delete the plaintext dump immediately after encryption succeeds.
 
 # 3. Restore into a fresh, isolated PostgreSQL database
-pg_restore --no-owner --no-privileges -d "$RESTORE_DATABASE_URL" /tmp/tirocrypt-restored.dump
+pg_restore --no-owner --no-privileges -d "$RESTORE_DATABASE_URL" "$STAGE/tirocrypt-restored.dump"
 ```
 
 For Kubernetes deployments using [deploy/helm/tirocrypt](../deploy/helm/tirocrypt/README.md), set `storage.backend: postgres` and `replicas >= 2` against your managed Postgres endpoint (`TIROCRYPT_STORAGE_DATABASE_URL` via Secret, `TIROCRYPT_NODE_ID` automatically set to the StatefulSet pod name, `audit.postgres.enabled: true`, `audit.jsonFile.enabled: false`).
@@ -258,16 +261,19 @@ For Kubernetes deployments using [deploy/helm/tirocrypt](../deploy/helm/tirocryp
 For single-node SQLite deployments, **never `cp` a live WAL-mode database file** while `tirocryptd` is running — copying without a consistent snapshot can omit `-wal` frames and corrupt the backup. Take an online consistent snapshot instead:
 
 ```sh
-# Consistent online snapshot while tirocryptd keeps serving traffic
-sqlite3 /data/vault.db "VACUUM INTO '/tmp/vault-backup.db';"
-# Alternative:
-# sqlite3 /data/vault.db ".backup '/tmp/vault-backup.db'"
+umask 077
+STAGE="$(mktemp -d)"
 
-# Drain/reopen audit.jsonl on Unix if rotating, then include audit.jsonl in the encrypted archive
-cp /data/audit.jsonl /tmp/audit-backup.jsonl
+# Consistent online snapshot while tirocryptd keeps serving traffic
+sqlite3 /data/vault.db "VACUUM INTO '$STAGE/vault-backup.db';"
+# Alternative:
+# sqlite3 /data/vault.db ".backup '$STAGE/vault-backup.db'"
+
+# Rotate audit.jsonl atomically and reopen on SIGHUP so no partial line is torn
+mv /data/audit.jsonl "$STAGE/audit-backup.jsonl" && kill -HUP "$TIROCRYPT_PID"
 ```
 
-Bundle `/tmp/vault-backup.db` and `/tmp/audit-backup.jsonl`, wrap the bundle in authenticated encryption, and delete the unencrypted staging copies.
+Sending `SIGHUP` makes `tirocryptd` recreate the audit log immediately. Bundle `"$STAGE/vault-backup.db"` and `"$STAGE/audit-backup.jsonl"`, wrap the bundle in authenticated encryption, and delete `"$STAGE"` (including all unencrypted staging copies).
 
 ### Authenticated Encryption, Shamir Shares & Wrap-Key Retention
 
