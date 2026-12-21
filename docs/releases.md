@@ -16,6 +16,13 @@ archives, SPDX files and Helm package. GitHub attestations associate build
 provenance with the archives and image digests and SBOMs with the Linux archives.
 Scorecard runs separately on main and weekly.
 
+Note: GitHub artifact attestations require a plan that offers them for
+private repositories. On plans without that feature the attestation steps
+are best-effort (`continue-on-error`) and the release still ships cosign
+signatures plus BuildKit SBOM/provenance attached to the GHCR images. The
+`gh attestation verify` commands below only succeed where attestations
+were persisted.
+
 ## Verify a downloaded release
 
 Set `TAG` to the reviewed release tag. Use an empty directory. These commands
