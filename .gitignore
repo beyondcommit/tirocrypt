@@ -4,3 +4,5 @@
 *.db-shm
 .env
 .superpowers/
+
+__pycache__/
