@@ -239,7 +239,11 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client-16
-          pg_dump --version | grep -q "(PostgreSQL) 16" && pg_restore --version | grep -q "(PostgreSQL) 16"
+          # The pg_wrapper on the runner may resolve to a newer preinstalled
+          # client; force the versioned PG16 binaries for later steps.
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version | grep -q "(PostgreSQL) 16"
+          /usr/lib/postgresql/16/bin/pg_restore --version | grep -q "(PostgreSQL) 16"
 
       - name: Build daemon and CLI
         run: cargo build --locked -p vault-server -p vault-cli --bins
