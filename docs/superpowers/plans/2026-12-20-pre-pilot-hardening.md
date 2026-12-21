@@ -50,7 +50,7 @@ vault decrypt audit event. The vault stayed running throughout the test.
 See the [reproduction instructions](../../../deploy/helm/tirocrypt/README.md).
 
 - [x] Next milestone — PKCS#11 auto-unseal with SoftHSM, an HTTP/KMS seal wrapper and Shamir recovery (`c9d9403`).
-- [ ] Validate encrypted backup restoration, vault/node loss and high availability.
+- [ ] Validate encrypted backup restoration, vault/node loss and high availability (3-node Postgres HA/DR and SQLite encrypted backup/restore verified via `scripts/check-ha-backup.py`; live Minikube KMS v2 `--vault-loss` scripted in `scripts/check-kms-etcd.py` and pending local Minikube run).
 - [ ] Obtain independent FF1 review before production use.
 - [ ] Exercise a tagged release end to end and verify signed artifacts, provenance and SBOMs. Confirm repository protections and private vulnerability reporting before public launch.
 - [ ] Build Rust, Go, TypeScript and Python SDKs with local DEK caching and a Vault/OpenBao Transit compatibility layer.

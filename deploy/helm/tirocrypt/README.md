@@ -129,7 +129,8 @@ Requirements:
 
 - Set `seal.pkcs11.image.tag` or `seal.pkcs11.image.digest` explicitly (the
   chart never defaults to `:latest`).
-- Set **exactly one** of `seal.pkcs11.slotId` (`0` is valid) or
+- Set **exactly one** of `seal.pkcs11.slotId` (`0` is valid; quote values
+  greater than `2^53` as strings to avoid YAML float precision loss) or
   `seal.pkcs11.tokenLabel`.
 - Provide the HSM User PIN via `seal.pkcs11.pinSecret` (mounted only into the
   `pkcs11` sidecar container at mode `0440` and passed via `--pin-file`).
@@ -189,14 +190,20 @@ all retained backups referencing those key IDs have aged out.
 
 - **Rolling upgrades:** `checksum/config` hashes the full rendered `vault.toml`,
   so configuration updates trigger deterministic `StatefulSet` rolling restarts.
-  With `replicas > 1`, the `PodDisruptionBudget` preserves quorum availability
-  during voluntary node drains. Auto-unseal replicas re-unseal automatically on
-  restart; Shamir replicas must be unsealed manually before readiness passes.
+  With `replicas > 1`, the `PodDisruptionBudget` preserves minimum availability
+  (1 pod by default) during voluntary node drains. Note that setting
+  `pdb.enabled: true` with `replicas: 1` and `minAvailable: 1` prevents
+  voluntary drains until you lower `minAvailable`, set `maxUnavailable`, or
+  disable the PDB. Auto-unseal replicas re-unseal automatically on restart;
+  Shamir replicas must be unsealed manually before readiness passes.
 - **Disaster recovery:** Back up the external cloud-managed PostgreSQL database
   (automated snapshots / PITR or `pg_dump -Fc`) with authenticated encryption
   and store Shamir recovery shares strictly out-of-band (never alongside backup
-  archives or decryption keys). See `docs/guide.md` for full backup/restore
-  procedures and verification checklists.
+  archives or decryption keys). Three-node PostgreSQL HA/DR and SQLite online
+  encrypted backup/restore are verified live by `scripts/check-ha-backup.py`;
+  live Minikube KMS v2 vault-loss recovery (`scripts/check-kms-etcd.py --vault-loss`)
+  requires `minikube` and `kubectl` on the operator's host. See `docs/guide.md`
+  for full backup/restore procedures and verification checklists.
 
 ## Local macOS test with Minikube
 
@@ -272,8 +279,11 @@ For an isolated fresh cluster the provider entry under
 
 This fragment alone cannot migrate existing data. Follow the
 [Kubernetes encryption configuration guide](https://kubernetes.io/docs/tasks/administer-cluster/kms-provider/)
-for reader ordering, migration and verification. Encrypted backup recovery
-and high availability still need validation before rollout.
+for reader ordering, migration and verification. Three-node PostgreSQL HA/DR
+and SQLite encrypted backup/restore are verified via
+`scripts/check-ha-backup.py`; live Minikube KMS v2 vault-loss recovery is
+scripted via `scripts/check-kms-etcd.py --vault-loss` and requires running with
+`minikube` and `kubectl` on the operator's host before rollout.
 
 ### End-to-end Secret encryption on Minikube
 
@@ -300,8 +310,29 @@ objects written before the test. It then performs four checks.
 4. Read the Secret through Kubernetes, compare every byte and check
    for a fresh vault decrypt audit event.
 
-The in-memory vault, one-share initialization and node-local credentials
-are disposable test fixtures. This test covers API server restarts while
-the vault remains available. It does not test loss of the vault or node.
+The default mode uses an in-memory vault, one-share initialization and
+node-local credentials to cover API server restarts while the vault remains
+available. It does not test loss of the vault or node.
+
+To test total backing-vault, database, and audit-log loss with encrypted backup
+restoration on the disposable node (requires `sqlite3` or `python3` inside the
+Minikube node for online `VACUUM INTO`):
+
+```sh
+python3 scripts/check-kms-etcd.py --vault-loss
+```
+
+In `--vault-loss` mode the test runs the backing vault on SQLite with Shamir
+2-of-3 and an fsynced JSONL audit log, verifies the encrypted Secret in etcd,
+captures an online `VACUUM INTO` snapshot plus a `SIGHUP`-rotated audit
+snapshot, wraps them in an authenticated `TCBK1` Encrypt-then-MAC archive
+(checking for absent plaintext markers and rejecting single-byte tampering),
+destroys `tirocryptd`, the database, and the audit log, replaces
+`kube-apiserver` to drop its seed cache, confirms cold Secret reads fail,
+restores and unseals with 2-of-3 shares, and verifies exact Secret recovery,
+a fresh `data.decrypt` audit event, and `tirocrypt-cli audit verify` chain
+integrity. It still runs on a single disposable node and does not test loss of
+the Kubernetes node or etcd itself.
+
 If interrupted during cleanup, use the printed random profile name with
 `minikube delete -p PROFILE` after verifying the name.
