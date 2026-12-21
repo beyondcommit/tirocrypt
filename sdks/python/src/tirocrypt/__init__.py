@@ -15,7 +15,34 @@ from dataclasses import dataclass, field
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:"
+PSEUDONYM_PREFIX = "tcpseudo:v1:"
 _DOMAIN = b"tirocrypt-sdk:v1"
+_PSEUDONYM_DOMAIN = b"tirocrypt-pseudonym:v1"
+
+
+def redact(_value: str) -> str:
+    return "***"
+
+
+def mask_last(value: str, visible: int) -> str:
+    count = max(0, int(visible))
+    if len(value) <= count:
+        return "*" * len(value)
+    return "*" * (len(value) - count) + value[len(value) - count:] if count else "*" * len(value)
+
+
+def pseudonymize(key: bytes, context: str, value: str) -> str:
+    """Scoped deterministic HMAC-SHA256 pseudonym with a dedicated key."""
+    import hashlib
+    import hmac
+
+    if len(key) < 32:
+        raise ValueError("pseudonym key must be at least 32 bytes")
+    if not context.strip():
+        raise ValueError("pseudonym context must not be empty")
+    msg = _PSEUDONYM_DOMAIN + b"\x00" + context.encode() + b"\x00" + value.encode()
+    mac = hmac.new(key, msg, hashlib.sha256).digest()
+    return PSEUDONYM_PREFIX + _b64url(mac)
 
 
 def _b64(b: bytes) -> str:

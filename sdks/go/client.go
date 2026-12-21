@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -20,6 +22,42 @@ import (
 )
 
 const LocalEnvelopePrefix = "tcsdk:v1:"
+const PseudonymPrefix = "tcpseudo:v1:"
+
+var pseudonymDomain = []byte("tirocrypt-pseudonym:v1")
+
+// Redact fully hides a value for display or logging.
+func Redact(_ string) string { return "***" }
+
+// MaskLast reveals only the last visible runes; shorter values are fully masked.
+func MaskLast(value string, visible int) string {
+	runes := []rune(value)
+	if visible < 0 {
+		visible = 0
+	}
+	if len(runes) <= visible {
+		return strings.Repeat("*", len(runes))
+	}
+	return strings.Repeat("*", len(runes)-visible) + string(runes[len(runes)-visible:])
+}
+
+// Pseudonymize returns a scoped, deterministic HMAC-SHA256 pseudonym using
+// a dedicated key separate from encryption keys.
+func Pseudonymize(key []byte, context, value string) (string, error) {
+	if len(key) < 32 {
+		return "", fmt.Errorf("pseudonym key must be at least 32 bytes")
+	}
+	if strings.TrimSpace(context) == "" {
+		return "", fmt.Errorf("pseudonym context must not be empty")
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(pseudonymDomain)
+	mac.Write([]byte{0})
+	mac.Write([]byte(context))
+	mac.Write([]byte{0})
+	mac.Write([]byte(value))
+	return PseudonymPrefix + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
 
 var localAADDomain = []byte("tirocrypt-sdk:v1")
 

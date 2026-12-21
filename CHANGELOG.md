@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added masking and scoped HMAC pseudonymization helpers to the Go, TypeScript, and Python SDKs, matching the Rust SDK test vector.
+
 - Added Rust SDK redaction, partial masking, and scoped HMAC pseudonymization helpers.
 
 - Added `tirocrypt-cli audit report` for formal access-review aggregation over queryable audit sinks.

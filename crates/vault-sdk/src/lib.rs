@@ -510,6 +510,10 @@ mod tests {
 
         let key = [3u8; 32];
         let first = pseudonymize(&key, "customer.email", "a@example.com").unwrap();
+        assert_eq!(
+            first, "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU",
+            "shared cross-SDK pseudonym vector"
+        );
         assert!(first.starts_with(PSEUDONYM_PREFIX));
         assert_eq!(
             first,

@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, openLocal, sealLocal } from "./index.ts";
+import { Client, LOCAL_ENVELOPE_PREFIX, maskLast, openLocal, pseudonymize, redact, sealLocal } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -16,6 +16,18 @@ test("seal/open round-trip and AAD binding", async () => {
   await assert.rejects(() => openLocal(dek, "ns", "other", sealed, new TextEncoder().encode("ctx")));
   await assert.rejects(() => openLocal(dek, "ns", "k", sealed, new TextEncoder().encode("wrong")));
   await assert.rejects(() => openLocal(new Uint8Array(32).fill(9), "ns", "k", sealed, new TextEncoder().encode("ctx")));
+});
+
+test("masking and shared pseudonym vector", async () => {
+  assert.equal(redact("secret"), "***");
+  assert.equal(maskLast("4111111111111111", 4), "************1111");
+  assert.equal(maskLast("abc", 4), "***");
+  const key = new Uint8Array(32).fill(3);
+  assert.equal(
+    await pseudonymize(key, "customer.email", "a@example.com"),
+    "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU",
+  );
+  await assert.rejects(() => pseudonymize(new Uint8Array(31), "ctx", "value"), /32 bytes/);
 });
 
 test("cache expiry and eviction", () => {

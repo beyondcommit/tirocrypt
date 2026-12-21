@@ -44,6 +44,29 @@ func TestSealOpenRoundTripAndAADBinding(t *testing.T) {
 	}
 }
 
+func TestMaskingAndPseudonymVector(t *testing.T) {
+	if Redact("secret") != "***" || MaskLast("4111111111111111", 4) != "************1111" {
+		t.Fatal("masking mismatch")
+	}
+	if MaskLast("abc", 4) != "***" || MaskLast("ab", 0) != "**" {
+		t.Fatal("short masking mismatch")
+	}
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	got, err := Pseudonymize(key, "customer.email", "a@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU" {
+		t.Fatalf("vector mismatch: %s", got)
+	}
+	if _, err := Pseudonymize(make([]byte, 31), "ctx", "value"); err == nil {
+		t.Fatal("short key must fail")
+	}
+}
+
 func TestCacheExpiryAndEviction(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1", DEKCacheMaxItems: 1})
 	c.cachePut("a", cachedDEK{plaintext: make([]byte, 32), wrapped: "w-a", expiresAt: time.Now().Add(time.Minute)})

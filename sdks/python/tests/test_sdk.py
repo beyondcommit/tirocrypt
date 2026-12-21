@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, _CachedDek, open_local, seal_local  # noqa: E402
+from tirocrypt import Client, _CachedDek, mask_last, open_local, pseudonymize, redact, seal_local  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -28,6 +28,18 @@ class EnvelopeTests(unittest.TestCase):
             open_local(dek, "ns", "k", sealed, b"wrong")
         with self.assertRaises(Exception):
             open_local(bytes([9]) * 32, "ns", "k", sealed, b"ctx")
+
+    def test_masking_and_shared_pseudonym_vector(self):
+        self.assertEqual(redact("secret"), "***")
+        self.assertEqual(mask_last("4111111111111111", 4), "************1111")
+        self.assertEqual(mask_last("abc", 4), "***")
+        self.assertEqual(mask_last("ab", 0), "**")
+        self.assertEqual(
+            pseudonymize(bytes([3]) * 32, "customer.email", "a@example.com"),
+            "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU",
+        )
+        with self.assertRaises(ValueError):
+            pseudonymize(bytes([3]) * 31, "ctx", "value")
 
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)

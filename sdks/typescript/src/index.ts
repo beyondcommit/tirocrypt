@@ -2,7 +2,33 @@
  * encryption with a TTL-bounded DEK cache. Byte-compatible with tcsdk:v1:. */
 
 export const LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:";
+export const PSEUDONYM_PREFIX = "tcpseudo:v1:";
 const DOMAIN = new TextEncoder().encode("tirocrypt-sdk:v1");
+const PSEUDONYM_DOMAIN = new TextEncoder().encode("tirocrypt-pseudonym:v1");
+
+export function redact(_value: string): string {
+  return "***";
+}
+
+export function maskLast(value: string, visible: number): string {
+  const chars = Array.from(value);
+  const count = Math.max(0, Math.floor(visible));
+  if (chars.length <= count) return "*".repeat(chars.length);
+  return "*".repeat(chars.length - count) + chars.slice(chars.length - count).join("");
+}
+
+export async function pseudonymize(key: Uint8Array, context: string, value: string): Promise<string> {
+  if (key.length < 32) throw new Error("pseudonym key must be at least 32 bytes");
+  if (!context.trim()) throw new Error("pseudonym context must not be empty");
+  const cryptoKey = await crypto.subtle.importKey("raw", key as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const enc = new TextEncoder();
+  const parts = [PSEUDONYM_DOMAIN, Uint8Array.of(0), enc.encode(context), Uint8Array.of(0), enc.encode(value)];
+  const msg = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) { msg.set(p, off); off += p.length; }
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, msg as BufferSource));
+  return `${PSEUDONYM_PREFIX}${b64url(mac)}`;
+}
 
 export interface ClientConfig {
   baseUrl: string;
