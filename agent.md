@@ -1,5 +1,10 @@
 # Working on TiroCrypt
 
+[ROADMAP.md](ROADMAP.md) is the base for all features: sequence work by its
+dependency gates, keep its checkboxes and gate statuses current with every
+change, and do not represent gated items (FF1/IP-001, ML-KEM) as cleared
+until their recorded approvals land.
+
 TiroCrypt is a Rust key management service with a React and TypeScript admin
 Portal. Older plans use Strongbox and `strongbox-*`. The ten workspace
 crates now live under `crates/vault-*`. Start with the [hardening progress
