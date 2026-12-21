@@ -28,4 +28,4 @@ Review schema and error changes manually against REST types.
 
 Include regression tests and describe migration and rollback implications.
 Keep unsafe code forbidden, preserve crate boundaries and justify any new
-dependency before changing the allowlist. Contributions use the repository MIT license.
+dependency before changing the allowlist. Contributions use the repository Apache 2.0 license.

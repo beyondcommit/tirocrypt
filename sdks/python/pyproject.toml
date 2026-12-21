@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "tirocrypt"
 version = "0.1.0"
 description = "Python SDK for TiroCrypt: remote crypto plus local envelope encryption with DEK caching"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]
 

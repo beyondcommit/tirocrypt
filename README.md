@@ -31,4 +31,4 @@ Look for `"status":"ready"`. Development mode uses plaintext on loopback and dis
 - [REST API](docs/openapi.yaml) · [gRPC API](proto/vault/v1/vault.proto)
 - [Kubernetes deployment](deploy/helm/tirocrypt/README.md) · [Verify a release](docs/releases.md)
 
-[Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [MIT license](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Apache 2.0 license](LICENSE)

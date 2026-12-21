@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Relicensed the project from MIT to Apache License 2.0 (`LICENSE`, workspace `license = "Apache-2.0"`, SDK package metadata).
+
 - Added Rust SDK (`crates/vault-sdk`) with remote encrypt/decrypt, local `tcsdk:v1:` envelope encryption, and a TTL-bounded zeroizing DEK cache; design in `docs/superpowers/specs/2026-12-20-sdk-transit-design.md`.
 - Added Go, TypeScript, and Python SDKs (`sdks/`) with the same envelope format and DEK caching, plus a Vault/OpenBao Transit compatibility layer (`/v1/transit/*`, `[transit_compat]` config).
 - Added `tirocrypt-cli audit bundle` evidence bundles and `scripts/check-benchmarks.py` throughput harness.

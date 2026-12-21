@@ -66,7 +66,7 @@ See the [reproduction instructions](../../../deploy/helm/tirocrypt/README.md).
 
 ## Global Constraints
 
-- **License:** MIT (`LICENSE` file at repo root + `license = "MIT"` in `Cargo.toml`).
+- **License:** Apache-2.0 (`LICENSE` file at repo root + `license = "Apache-2.0"` in `Cargo.toml`). Relicensed from MIT on 2026-12-21; historical task text below retains the original MIT wording.
 - **ZERO new external Cargo crates:** Do NOT add any new crate to `[workspace.dependencies]` or any crate's `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`. Only enable `features = ["zeroize"]` on existing `aes-gcm = "0.10"` and `chacha20poly1305 = "0.10"` in root `Cargo.toml`.
 - **`#![forbid(unsafe_code)]`** stays enforced across every crate in the workspace.
 - **Strict crate boundaries:** `strongbox-core` has zero crypto/DB/HTTP/gRPC deps; `strongbox-crypto` has zero async runtime/DB/network deps; `strongbox-service` has zero `sqlx`/`axum`/`tonic` deps.
