@@ -237,7 +237,7 @@ flowchart TD
 **Status (2026-12-21):** Not implemented. Masking, tokenization and structured transforms are future work; no G5 item is checked.
 
 - [ ] TRN-001: Unified policy-driven transform interface with method-specific output types and explicit reversibility semantics.
-- [ ] TRN-002: Static and dynamic masking, partial masking, redaction and scoped HMAC-based pseudonymization; separate keys from encryption.
+- [ ] TRN-002 (partial — Rust SDK ships redaction, partial masking, and scoped HMAC pseudonymization with a dedicated >=32-byte key; policy-driven server transforms and other SDKs do not): Static and dynamic masking, partial masking, redaction and scoped HMAC-based pseudonymization; separate keys from encryption.
 - [ ] TRN-003: Vaultless format-preserving protection using approved FF1 where G3 has passed; do not equate every format-preserving token with FPE.
 - [ ] TOK-001: Random vaulted tokenization using an approved CSPRNG, unique token constraints, authenticated encrypted mappings and separate access controls.
 - [ ] TOK-002: Consistent versus random token policies, collision handling, token versioning, expiry, controlled detokenization and tenant isolation.

@@ -442,12 +442,17 @@ mod tests {
         struct TempSocketDir(PathBuf);
         impl TempSocketDir {
             fn new(mode: u32) -> Self {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
                 let dir = std::env::temp_dir().join(format!(
-                    "tc-p11-{}",
+                    "tc-p11-{}-{}-{}",
+                    std::process::id(),
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
-                        .as_nanos()
+                        .as_nanos(),
+                    seq
                 ));
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();

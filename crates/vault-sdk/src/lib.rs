@@ -19,7 +19,60 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub const LOCAL_ENVELOPE_PREFIX: &str = "tcsdk:v1:";
+pub const PSEUDONYM_PREFIX: &str = "tcpseudo:v1:";
 const LOCAL_AAD_DOMAIN: &[u8] = b"tirocrypt-sdk:v1";
+const PSEUDONYM_DOMAIN: &[u8] = b"tirocrypt-pseudonym:v1";
+
+/// Fully redact a value for display or logging.
+pub fn redact(_value: &str) -> &'static str {
+    "***"
+}
+
+/// Length-preserving partial mask that reveals only the last `visible`
+/// characters. Values no longer than `visible` are fully masked, so the
+/// suffix is never revealed for short secrets.
+pub fn mask_last(value: &str, visible: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= visible {
+        return "*".repeat(chars.len());
+    }
+    let masked = chars.len() - visible;
+    let mut out = "*".repeat(masked);
+    out.extend(&chars[masked..]);
+    out
+}
+
+/// Scoped HMAC-SHA256 pseudonymization with a dedicated key that is
+/// separate from any encryption key. The same key, context and value
+/// always produce the same pseudonym; changing any of them changes it.
+/// This is one-way: the original value cannot be recovered from the
+/// pseudonym.
+pub fn pseudonymize(key: &[u8], context: &str, value: &str) -> Result<String> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    if key.len() < 32 {
+        return Err(SdkError::InvalidInput(
+            "pseudonym key must be at least 32 bytes".into(),
+        ));
+    }
+    if context.trim().is_empty() {
+        return Err(SdkError::InvalidInput(
+            "pseudonym context must not be empty".into(),
+        ));
+    }
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .map_err(|e| SdkError::Crypto(e.to_string()))?;
+    mac.update(PSEUDONYM_DOMAIN);
+    mac.update(b"\0");
+    mac.update(context.as_bytes());
+    mac.update(b"\0");
+    mac.update(value.as_bytes());
+    Ok(format!(
+        "{PSEUDONYM_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
+}
 
 #[derive(Debug)]
 pub enum SdkError {
@@ -445,6 +498,36 @@ mod tests {
         assert!(open_local(&dek, "ns", "other", &sealed, b"ctx").is_err());
         assert!(open_local(&dek, "ns", "k", &sealed, b"wrong").is_err());
         assert!(open_local(&[9u8; 32], "ns", "k", &sealed, b"ctx").is_err());
+    }
+
+    #[test]
+    fn masking_and_pseudonymization_are_scoped() {
+        assert_eq!(redact("secret"), "***");
+        assert_eq!(mask_last("4111111111111111", 4), "************1111");
+        assert_eq!(mask_last("abc", 4), "***");
+        assert_eq!(mask_last("ab", 0), "**");
+        assert_eq!(mask_last("", 4), "");
+
+        let key = [3u8; 32];
+        let first = pseudonymize(&key, "customer.email", "a@example.com").unwrap();
+        assert!(first.starts_with(PSEUDONYM_PREFIX));
+        assert_eq!(
+            first,
+            pseudonymize(&key, "customer.email", "a@example.com").unwrap(),
+            "pseudonyms must be deterministic within a scope"
+        );
+        assert_ne!(
+            first,
+            pseudonymize(&key, "customer.phone", "a@example.com").unwrap(),
+            "context must separate pseudonyms"
+        );
+        assert_ne!(
+            first,
+            pseudonymize(&[4u8; 32], "customer.email", "a@example.com").unwrap(),
+            "key must separate pseudonyms"
+        );
+        assert!(pseudonymize(&[0u8; 31], "ctx", "value").is_err());
+        assert!(pseudonymize(&key, " ", "value").is_err());
     }
 
     #[test]

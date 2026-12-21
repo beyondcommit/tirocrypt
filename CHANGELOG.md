@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Rust SDK redaction, partial masking, and scoped HMAC pseudonymization helpers.
+
 - Added `tirocrypt-cli audit report` for formal access-review aggregation over queryable audit sinks.
 
 - Added `tirocrypt-cli policy drift --file` for read-only create/update/unchanged/extra policy drift reports.
