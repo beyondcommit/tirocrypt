@@ -502,6 +502,16 @@ pub enum AuditCommand {
         #[arg(long)]
         limit: Option<u64>,
     },
+    /// Build a formal access-review report from online audit events (requires a queryable audit sink).
+    Report {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        /// Maximum events to aggregate; report marks truncation when more remain.
+        #[arg(long, default_value_t = 10_000)]
+        max_events: u64,
+    },
     /// Offline verification of a JSONL audit log file against an Ed25519 public key.
     Verify {
         /// Base64-encoded 32-byte Ed25519 public key.
@@ -799,6 +809,110 @@ fn build_policy_drift(
         action: "extra",
     }));
     Ok(entries)
+}
+
+fn build_access_review(
+    namespace: &str,
+    events: &[Value],
+    from: Option<&str>,
+    to: Option<&str>,
+    truncated: bool,
+) -> Value {
+    use std::collections::BTreeMap;
+
+    let mut outcomes = BTreeMap::<String, u64>::new();
+    let mut actions = BTreeMap::<String, u64>::new();
+    let mut principals = BTreeMap::<String, Value>::new();
+    let mut key_specs = BTreeMap::<String, Value>::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    let mut chain_statuses = BTreeMap::<String, u64>::new();
+    let mut first_timestamp: Option<String> = None;
+    let mut last_timestamp: Option<String> = None;
+
+    for event in events {
+        let action = event
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let outcome = event
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        *actions.entry(action.clone()).or_default() += 1;
+        *outcomes.entry(outcome.clone()).or_default() += 1;
+        if let Some(node) = event.get("node_id").and_then(Value::as_str) {
+            nodes.insert(node.to_string());
+        }
+        if let Some(status) = event.get("chain_status").and_then(Value::as_str) {
+            *chain_statuses.entry(status.to_string()).or_default() += 1;
+        }
+        if let Some(ts) = event.get("timestamp").and_then(Value::as_str) {
+            if first_timestamp.as_deref().is_none_or(|f| ts < f) {
+                first_timestamp = Some(ts.to_string());
+            }
+            if last_timestamp.as_deref().is_none_or(|l| ts > l) {
+                last_timestamp = Some(ts.to_string());
+            }
+        }
+
+        let principal = event
+            .get("principal_id")
+            .and_then(Value::as_str)
+            .unwrap_or("anonymous")
+            .to_string();
+        let entry = principals.entry(principal).or_insert_with(|| {
+            json!({
+                "total": 0,
+                "success": 0,
+                "denied": 0,
+                "error": 0,
+                "actions": {},
+            })
+        });
+        entry["total"] = json!(entry["total"].as_u64().unwrap_or(0) + 1);
+        let outcome_key = match outcome.as_str() {
+            "Success" => "success",
+            "Denied" => "denied",
+            _ => "error",
+        };
+        entry[outcome_key] = json!(entry[outcome_key].as_u64().unwrap_or(0) + 1);
+        let count = entry["actions"][&action].as_u64().unwrap_or(0) + 1;
+        entry["actions"][action.clone()] = json!(count);
+
+        if let Some(key_spec) = event.get("resource_key_spec").and_then(Value::as_str) {
+            let key_entry = key_specs.entry(key_spec.to_string()).or_insert_with(|| {
+                json!({ "events": 0, "key_versions": [] })
+            });
+            key_entry["events"] = json!(key_entry["events"].as_u64().unwrap_or(0) + 1);
+            if let Some(version) = event.get("resource_key_version").and_then(Value::as_u64) {
+                let versions = key_entry["key_versions"].as_array_mut().unwrap();
+                if !versions.iter().any(|v| v.as_u64() == Some(version)) {
+                    versions.push(json!(version));
+                    versions.sort_by_key(|v| v.as_u64().unwrap_or(0));
+                }
+            }
+        }
+    }
+
+    json!({
+        "kind": "tirocrypt.access-review",
+        "report_version": 1,
+        "namespace": namespace,
+        "from": from,
+        "to": to,
+        "truncated": truncated,
+        "event_count": events.len(),
+        "first_timestamp": first_timestamp,
+        "last_timestamp": last_timestamp,
+        "outcomes": outcomes,
+        "actions": actions,
+        "principals": principals,
+        "key_specs": key_specs,
+        "nodes": nodes,
+        "chain_statuses": chain_statuses,
+    })
 }
 
 fn pagination_query(offset: Option<u64>, limit: Option<u64>) -> Vec<(String, String)> {
@@ -1825,6 +1939,61 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
+            AuditCommand::Report {
+                from,
+                to,
+                max_events,
+            } => {
+                if max_events == 0 {
+                    return Err("--max-events must be at least 1".into());
+                }
+                let mut events = Vec::new();
+                let mut truncated = false;
+                let mut offset = 0u64;
+                loop {
+                    let mut params = Vec::new();
+                    if let Some(f) = &from {
+                        params.push(("from".into(), f.clone()));
+                    }
+                    if let Some(t) = &to {
+                        params.push(("to".into(), t.clone()));
+                    }
+                    params.push(("offset".into(), offset.to_string()));
+                    params.push(("limit".into(), "500".into()));
+                    let page = client
+                        .get_with_query(
+                            &format!("/v1/namespaces/{namespace}/audit"),
+                            &params,
+                            true,
+                        )
+                        .await?;
+                    let items = page
+                        .get("events")
+                        .and_then(Value::as_array)
+                        .ok_or("audit response missing events")?;
+                    let total = page.get("total").and_then(Value::as_u64).unwrap_or(0);
+                    events.extend(items.iter().cloned());
+                    let next_offset = offset + items.len() as u64;
+                    if next_offset < total {
+                        if (events.len() as u64) < max_events {
+                            offset = next_offset;
+                        } else {
+                            truncated = true;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                events.truncate(max_events as usize);
+                print_json(&build_access_review(
+                    namespace,
+                    &events,
+                    from.as_deref(),
+                    to.as_deref(),
+                    truncated,
+                ))
+            }
             AuditCommand::Verify { pubkey, file } => run_offline_audit_verify(&pubkey, &file),
             AuditCommand::Bundle { pubkey, out, file } => {
                 run_offline_audit_bundle(&pubkey, &file, &out)
@@ -1961,6 +2130,53 @@ mod tests {
                 PolicyDriftEntry { name: "extra".into(), action: "extra" },
             ]
         );
+    }
+
+    #[test]
+    fn access_review_aggregates_principals_actions_and_versions() {
+        let events = vec![
+            json!({
+                "timestamp": "2026-12-21T02:00:00Z",
+                "node_id": "node-a",
+                "principal_id": "alice",
+                "action": "crypto.encrypt",
+                "resource_key_spec": "app",
+                "resource_key_version": 2,
+                "outcome": "Success",
+                "chain_status": "Signed"
+            }),
+            json!({
+                "timestamp": "2026-12-21T01:00:00Z",
+                "node_id": "node-a",
+                "principal_id": "alice",
+                "action": "crypto.decrypt",
+                "resource_key_spec": "app",
+                "resource_key_version": 1,
+                "outcome": "Denied",
+                "chain_status": "Signed"
+            }),
+            json!({
+                "timestamp": "2026-12-21T03:00:00Z",
+                "node_id": "node-b",
+                "principal_id": null,
+                "action": "crypto.encrypt",
+                "resource_key_spec": "app",
+                "resource_key_version": 2,
+                "outcome": "Error",
+                "chain_status": "Signed"
+            }),
+        ];
+        let report = build_access_review("default", &events, None, None, true);
+        assert_eq!(report["kind"], "tirocrypt.access-review");
+        assert_eq!(report["event_count"], 3);
+        assert_eq!(report["truncated"], true);
+        assert_eq!(report["first_timestamp"], "2026-12-21T01:00:00Z");
+        assert_eq!(report["last_timestamp"], "2026-12-21T03:00:00Z");
+        assert_eq!(report["principals"]["alice"]["total"], 2);
+        assert_eq!(report["principals"]["alice"]["denied"], 1);
+        assert_eq!(report["principals"]["anonymous"]["error"], 1);
+        assert_eq!(report["key_specs"]["app"]["key_versions"], json!([1, 2]));
+        assert_eq!(report["nodes"], json!(["node-a", "node-b"]));
     }
 
     #[test]

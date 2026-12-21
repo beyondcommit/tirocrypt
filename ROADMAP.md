@@ -315,7 +315,7 @@ Each connector must declare supported modes, metadata storage, consistency guara
 - [ ] GOV-001 (partial — namespaces, scoped tokens and roles ship; org/project hierarchy and delegated admin do not): Organization, project, tenant, service account and delegated administrator management.
 - [ ] GOV-002 (partial — scoped decrypt permissions and audit ship; JIT approval, break-glass and dual-control reveal do not): Fine-grained approval, just-in-time decryption, separate break-glass and dual-control bulk reveal.
 - [x] GOV-003: Tamper-evident audit evidence, retention, integrity verification and SIEM export. Reuse approved mechanisms; do not invent cryptographic log schemes.
-- [ ] GOV-004 (partial — audit query, evidence bundles and key-version history ship; formal access-review/residency reports do not): Access review, key lifecycle evidence, policy history, encryption inventory and residency reports.
+- [ ] GOV-004 (partial — audit query, evidence bundles, key-version history and a formal CLI access-review report now ship; residency reports do not): Access review, key lifecycle evidence, policy history, encryption inventory and residency reports.
 - [ ] GOV-005: Compliance-enabling documentation and evaluated FIPS-capable configurations; distinguish approved algorithms from validated cryptographic modules.
 - [x] GOV-006 (partial — Portal covers keys, policies, tokens, audit and cluster; governance approvals do not): Open administration console for all operational modules, policy/identity changes and governance approvals.
 
