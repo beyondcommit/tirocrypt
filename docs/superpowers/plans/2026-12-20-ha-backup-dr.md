@@ -10,6 +10,18 @@
 
 **Spec:** [docs/superpowers/specs/2026-12-20-ha-backup-dr-design.md](../specs/2026-12-20-ha-backup-dr-design.md)
 
+## Status (2026-12-20)
+
+All 5 tasks are complete, reviewed, and approved on `feat/ha-backup-dr` (merged to `main`). PostgreSQL HA itself (replication, failover, Patroni) is out of scope and handled by cloud-managed PostgreSQL.
+
+| Task | Commits | Verification |
+| --- | --- | --- |
+| 1 — Cross-node seal metadata sync core | `9687ece`, `c21f07b` | `vault-core`/`vault-crypto`/`vault-storage` tests + live Docker Postgres 16 contract tests (7/7) |
+| 2 — `VaultService` auto-join & retry latch | `db802bf`, `29a62cc` | `vault-service` (56/56), `vault-server` (23/23), clippy clean |
+| 3 — Multi-replica Postgres HA Helm chart | `ba0a13b`, `3b19a15` | 19/19 `alpine/helm:3.16` `lint`/`template` cases |
+| 4 — Backup/restore runbook, 3-node HA/DR suite & CI job | `fd78dbc`, `3b19a15` | Docker Postgres 16 `PASS: postgres-ha-dr (nodes=5, signed_events=67)` and `PASS: sqlite-backup-dr (nodes=1, signed_events=8)` |
+| 5 — Minikube KMS v2 `--vault-loss` & final review | `eb35009`, `3b19a15` | `py_compile` + unit/interop self-tests passed; live Minikube `--vault-loss` skipped locally (`minikube`/`kubectl` not installed) |
+
 ---
 
 ## Global Constraints
@@ -49,7 +61,7 @@
   - `async fn StorageBackend::notify_seal_metadata_changed(&self) -> Result<(), CoreError>` (default returns `Ok(())`)
   - `ShamirSeal::sync_metadata_any_phase(&self, metadata: SealMetadata) -> Result<SealState, CoreError>` (called by both `ShamirSeal::sync_metadata` and `AutoSeal::sync_metadata`)
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - In `crates/vault-crypto/tests/auto_seal_tests.rs`:
     - `sync_metadata_uninitialized_transitions_to_sealed_and_returns_uninitialized`
     - `sync_metadata_sealed_updates_monotonic_clears_shares_and_rejects_regression`
@@ -58,16 +70,16 @@
     - `sync_metadata_unsealed_rejects_foreign_canary_leaving_rk_and_metadata_unchanged` *(Review Focus #2)*
   - In `crates/vault-storage/tests/contract.rs` (inside Postgres contract test `if configured`):
     - Verify `update_seal_metadata` emits `InvalidationEvent::SealMetadataChanged`, `notify_seal_metadata_changed()` emits `InvalidationEvent::SealMetadataChanged`, and `save_seal_metadata` does **not** emit before bootstrap rows finish.
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
   - Run: `cargo test --locked -p vault-crypto --test auto_seal_tests`
   - Expected: compile error (`sync_metadata` / `SealMetadataChanged` missing).
-- [ ] **Step 3: Implement `vault-core`, `vault-crypto`, and `vault-storage` changes**
+- [x] **Step 3: Implement `vault-core`, `vault-crypto`, and `vault-storage` changes**
   - Add `InvalidationEvent::SealMetadataChanged` in `crates/vault-core/src/types.rs`.
   - Add default `Seal::sync_metadata` and `StorageBackend::notify_seal_metadata_changed` in `crates/vault-core/src/ports.rs`.
   - Implement `ShamirSeal::sync_metadata_any_phase` in `crates/vault-crypto/src/seal.rs`: validate invariants with `validate_metadata_invariants(&metadata, true)?`; `Uninitialized` → `Sealed` (bump `epoch`, return `Ok(SealState::Uninitialized)`); `Sealed` → reject regression, clear `pending_shares` + replace + bump `epoch` on change (return `Ok(SealState::Sealed)`); `Unsealed` → reject regression, idempotent if same gen & equal, `Conflict` if same gen & differs, for higher gen call `Self::verify_canary(root_key, &metadata)?` before replacing metadata & bumping `epoch` (never replacing `root_key`; return `Ok(SealState::Unsealed)`). Wire `Seal::sync_metadata` on `ShamirSeal` and `AutoSeal`.
   - In `crates/vault-storage/src/postgres.rs`: emit `notify_invalidation(&mut tx, &InvalidationEvent::SealMetadataChanged).await?` in `update_seal_metadata` right before `tx.commit()` (after `rows_affected() == 1`); do **not** emit in `save_seal_metadata`. Implement `notify_seal_metadata_changed(&self)` using `SELECT pg_notify($1, $2)` with serialized `InvalidationEvent::SealMetadataChanged` on `brand::INVALIDATION_CHANNEL`.
   - Ensure `vault-service/src/service.rs`'s `match maybe_event` handles `InvalidationEvent::SealMetadataChanged` minimally so workspace compiles cleanly (full handling lands in Task 2).
-- [ ] **Step 4: Verify & commit**
+- [x] **Step 4: Verify & commit**
   - Run: `cargo test --locked -p vault-core -p vault-crypto -p vault-storage && cargo clippy --locked --workspace --all-targets -- -D warnings`
   - Commit (`BypassSandbox: true` for `git commit`): `feat(core,crypto,storage): add SealMetadataChanged and phase-aware sync_metadata`
 
@@ -89,7 +101,7 @@
   - `pub fn VaultService::manual_seal_count(&self) -> u64`
   - `pub async fn VaultService::sync_seal_metadata_from_storage(&self) -> Result<(), CoreError>`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - In `crates/vault-service/tests/service_tests.rs`:
     - `init_notifies_seal_metadata_changed_only_after_bootstrap_rows` (asserts `notify_seal_metadata_changed` fires after `create_namespace`, `create_policy`, `create_token`, and `sys.init`).
     - `sync_seal_metadata_uninitialized_auto_joins_and_retries_without_blocking_listener` (peer starts `Uninitialized` with flaky wrapper returning `SealUnavailable` once then `Ok`; asserts peer reaches `Unsealed` and subsequent `KeySpecChanged` events are still processed while retry sleeps) *(Review Focus #3)*.
@@ -99,10 +111,10 @@
     - `sync_seal_metadata_updates_unsealed_peer_after_rekey_and_migrate` (peer stays `Unsealed`, `seal_status()` reflects new generation and `seal_type`).
     - `sync_seal_metadata_config_shamir_mismatch_logs_and_stays_sealed` (no crash loop, `seal_status().auto_unseal_enabled == true`, state stays `Sealed`).
     - `service_config_validates_auto_unseal_retry_bounds` (`retries = 21` and `delay = 3601` rejected).
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
   - Run: `cargo test --locked -p vault-service --test service_tests sync_seal_metadata`
   - Expected: compile/test failure.
-- [ ] **Step 3: Implement `ServiceConfig`, `VaultService`, and `vault-server` wiring**
+- [x] **Step 3: Implement `ServiceConfig`, `VaultService`, and `vault-server` wiring**
   - Add `auto_unseal_startup_retries` (default `3`, max `20`) and `auto_unseal_retry_delay_secs` (default `2`, max `3600`) to `ServiceConfig` with constants `DEFAULT_AUTO_UNSEAL_STARTUP_RETRIES`, `MAX_AUTO_UNSEAL_STARTUP_RETRIES`, `DEFAULT_AUTO_UNSEAL_RETRY_DELAY_SECS`, `MAX_AUTO_UNSEAL_RETRY_DELAY_SECS`.
   - On `VaultService`: add `manual_seal_count: Arc<AtomicU64>` and `auto_join_in_flight: Arc<AtomicBool>`. Increment `manual_seal_count` (`Ordering::Release`) inside `perform_fail_safe_seal()` when `action == "sys.seal"`. Expose `pub fn manual_seal_count(&self) -> u64` (`Ordering::Acquire`).
   - In `VaultService::init()`: right after `sys.init` persists (before post-init `auto_unseal`), call `if let Err(err) = self.storage.notify_seal_metadata_changed().await { tracing::warn!(error = %err, "failed to notify peers of initial seal metadata"); }`.
@@ -110,7 +122,7 @@
   - In `start_background_tasks()`: run `sync_seal_metadata_from_storage().await` (logging errors, never exiting the loop) right after `subscribe_invalidations()` succeeds, on `InvalidationEvent::SealMetadataChanged`, and on `InvalidationEvent::FullFlush`.
   - In `crates/vault-server/src/config.rs`: forward `self.seal.startup_retries` and `self.seal.startup_retry_delay_secs` into `ServiceConfig`.
   - In `crates/vault-server/src/server.rs`: snapshot `manual_seal_count = service.manual_seal_count()` at the start of `attempt_startup_auto_unseal` and abort immediately if it changes (closing the narrow startup-retry manual-seal race too). Add a targeted unit test in `server.rs`.
-- [ ] **Step 4: Verify & commit**
+- [x] **Step 4: Verify & commit**
   - Run: `cargo test --locked -p vault-service && cargo test --locked -p vault-server` (`BypassSandbox: true` for loopback tests in `vault-server`) and `cargo clippy --locked --workspace --all-targets -- -D warnings`.
   - Commit (`BypassSandbox: true`): `feat(service,server): sync seal metadata across nodes with bounded auto-join`
 
@@ -129,7 +141,7 @@
 - Consumes: `TIROCRYPT_NODE_ID`, `TIROCRYPT_STORAGE_DATABASE_URL`, `audit.postgres.enabled`, `[seal.http_kms]`, `[seal.pkcs11_uds]`, `tirocrypt-pkcs11` CLI flags (`--socket`, `--library`, `--slot-id`/`--token-label`, `--pin-file`, `--key-label`, `--previous-key-label`, `--mechanism`).
 - Produces: Backward-compatible Helm chart supporting default single-node SQLite (`replicas: 1`) and multi-replica PostgreSQL HA (`replicas >= 2`, `http_kms` or K8s native sidecar `pkcs11_uds`).
 
-- [ ] **Step 1: Define chart values & validation helpers**
+- [x] **Step 1: Define chart values & validation helpers**
   - In `values.yaml`: keep existing defaults (`image`, `imagePullSecrets`, `tlsSecret`, `trustedProxies`, `storage.size`, `storage.className`, `resources`) and add:
     - `replicas: 1`
     - `antiAffinity: soft` (`soft | hard | none`)
@@ -138,7 +150,7 @@
     - `audit: { postgres: { enabled: null }, jsonFile: { enabled: null, path: "/data/audit.jsonl", fsync: true }, stdout: { enabled: false } }` (`null` defaults: Postgres audit `true` when `postgres`, JSON file `true` when `sqlite` and `false` when `postgres`)
     - `seal`: `{ type: shamir, startupRetries: 3, startupRetryDelaySecs: 2, httpKms: { profile: generic, endpoint: "", keyId: "", previousKeyIds: [], mount: transit, vaultNamespace: "", timeoutSecs: 10, tokenSecret: { name: "", key: "token" }, caCertSecret: { name: "", key: "ca.crt" }, clientTlsSecret: { name: "" } }, pkcs11: { image: { repository: ghcr.io/beyondcommit/tirocrypt-pkcs11, tag: "", digest: "" }, libraryPath: "", slotId: null, tokenLabel: "", keyLabel: "", previousKeyIds: [], mechanism: aes-gcm, timeoutSecs: 10, pinSecret: { name: "", key: "pin" }, resources: {}, extraEnv: [], extraVolumeMounts: [], extraVolumes: [], tmpEmptyDir: false } }`
   - In `_helpers.tpl`: define image resolution helper, validation guards using `fail` (reject `replicas > 1` with `sqlite`; reject missing Postgres secret; reject invalid `seal.type`, missing `httpKms.endpoint`/`keyId`/`tokenSecret.name`; reject missing `pkcs11` `image` tag/digest, `libraryPath`, `keyLabel`, `pinSecret.name`, invalid `mechanism`, or both/neither of `slotId`/`tokenLabel`).
-- [ ] **Step 2: Update `templates/vault.yaml` and create `templates/pdb.yaml`**
+- [x] **Step 2: Update `templates/vault.yaml` and create `templates/pdb.yaml`**
   - Keep `StatefulSet` for both SQLite and Postgres HA (stable pod names `<release>-vault-0/1/2` preserve per-node Ed25519 `node_id` audit chains).
   - Inject `TIROCRYPT_NODE_ID` via `fieldRef: metadata.name`.
   - In Postgres mode: inject `TIROCRYPT_STORAGE_DATABASE_URL` via `secretKeyRef` (never in ConfigMap!), enable `audit.postgres.enabled` per resolved default, omit `volumeClaimTemplates` when neither `sqlite` nor `audit.jsonFile.enabled`.
@@ -146,7 +158,7 @@
   - Wire `[seal.http_kms]` ConfigMap + read-only Secret mounts (`0440`, no inline tokens!) and `[seal.pkcs11_uds]` Kubernetes **native sidecar** (`initContainers` with `restartPolicy: Always`, `startupProbe` executing `test -S /run/tirocrypt-pkcs11/sock/pkcs11.sock`, shared `emptyDir` at `/run/tirocrypt-pkcs11`, `fsGroup: 10001`, `--socket /run/tirocrypt-pkcs11/sock/pkcs11.sock`, `--mechanism`, repeatable `--previous-key-label`, `--pin-file`, optional `extraEnv` / `extraVolumeMounts` / `extraVolumes` / `/tmp` `emptyDir`, `readOnlyRootFilesystem: true`, `runAsUser: 10001`, `drop: ["ALL"]`).
   - Update `checksum/config` to hash the full rendered `vault.toml`.
   - Update `deploy/helm/tirocrypt/README.md` with HA Postgres + `http_kms` / `pkcs11_uds` (noting K8s ≥ 1.29 for native sidecar, no `kubeVersion` restriction in `Chart.yaml`), upgrade, and DR instructions.
-- [ ] **Step 3: Validate with `helm lint` + `helm template` matrix** *(Review Focus #4)*
+- [x] **Step 3: Validate with `helm lint` + `helm template` matrix** *(Review Focus #4)*
   - Run `helm` via `alpine/helm:3.16` in Docker (`BypassSandbox: true`, since `helm` is not on host PATH):
     1. Default SQLite (`replicas: 1`): passes `lint` and renders PVC + `TIROCRYPT_NODE_ID` + `json_file` audit.
     2. Invalid SQLite + `replicas: 2`: **fails** with clear error.
@@ -155,7 +167,7 @@
     5. Postgres HA (`replicas: 3`, `audit.jsonFile.enabled: false`): renders `PodDisruptionBudget`, soft anti-affinity, `TIROCRYPT_STORAGE_DATABASE_URL` `secretKeyRef`, **zero** `volumeClaimTemplates`, no DB URL in ConfigMap.
     6. Postgres HA + `http_kms`: renders `[seal.http_kms]` with `token_file`, zero inline token in ConfigMap, Secret mount `0440`.
     7. Postgres HA + `pkcs11_uds` (`previousKeyIds: ["old-k1"]`, `mechanism: aes-key-wrap-pad`, `tmpEmptyDir: true`): renders `initContainers` native sidecar with `restartPolicy: Always`, `startupProbe`, `--mechanism aes-key-wrap-pad`, `--previous-key-label old-k1`, `previous_key_ids = ["old-k1"]` in `vault.toml`, and `/tmp` `emptyDir`.
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   - Commit (`BypassSandbox: true`): `feat(helm): add multi-replica Postgres HA, PDB, anti-affinity, and auto-unseal`
 
 ---
@@ -174,7 +186,7 @@
 - Consumes: `tirocryptd`, `tirocrypt-cli`, PostgreSQL 16 (`pg_dump`/`pg_restore`/`psql`), `openssl`, Python 3 stdlib (`sqlite3`, `hmac`, `hashlib`, `http.server`).
 - Produces: Reusable authenticated Encrypt-then-MAC archive helper (in `scripts/check-ha-backup.py`), full 3-node HA + DR CI gate (`ha-backup-dr`), and operator backup/restore runbook.
 
-- [ ] **Step 1: Implement `scripts/check-ha-backup.py`**
+- [x] **Step 1: Implement `scripts/check-ha-backup.py`**
   - CLI args: `--tirocryptd`, `--tirocrypt-cli`, `--postgres-url` (base admin URL, creates/drops disposable DBs per run), `--mode all|postgres|sqlite`.
   - Authenticated Encrypt-then-MAC helper using `openssl enc -aes-256-ctr` + HKDF-like split keys + `hmac.new(..., sha256)` over `header || iv || ciphertext` (`hmac.compare_digest` before decrypting), rejecting tampered bytes immediately *(Review Focus #5)*.
   - Loopback Python stdlib `http_kms` (`generic` profile) mock server (random bearer token in `token_file`, active `key_id` + `previous_key_ids`, `allow_insecure_http = true`, configurable outage toggle).
@@ -188,14 +200,14 @@
     7. **Encrypted backup & total DR:** `pg_dump -Fc` → Encrypt-then-MAC archive → verify raw archive contains no plaintext markers (`seal_metadata`, `key_specs`, `sys.init`) AND flipped byte fails verification → stop all nodes → `DROP DATABASE` + `CREATE DATABASE` fresh DB → decrypt & `pg_restore` → boot `node-dr` → verify **auto-unseal** decrypts AEAD + FF1 ciphertexts → `seal` + **offline Shamir recovery** (using post-rekey shares with `http_kms` mock stopped) also decrypts → export Postgres audit events for all nodes (`node-0`, `node-1`, `node-2`, `node-3`) to JSONL and run `tirocrypt-cli audit verify` confirming valid multi-node Ed25519 chains!
   - **SQLite online encrypted backup & DR flow:**
     - Disposable `tirocryptd` on SQLite + Shamir 2-of-3 + `audit.jsonl`: init, create AEAD + FF1 ciphertexts, take online `VACUUM INTO` snapshot (Python stdlib `sqlite3`) + copy `audit.jsonl` (post-`SIGHUP` or flushed), encrypt + MAC, verify tamper rejection & absence of plaintext markers, delete original DB + audit file, decrypt & restore, boot fresh `tirocryptd`, unseal with 2-of-3 shares, verify AEAD + FF1 decrypt continuity and `tirocrypt-cli audit verify`.
-- [ ] **Step 2: Add `ha-backup-dr` CI job & update docs**
+- [x] **Step 2: Add `ha-backup-dr` CI job & update docs**
   - Add `ha-backup-dr` job in `.github/workflows/ci.yml` (`services: postgres:16`, install `postgresql-client`, build `tirocryptd` & `tirocrypt-cli`, run `python3 scripts/check-ha-backup.py`). Keep existing jobs and dep guard unchanged.
   - Add `Backup, Restore & High Availability` section to `docs/guide.md` covering what lives in DB vs. out-of-band, Postgres logical (`pg_dump -Fc`) & physical/PITR (`pg_basebackup` / CloudNativePG / RDS), SQLite online `VACUUM INTO` (warning never to raw-`cp` live WAL), authenticated encryption guidance, strict separation of Shamir recovery shares, `previous_key_ids` wrap-key retention rule, and post-restore verification checklist.
   - Update `CHANGELOG.md`, `agent.md`, and tick completed Auto-Unseal line in `docs/superpowers/plans/2026-12-20-pre-pilot-hardening.md`.
-- [ ] **Step 3: Run `scripts/check-ha-backup.py` live against Docker `postgres:16`**
+- [x] **Step 3: Run `scripts/check-ha-backup.py` live against Docker `postgres:16`**
   - Verify `python3 -m py_compile scripts/check-ha-backup.py`.
   - Run inside a temporary Docker network with `postgres:16` + built `tirocryptd`/`tirocrypt-cli` + `postgresql-client` (`BypassSandbox: true`), verifying `PASS: postgres-ha-dr` and `PASS: sqlite-backup-dr`! Clean up disposable containers/network afterward.
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
   - Commit (`BypassSandbox: true`): `feat(ha,dr): add 3-node Postgres HA/backup suite, CI job, and runbook`
 
 ---
@@ -211,7 +223,7 @@
 - Consumes: `tirocryptd`, `tirocrypt-kms`, `tirocrypt-cli` (from `tirocrypt:kms-lab` or freshly built image), `scripts/check-kms-etcd.py`.
 - Produces: `--vault-loss` mode proving Kubernetes Secret recovery after total backing-vault + SQLite DB + audit-log destruction and encrypted backup restoration.
 
-- [ ] **Step 1: Extend `scripts/check-kms-etcd.py` with `--vault-loss` (keeping default mode unchanged)**
+- [x] **Step 1: Extend `scripts/check-kms-etcd.py` with `--vault-loss` (keeping default mode unchanged)**
   - Parse `--vault-loss` via `argparse` (default `False` so `python3 scripts/check-kms-etcd.py` stays byte-compatible in flow).
   - In `--vault-loss` mode:
     - Run backing vault on SQLite (`/opt/tiro-test/vault.db`), Shamir **2-of-3**, and `audit.jsonl`.
@@ -219,12 +231,12 @@
     - Take online SQLite backup (`VACUUM INTO`) + `audit.jsonl` copy inside the node, encrypt with authenticated Encrypt-then-MAC (reusing the same `openssl` + HMAC-SHA256 logic, checking tamper rejection!), and verify archive has no plaintext markers.
     - **Destroy vault & DB:** kill `tirocryptd`, delete `/opt/tiro-test/vault.db*` and `/opt/tiro-test/audit`, and replace `kube-apiserver` to drop its seed cache. Assert cold Secret read **fails** while vault is lost.
     - **Restore & recover:** verify MAC + decrypt archive, restore DB + `audit.jsonl`, restart `tirocryptd`, unseal with 2-of-3 Shamir shares, verify Kubernetes Secret read returns exact original bytes, confirm a fresh `decrypt` audit event was appended, and verify the restored audit chain passes `tirocrypt-cli audit verify`.
-- [ ] **Step 2: Update `deploy/helm/tirocrypt/README.md` and run static checks**
+- [x] **Step 2: Update `deploy/helm/tirocrypt/README.md` and run static checks**
   - Run `python3 -m py_compile scripts/check-kms-etcd.py` and quick inline Python self-test for `encrypt_backup`/`decrypt_backup` (tamper rejection) and `configure()`.
   - If `minikube` and `kubectl` are installed on PATH, run `python3 scripts/check-kms-etcd.py --vault-loss`; otherwise record clearly in the task report that live Minikube execution was skipped due to missing `minikube`/`kubectl` on this host.
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
   - Commit (`BypassSandbox: true`): `feat(kms): add --vault-loss encrypted backup/restore test to check-kms-etcd`
-- [ ] **Step 4: Final Whole-Branch Review & Fresh Verification**
+- [x] **Step 4: Final Whole-Branch Review & Fresh Verification**
   - Run whole-branch review (`main..HEAD`, `research`, `pro`) + at most one fix wave + scoped re-review if warranted.
   - Run fresh verification: `cargo test --locked --workspace` (incl. loopback tests), `cargo clippy --locked --workspace --all-targets -- -D warnings`, CI Python dependency guard, `scripts/check-openapi.py` (or stdlib fallback), `helm lint` matrix (Docker `alpine/helm`), and `scripts/check-ha-backup.py` (if touched in fix wave).
   - Clean up temporary images/SDD workspace and present the `finishing-a-development-branch` menu.
