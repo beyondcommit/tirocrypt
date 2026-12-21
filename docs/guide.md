@@ -222,6 +222,73 @@ python3 scripts/check-pkcs11-softhsm.py
   2. For urgent recovery while the external wrapper is offline, submit `T` Shamir recovery shares via `POST /v1/sys/unseal` (or `tirocrypt-cli unseal --stdin`).
   3. Once the external wrapper/sidecar recovers, run `tirocrypt-cli unseal --auto` (`POST /v1/sys/unseal/auto`), which reloads the latest persisted `seal_metadata` from storage before unsealing. If migrating away permanently from a failed HSM/KMS, unseal via Shamir recovery shares and run `tirocrypt-cli seal migrate --target shamir`.
 
+## Backup, Restore & High Availability
+
+TiroCrypt runs **active-active** as stateless application replicas against a shared PostgreSQL endpoint with zero leader election. **PostgreSQL HA itself (streaming replication, primary failover, Patroni, etc.) is out of scope** and must be provided by your cloud-managed PostgreSQL service (AWS RDS Multi-AZ, Google Cloud SQL HA, Azure Database for PostgreSQL Flexible Server, or equivalent). TiroCrypt synchronizes key specs, policies, tokens, rotations, and `seal_metadata` (including `Uninitialized → Sealed → auto_unseal` peer join, `rekey`, and `migrate_seal`) across replicas over PostgreSQL `LISTEN/NOTIFY` and reconnect `FullFlush` sweeps. Manual emergency `POST /v1/sys/seal` stays `Sealed` across peer `SealMetadataChanged` notifications.
+
+### What Lives in the Database vs. Out-of-Band
+
+| Stored inside the database | Kept strictly out-of-band (never in DB or backups) |
+| --- | --- |
+| Wrapped DEKs and namespace derivation inputs | Plaintext 32-byte root key (`RK`) |
+| `seal_metadata` (wrapped `RK`, canary, auto-seal blob, generation) | Shamir recovery shares (`T`-of-`N`) |
+| Namespaces, key specs, RBAC policies/bindings, hashed service tokens | External KMS bearer tokens / TLS client keys |
+| PostgreSQL audit event rows (when `audit.postgres.enabled = true`) | HSM User PINs and backup decryption keys |
+
+### PostgreSQL Backup & Restore (Managed Snapshots + Logical Export)
+
+Use your cloud provider's **encrypted automated snapshots and point-in-time recovery (PITR)** as the primary recovery mechanism. Supplement PITR with periodic **logical exports** stored off-site in encrypted object storage:
+
+```sh
+# 1. Logical custom-format dump (use a dedicated read/backup role)
+pg_dump -Fc -f /tmp/tirocrypt.dump "$DATABASE_URL"
+
+# 2. Wrap with authenticated encryption (never store plaintext dumps or rely on unauthenticated enc alone)
+# Example using Encrypt-then-MAC helpers in scripts/check-ha-backup.py, age, or KMS envelope encryption.
+# Always delete the plaintext dump immediately after encryption succeeds.
+
+# 3. Restore into a fresh, isolated PostgreSQL database
+pg_restore --no-owner --no-privileges -d "$RESTORE_DATABASE_URL" /tmp/tirocrypt-restored.dump
+```
+
+For Kubernetes deployments using [deploy/helm/tirocrypt](../deploy/helm/tirocrypt/README.md), set `storage.backend: postgres` and `replicas >= 2` against your managed Postgres endpoint (`TIROCRYPT_STORAGE_DATABASE_URL` via Secret, `TIROCRYPT_NODE_ID` automatically set to the StatefulSet pod name, `audit.postgres.enabled: true`, `audit.jsonFile.enabled: false`).
+
+### SQLite Online Backup & Restore
+
+For single-node SQLite deployments, **never `cp` a live WAL-mode database file** while `tirocryptd` is running — copying without a consistent snapshot can omit `-wal` frames and corrupt the backup. Take an online consistent snapshot instead:
+
+```sh
+# Consistent online snapshot while tirocryptd keeps serving traffic
+sqlite3 /data/vault.db "VACUUM INTO '/tmp/vault-backup.db';"
+# Alternative:
+# sqlite3 /data/vault.db ".backup '/tmp/vault-backup.db'"
+
+# Drain/reopen audit.jsonl on Unix if rotating, then include audit.jsonl in the encrypted archive
+cp /data/audit.jsonl /tmp/audit-backup.jsonl
+```
+
+Bundle `/tmp/vault-backup.db` and `/tmp/audit-backup.jsonl`, wrap the bundle in authenticated encryption, and delete the unencrypted staging copies.
+
+### Authenticated Encryption, Shamir Shares & Wrap-Key Retention
+
+- **Authenticated encryption required:** Raw `openssl enc` alone is **unauthenticated** (vulnerable to bit-flipping/tampering). Wrap backup archives with genuine authenticated encryption — cloud KMS envelope encryption, `age`, or AES-256-CTR + HMAC-SHA256 Encrypt-then-MAC (demonstrated in [scripts/check-ha-backup.py](../scripts/check-ha-backup.py), verifying the MAC before decryption and rejecting any tampered byte).
+- **Strict Shamir share separation:** Never store Shamir recovery shares alongside backup archives, in the same object-storage bucket, or protected by the same backup decryption key.
+- **`previous_key_ids` retention rule:** When rotating an external KMS or PKCS#11 wrapping key, keep retired key IDs listed in `seal.*.previous_key_ids` (and `--previous-key-label` for `tirocrypt-pkcs11`) until **every** retained backup archive whose `seal_metadata` was wrapped under those key IDs has expired and been deleted.
+
+### Post-Restore Verification Checklist
+
+1. Restore into an **isolated** database or directory — never overwrite the last healthy live instance before verification.
+2. Start a `tirocryptd` node pointing at the restored store (keep `TIROCRYPT_NODE_ID` matching for single-node SQLite, or any unique ID such as `node-dr` for Postgres HA).
+3. Unseal via auto-unseal (or `T`-of-`N` **latest post-rekey** Shamir recovery shares if the external KMS/HSM is unreachable).
+4. Confirm `GET /v1/sys/seal-status` reports the expected `state: "Unsealed"`, `seal_type`, and `generation`.
+5. Run a smoke decrypt against a known canary/test AEAD (and FF1, if used) ciphertext.
+6. Verify every restored node's Ed25519 audit hash chain offline with `tirocrypt-cli audit verify --pubkey "$PUBKEY_B64" <exported.jsonl>`.
+7. Exercise the automated 3-node Postgres HA, live node-loss, and encrypted Postgres + SQLite DR suite anytime with:
+   ```sh
+   TIROCRYPT_TEST_POSTGRES_URL="postgres://tirocrypt:tirocrypt@127.0.0.1:5432/tirocrypt_test" \
+     python3 scripts/check-ha-backup.py --mode all
+   ```
+
 ## Admin Portal
 
 The [portal/](../portal/) directory provides a standalone, non-root Nginx (`uid 101`, port `8080`) web console for `tirocryptd` covering cluster lifecycle (`init`, `unseal`, quorum `rekey`, `seal`, Prometheus metrics), namespaces, key specs & version lifecycle, visual/JSON RBAC policies & bindings, scoped tokens, online audit exploration, in-browser offline Ed25519 audit verification, and an env-gated Crypto Playground. Bearer tokens and OIDC JWTs are kept strictly in React memory (never written to `localStorage`, `sessionStorage`, or cookies).

@@ -23,7 +23,9 @@ log](docs/superpowers/plans/2026-12-20-pre-pilot-hardening.md) and the
    and SQL and transport dependencies out of service.
 4. `vault-storage` implements memory, SQLite and PostgreSQL backends.
    Add migrations for both SQL engines and exercise the shared contract
-   tests. `vault-audit` owns sinks and offline verification.
+   tests. PostgreSQL emits `LISTEN/NOTIFY` invalidations including
+   `SealMetadataChanged` for active-active replica seal sync. `vault-audit`
+   owns sinks and offline verification.
 5. `vault-cli/src/commands.rs` calls REST. The Portal uses
    `portal/src/api/`, `portal/src/auth/AuthContext.tsx` and
    `portal/src/pages/`. Keep credentials in memory. Login uses
@@ -81,6 +83,13 @@ inside `portal/` for the local UI on port 5173. Its `/api` proxy defaults
 to the loopback vault on port 8200.
 
 Use [Minikube on macOS](deploy/helm/tirocrypt/README.md) for Kubernetes work.
+The Helm chart supports both single-node SQLite (default) and stateless
+multi-replica HA against external cloud-managed PostgreSQL (`replicas >= 2`,
+`storage.backend: postgres`, `PodDisruptionBudget`, anti-affinity, `http_kms`,
+or native sidecar `pkcs11_uds`). PostgreSQL HA itself is out of scope and
+delegated to cloud-managed PostgreSQL. `scripts/check-ha-backup.py` verifies
+3-node Postgres HA, live node loss, and encrypted Postgres + SQLite backup/DR
+(run in CI as `ha-backup-dr`).
 `scripts/check-minikube.py --kms` tests Helm persistence and plugin RPCs.
 `scripts/check-kms-etcd.py` builds a disposable control plane around the
 prebuilt `tirocrypt:kms-lab` image and checks raw etcd storage and recovery

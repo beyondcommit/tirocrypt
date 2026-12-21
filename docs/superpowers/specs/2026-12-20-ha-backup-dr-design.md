@@ -28,7 +28,8 @@ TiroCrypt already ships active-active building blocks (PostgreSQL storage with `
 ### Non-Goals
 - No custom TiroCrypt-specific backup API or proprietary archive format (`sys/backup` / `sys/restore`). Enterprises already operate CloudNativePG, Barman, RDS snapshots, Velero, and KMS-encrypted object stores.
 - No active-standby Raft or Postgres advisory-lock leader election.
-- No cross-region multi-primary database replication design (standard Postgres streaming/read-replica failover applies).
+- No PostgreSQL HA clustering itself (streaming replication, primary failover, Patroni, etc.) — PostgreSQL HA is out of scope and delegated to cloud-managed PostgreSQL (AWS RDS Multi-AZ, Google Cloud SQL HA, Azure Database for PostgreSQL Flexible Server, etc.).
+- No cross-region multi-primary database replication design.
 - No changes to cryptographic envelope framing, KDF domains, `vault.proto`, REST endpoints, or Admin Portal UI.
 
 ### Anti-Goals (Failure Modes Even If Tests Pass)

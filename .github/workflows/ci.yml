@@ -200,6 +200,47 @@ jobs:
       - name: Run SoftHSM2 auto-unseal smoke test (aes-gcm and aes-key-wrap-pad)
         run: python3 scripts/check-pkcs11-softhsm.py
 
+  ha-backup-dr:
+    name: 3-Node Postgres HA & Encrypted Backup/DR
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tirocrypt
+          POSTGRES_PASSWORD: tirocrypt
+          POSTGRES_DB: tirocrypt_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U tirocrypt -d tirocrypt_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+          check-latest: true
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with: {toolchain: stable}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install PostgreSQL client tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Build daemon and CLI
+        run: cargo build --locked -p vault-server -p vault-cli --bins
+
+      - name: Run 3-node HA, node-loss, and encrypted backup/restore suite
+        env:
+          TIROCRYPT_TEST_POSTGRES_URL: postgres://tirocrypt:tirocrypt@127.0.0.1:5432/tirocrypt_test
+        run: python3 scripts/check-ha-backup.py --mode all --tirocryptd target/debug/tirocryptd --tirocrypt-cli target/debug/tirocrypt-cli
+
   docker:
     name: Docker Build
     runs-on: ubuntu-latest

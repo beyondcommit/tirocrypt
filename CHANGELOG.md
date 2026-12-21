@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added active-active cross-node `seal_metadata` synchronization over PostgreSQL `LISTEN/NOTIFY` (`InvalidationEvent::SealMetadataChanged`, `FullFlush` reconnect refresh, bounded peer auto-join preserving emergency `Sealed` state), multi-replica cloud-managed PostgreSQL HA support in the Helm chart (with PDB, anti-affinity, `TIROCRYPT_NODE_ID`, `http_kms`, and native sidecar `pkcs11_uds`), encrypted backup/restore operator runbook in `docs/guide.md`, and the `ha-backup-dr` CI suite (`scripts/check-ha-backup.py`).
 - Added pluggable Auto-Unseal (`http_kms` supporting `generic` and Vault/OpenBao `transit` profiles, and `pkcs11_uds` backed by the isolated `tirocrypt-pkcs11` helper crate/binary and `Dockerfile.pkcs11`), additive `0003_auto_unseal.sql` migration, mandatory Shamir recovery shares, `POST /v1/sys/unseal/auto`, `POST /v1/sys/seal/migrate`, CLI commands, Admin Portal recovery UI, and a live SoftHSM2 CI smoke test (`scripts/check-pkcs11-softhsm.py`).
 - Replaced `chrono` with `time`. Rust callers now use `OffsetDateTime`. REST timestamps, stored data and signed audit logs retain their existing formats.
 
