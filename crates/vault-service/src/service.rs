@@ -37,6 +37,7 @@ use crate::scheduler::RotationScheduler;
 
 const MAX_MANUAL_ROTATE_RETRIES: usize = 5;
 const INVALIDATION_RECONNECT_DELAY_SECS: u64 = 1;
+const AUTO_JOIN_SHUTDOWN_TIMEOUT: StdDuration = StdDuration::from_secs(5);
 const DEFAULT_AUDIT_QUERY_LIMIT: u64 = 100;
 const MAX_AUDIT_QUERY_LIMIT: u64 = 1_000;
 const DATA_KEY_LEN: usize = 32;
@@ -714,6 +715,7 @@ pub struct VaultService {
     lifecycle_lock: Arc<Mutex<LifecycleState>>,
     manual_seal_count: Arc<AtomicU64>,
     auto_join_in_flight: Arc<AtomicBool>,
+    auto_join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -760,6 +762,7 @@ impl VaultService {
             })),
             manual_seal_count: Arc::new(AtomicU64::new(0)),
             auto_join_in_flight: Arc::new(AtomicBool::new(false)),
+            auto_join_handle: Arc::new(Mutex::new(None)),
             shutdown_tx,
         }
     }
@@ -855,18 +858,21 @@ impl VaultService {
         };
         let snapshot_manual_seal = self.manual_seal_count();
         let meta_seal_type = meta.seal_type.clone();
-        let meta_has_auto_blob = meta.auto_seal_ciphertext.is_some();
         let previous = self.seal.sync_metadata(meta).await?;
 
         if previous == SealState::Uninitialized {
-            if self.seal.auto_unseal_enabled() {
+            if self.seal.auto_unseal_enabled() && meta_seal_type == self.seal.seal_type() {
+                let mut handle_slot = self.auto_join_handle.lock().await;
+                if *self.shutdown_tx.borrow() {
+                    return Ok(());
+                }
                 if let Some(guard) = InFlightGuard::try_acquire(&self.auto_join_in_flight) {
                     let svc = self.clone();
                     let mut shutdown_rx = self.shutdown_tx.subscribe();
                     let total_attempts = self.config.auto_unseal_startup_retries.saturating_add(1);
                     let retry_delay =
                         StdDuration::from_secs(self.config.auto_unseal_retry_delay_secs);
-                    tokio::spawn(async move {
+                    let handle = tokio::spawn(async move {
                         let _guard = guard;
                         svc.run_auto_join_loop(
                             total_attempts,
@@ -876,8 +882,9 @@ impl VaultService {
                         )
                         .await;
                     });
+                    *handle_slot = Some(handle);
                 }
-            } else if meta_seal_type != self.seal.seal_type() && meta_has_auto_blob {
+            } else if meta_seal_type != self.seal.seal_type() {
                 tracing::warn!(
                     persisted_seal_type = %meta_seal_type,
                     configured_seal_type = %self.seal.seal_type(),
@@ -909,11 +916,12 @@ impl VaultService {
             }
 
             let outcome = tokio::select! {
-                res = self.auto_unseal() => res,
+                biased;
                 _ = wait_for_shutdown(shutdown_rx) => {
                     tracing::info!("peer auto-join cancelled by shutdown signal");
                     return;
                 }
+                res = self.auto_unseal_if_not_manually_sealed(snapshot_manual_seal) => res,
             };
 
             match outcome {
@@ -927,14 +935,25 @@ impl VaultService {
                     return;
                 }
                 Err(err) => {
-                    if self.seal.state().await == SealState::Unsealed {
+                    if *shutdown_rx.borrow() {
+                        tracing::info!("peer auto-join cancelled by shutdown signal");
                         return;
                     }
                     if self.manual_seal_count() != snapshot_manual_seal {
                         tracing::info!("peer auto-join cancelled after manual seal");
                         return;
                     }
-                    if matches!(err, CoreError::InvalidInput(_) | CoreError::Conflict(_)) {
+                    if self.seal.state().await == SealState::Unsealed {
+                        return;
+                    }
+                    if matches!(err, CoreError::Sealed) {
+                        return;
+                    }
+                    let seal_type_mismatch = self
+                        .seal
+                        .metadata()
+                        .is_some_and(|m| m.seal_type != self.seal.seal_type());
+                    if matches!(err, CoreError::InvalidInput(_)) || seal_type_mismatch {
                         tracing::warn!(
                             error = %err,
                             "peer auto-join encountered non-retryable configuration mismatch; staying Sealed"
@@ -951,11 +970,12 @@ impl VaultService {
                         );
                         if !retry_delay.is_zero() {
                             tokio::select! {
-                                _ = tokio::time::sleep(retry_delay) => {}
+                                biased;
                                 _ = wait_for_shutdown(shutdown_rx) => {
                                     tracing::info!("peer auto-join cancelled by shutdown signal");
                                     return;
                                 }
+                                _ = tokio::time::sleep(retry_delay) => {}
                             }
                         }
                         if self.manual_seal_count() != snapshot_manual_seal {
@@ -1311,24 +1331,71 @@ impl VaultService {
     /// Reloads the latest persisted seal metadata while `Sealed` and unseals via the configured
     /// external auto-unseal wrapper. Idempotent when already `Unsealed`.
     pub async fn auto_unseal(&self) -> Result<SealStatusResponse, CoreError> {
+        self.auto_unseal_guarded(None, false).await
+    }
+
+    /// Variant of [`Self::auto_unseal`] for background startup and peer auto-join loops that
+    /// aborts cleanly with `Err(CoreError::Sealed)` (without emitting `sys.auto_unseal_failed`)
+    /// if shutdown is signalled or [`Self::manual_seal_count`] diverges from `expected_manual_seal`.
+    pub async fn auto_unseal_if_not_manually_sealed(
+        &self,
+        expected_manual_seal: u64,
+    ) -> Result<SealStatusResponse, CoreError> {
+        self.auto_unseal_guarded(Some(expected_manual_seal), true)
+            .await
+    }
+
+    fn is_auto_unseal_guard_tripped(
+        &self,
+        expected_manual_seal: Option<u64>,
+        respect_shutdown: bool,
+    ) -> bool {
+        (respect_shutdown && *self.shutdown_tx.borrow())
+            || expected_manual_seal.is_some_and(|exp| self.manual_seal_count() != exp)
+    }
+
+    async fn auto_unseal_guarded(
+        &self,
+        expected_manual_seal: Option<u64>,
+        respect_shutdown: bool,
+    ) -> Result<SealStatusResponse, CoreError> {
+        let abort_if_guarded = || {
+            if self.is_auto_unseal_guard_tripped(expected_manual_seal, respect_shutdown) {
+                Err(CoreError::Sealed)
+            } else {
+                Ok(())
+            }
+        };
+
+        abort_if_guarded()?;
+
         match self.seal.state().await {
             SealState::Uninitialized => return Err(CoreError::Uninitialized),
             SealState::Unsealed => {
                 let details = self.seal.metadata().as_ref().map(auto_unseal_audit_details);
-                self.attach_unsealed_runtime("sys.auto_unseal_complete", details)
-                    .await?;
+                self.attach_unsealed_runtime_guarded(
+                    "sys.auto_unseal_complete",
+                    details,
+                    expected_manual_seal,
+                    respect_shutdown,
+                )
+                .await?;
                 return Ok(self.seal_status().await);
             }
             SealState::Sealed => {}
         }
 
+        abort_if_guarded()?;
         let storage_meta = match self.storage.get_seal_metadata().await {
             Ok(meta) => meta,
             Err(err) => {
+                abort_if_guarded()?;
                 self.record_auto_unseal_failed(&err, None).await;
                 return Err(err);
             }
         };
+        abort_if_guarded()?;
+
         let loaded_meta = match storage_meta {
             Some(meta) => {
                 if let Err(err) = self.seal.reload_metadata(meta.clone()).await {
@@ -1341,10 +1408,16 @@ impl VaultService {
                             .as_ref()
                             .or(Some(&meta))
                             .map(auto_unseal_audit_details);
-                        self.attach_unsealed_runtime("sys.auto_unseal_complete", details)
-                            .await?;
+                        self.attach_unsealed_runtime_guarded(
+                            "sys.auto_unseal_complete",
+                            details,
+                            expected_manual_seal,
+                            respect_shutdown,
+                        )
+                        .await?;
                         return Ok(self.seal_status().await);
                     }
+                    abort_if_guarded()?;
                     self.record_auto_unseal_failed(&err, Some(auto_unseal_audit_details(&meta)))
                         .await;
                     return Err(err);
@@ -1354,8 +1427,10 @@ impl VaultService {
             None => self.seal.metadata(),
         };
 
+        abort_if_guarded()?;
         let details = loaded_meta.as_ref().map(auto_unseal_audit_details);
         if let Err(err) = self.seal.auto_unseal().await {
+            abort_if_guarded()?;
             self.record_auto_unseal_failed(&err, details).await;
             return Err(err);
         }
@@ -1366,8 +1441,13 @@ impl VaultService {
             .as_ref()
             .or(loaded_meta.as_ref())
             .map(auto_unseal_audit_details);
-        self.attach_unsealed_runtime("sys.auto_unseal_complete", post_details)
-            .await?;
+        self.attach_unsealed_runtime_guarded(
+            "sys.auto_unseal_complete",
+            post_details,
+            expected_manual_seal,
+            respect_shutdown,
+        )
+        .await?;
 
         Ok(self.seal_status().await)
     }
@@ -1384,10 +1464,25 @@ impl VaultService {
         action: &str,
         details: Option<serde_json::Value>,
     ) -> Result<(), CoreError> {
+        self.attach_unsealed_runtime_guarded(action, details, None, false)
+            .await
+    }
+
+    async fn attach_unsealed_runtime_guarded(
+        &self,
+        action: &str,
+        details: Option<serde_json::Value>,
+        expected_manual_seal: Option<u64>,
+        respect_shutdown: bool,
+    ) -> Result<(), CoreError> {
         let attach_lifecycle_epoch = {
             let mut lifecycle = self.lifecycle_lock.lock().await;
             if self.audit_chain.has_keypair().await {
                 return Ok(());
+            }
+            if self.is_auto_unseal_guard_tripped(expected_manual_seal, respect_shutdown) {
+                self.rollback_locked(&mut lifecycle).await;
+                return Err(CoreError::Sealed);
             }
 
             let cache_epoch = self.cache.epoch();
@@ -1524,6 +1619,16 @@ impl VaultService {
     /// Fail-safe seal invoked during graceful process shutdown.
     pub async fn system_seal_on_shutdown(&self) -> SealResponse {
         self.shutdown_background_tasks();
+        let auto_join_handle = self.auto_join_handle.lock().await.take();
+        if let Some(handle) = auto_join_handle {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(AUTO_JOIN_SHUTDOWN_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+            }
+        }
         self.perform_fail_safe_seal(
             Some("system:shutdown".into()),
             None,

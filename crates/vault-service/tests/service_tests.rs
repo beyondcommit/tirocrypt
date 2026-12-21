@@ -5338,6 +5338,9 @@ struct SyncTestStorage {
     audit_snapshot_on_notify: Option<Arc<FaultableAuditSink>>,
     sys_init_seen_on_notify: AtomicBool,
     hide_metadata: AtomicBool,
+    arm_get_meta_barrier: AtomicBool,
+    get_meta_entered: tokio::sync::Notify,
+    get_meta_release: tokio::sync::Notify,
     invalidation_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<InvalidationEvent>>>,
 }
 
@@ -5354,6 +5357,9 @@ impl SyncTestStorage {
                 audit_snapshot_on_notify: None,
                 sys_init_seen_on_notify: AtomicBool::new(false),
                 hide_metadata: AtomicBool::new(false),
+                arm_get_meta_barrier: AtomicBool::new(false),
+                get_meta_entered: tokio::sync::Notify::new(),
+                get_meta_release: tokio::sync::Notify::new(),
                 invalidation_rx: tokio::sync::Mutex::new(Some(rx)),
             },
             tx,
@@ -5373,6 +5379,10 @@ impl SyncTestStorage {
 #[async_trait]
 impl StorageBackend for SyncTestStorage {
     async fn get_seal_metadata(&self) -> Result<Option<SealMetadata>, CoreError> {
+        if self.arm_get_meta_barrier.swap(false, Ordering::SeqCst) {
+            self.get_meta_entered.notify_waiters();
+            self.get_meta_release.notified().await;
+        }
         if self.hide_metadata.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -6238,7 +6248,8 @@ async fn sync_seal_metadata_config_shamir_mismatch_logs_and_stays_sealed() {
         .unwrap();
 
     // Shamir-configured node (no wrapper) receives mock_kms metadata.
-    let (peer_storage, tx) = SyncTestStorage::new(inner);
+    let (peer_storage, tx) = SyncTestStorage::new(inner.clone());
+    let shamir_audit = Arc::new(FaultableAuditSink::new());
     let shamir_peer = VaultService::new(
         ServiceConfig {
             node_id: "node-shamir".into(),
@@ -6248,7 +6259,7 @@ async fn sync_seal_metadata_config_shamir_mismatch_logs_and_stays_sealed() {
         Arc::new(peer_storage),
         Arc::new(AutoSeal::new_uninitialized(None)),
         Arc::new(CipherRegistry::new_default()),
-        Arc::new(FaultableAuditSink::new()),
+        shamir_audit.clone(),
         Arc::new(MockClock::new(start_time())),
     );
 
@@ -6270,9 +6281,470 @@ async fn sync_seal_metadata_config_shamir_mismatch_logs_and_stays_sealed() {
     assert_eq!(status.seal_type, "mock_kms");
     shamir_peer.sync_seal_metadata_from_storage().await.unwrap();
     assert_eq!(shamir_peer.seal_status().await.state, SealState::Sealed);
+    assert!(
+        shamir_audit
+            .events()
+            .iter()
+            .all(|e| e.action != "sys.auto_unseal_failed"),
+        "config mismatch must warn without spawning or emitting sys.auto_unseal_failed"
+    );
+
+    // Reverse mismatch: pkcs11_uds-configured node receiving mock_kms metadata must also
+    // stay Sealed without emitting sys.auto_unseal_failed.
+    let other_wrapper = Arc::new(FlakyAutoJoinWrapper::new(
+        "pkcs11_uds",
+        "other-key",
+        0x21,
+        0,
+    ));
+    let other_audit = Arc::new(FaultableAuditSink::new());
+    let other_peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-other-seal".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner,
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            other_wrapper.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        other_audit.clone(),
+        Arc::new(MockClock::new(start_time())),
+    );
+    other_peer.sync_seal_metadata_from_storage().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(other_peer.seal_status().await.state, SealState::Sealed);
+    assert_eq!(other_wrapper.attempts(), 0);
+    assert!(other_audit
+        .events()
+        .iter()
+        .all(|e| e.action != "sys.auto_unseal_failed"));
 
     shamir_peer.shutdown_background_tasks();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), bg).await;
+}
+
+struct BarrierUnwrapWrapper {
+    inner: MockRootKeyWrapper,
+    arm_unwrap_barrier: AtomicBool,
+    unwrap_entered: tokio::sync::Notify,
+    unwrap_release: tokio::sync::Notify,
+    unwrap_attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl BarrierUnwrapWrapper {
+    fn new(seal_type: &'static str, key_id: &str, key_byte: u8) -> Self {
+        Self {
+            inner: MockRootKeyWrapper::new(seal_type, key_id, key_byte),
+            arm_unwrap_barrier: AtomicBool::new(false),
+            unwrap_entered: tokio::sync::Notify::new(),
+            unwrap_release: tokio::sync::Notify::new(),
+            unwrap_attempts: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        self.unwrap_attempts.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl RootKeyWrapper for BarrierUnwrapWrapper {
+    fn seal_type(&self) -> &'static str {
+        self.inner.seal_type()
+    }
+
+    fn key_id(&self) -> &str {
+        self.inner.key_id()
+    }
+
+    async fn wrap(&self, plaintext: &SecretBytes, aad: &[u8]) -> Result<WrappedKeyBlob, CoreError> {
+        self.inner.wrap(plaintext, aad).await
+    }
+
+    async fn unwrap(&self, blob: &WrappedKeyBlob, aad: &[u8]) -> Result<SecretBytes, CoreError> {
+        self.unwrap_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.arm_unwrap_barrier.swap(false, Ordering::SeqCst) {
+            self.unwrap_entered.notify_waiters();
+            self.unwrap_release.notified().await;
+        }
+        self.inner.unwrap(blob, aad).await
+    }
+}
+
+#[tokio::test]
+async fn auto_join_drained_by_system_seal_on_shutdown_while_blocked_in_unwrap() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper0 = Arc::new(MockRootKeyWrapper::new("mock_kms", "shutdown-drain-key", 0xA1));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper0 as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(BarrierUnwrapWrapper::new(
+        "mock_kms",
+        "shutdown-drain-key",
+        0xA1,
+    ));
+    barrier.arm_unwrap_barrier.store(true, Ordering::SeqCst);
+    let peer_audit = Arc::new(FaultableAuditSink::new());
+    let peer = Arc::new(VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            auto_unseal_startup_retries: 2,
+            auto_unseal_retry_delay_secs: 0,
+            ..ServiceConfig::default()
+        },
+        inner,
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            barrier.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        peer_audit.clone(),
+        Arc::new(MockClock::new(start_time())),
+    ));
+
+    let entered = barrier.unwrap_entered.notified();
+    peer.sync_seal_metadata_from_storage().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("auto-join must enter wrapper.unwrap()");
+    assert_eq!(barrier.attempts(), 1);
+
+    // Shutdown cancels and drains the in-flight auto-join task before sealing, so even a
+    // hung KMS unwrap cannot complete after shutdown or delay sealing.
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer.system_seal_on_shutdown(),
+    )
+    .await
+    .expect("system_seal_on_shutdown must cancel and drain in-flight auto-join promptly");
+    assert!(resp.sealed);
+
+    // Release the barrier and yield; no late auto-unseal may fire afterward.
+    barrier.unwrap_release.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(barrier.attempts(), 1);
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+    assert!(peer.audit_pubkey().await.is_none());
+    assert!(peer_audit
+        .events()
+        .iter()
+        .all(|e| e.action != "sys.auto_unseal_complete" && e.action != "sys.auto_unseal_failed"));
+}
+
+#[tokio::test]
+async fn manual_seal_during_get_seal_metadata_aborts_guarded_auto_unseal_without_audit_error() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper0 = Arc::new(MockRootKeyWrapper::new("mock_kms", "get-meta-race-key", 0xB2));
+    let clock = Arc::new(MockClock::new(start_time()));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper0 as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock.clone(),
+    );
+    let init = node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = Principal {
+        id: "admin-op".into(),
+        auth_method: AuthMethod::Mtls,
+        namespace_scope: None,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec!["admin".into()],
+        direct_policy_ids: vec![init.system_admin_policy_id],
+    };
+
+    let (peer_storage, _tx) = SyncTestStorage::new(inner.clone());
+    peer_storage
+        .arm_get_meta_barrier
+        .store(true, Ordering::SeqCst);
+    let peer_storage = Arc::new(peer_storage);
+    let peer_wrapper = Arc::new(BarrierUnwrapWrapper::new(
+        "mock_kms",
+        "get-meta-race-key",
+        0xB2,
+    ));
+    let peer_audit = Arc::new(FaultableAuditSink::new());
+    let meta = inner.get_seal_metadata().await.unwrap().unwrap();
+    let peer = Arc::new(VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        peer_storage.clone(),
+        Arc::new(AutoSeal::new_sealed(
+            meta,
+            Some(peer_wrapper.clone() as Arc<dyn RootKeyWrapper>),
+        )),
+        Arc::new(CipherRegistry::new_default()),
+        peer_audit.clone(),
+        clock,
+    ));
+
+    let entered = peer_storage.get_meta_entered.notified();
+    let peer_task = peer.clone();
+    let task = tokio::spawn(async move { peer_task.auto_unseal_if_not_manually_sealed(0).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("guarded auto_unseal must enter get_seal_metadata()");
+
+    peer.seal(&ctx(admin, "r-seal-in-get-meta")).await.unwrap();
+    assert_eq!(peer.manual_seal_count(), 1);
+    peer_storage.get_meta_release.notify_waiters();
+
+    let err = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("guarded auto_unseal timed out")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Sealed));
+    assert_eq!(peer_wrapper.attempts(), 0);
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+    assert!(peer.audit_pubkey().await.is_none());
+    assert!(peer_audit
+        .events()
+        .iter()
+        .all(|e| e.action != "sys.auto_unseal_failed"));
+}
+
+#[tokio::test]
+async fn manual_seal_during_unwrap_rolls_back_guarded_auto_unseal() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper0 = Arc::new(MockRootKeyWrapper::new("mock_kms", "unwrap-race-key", 0xC3));
+    let clock = Arc::new(MockClock::new(start_time()));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper0 as Arc<dyn RootKeyWrapper>,
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock.clone(),
+    );
+    let init = node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+    let admin = Principal {
+        id: "admin-op".into(),
+        auth_method: AuthMethod::Mtls,
+        namespace_scope: None,
+        allowed_namespaces: vec!["default".into()],
+        roles: vec!["admin".into()],
+        direct_policy_ids: vec![init.system_admin_policy_id],
+    };
+
+    let barrier = Arc::new(BarrierUnwrapWrapper::new(
+        "mock_kms",
+        "unwrap-race-key",
+        0xC3,
+    ));
+    barrier.arm_unwrap_barrier.store(true, Ordering::SeqCst);
+    let meta = inner.get_seal_metadata().await.unwrap().unwrap();
+    let peer = Arc::new(VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner,
+        Arc::new(AutoSeal::new_sealed(
+            meta,
+            Some(barrier.clone() as Arc<dyn RootKeyWrapper>),
+        )),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        clock,
+    ));
+
+    let entered = barrier.unwrap_entered.notified();
+    let peer_task = peer.clone();
+    let task = tokio::spawn(async move { peer_task.auto_unseal_if_not_manually_sealed(0).await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+        .await
+        .expect("guarded auto_unseal must enter wrapper.unwrap()");
+
+    peer.seal(&ctx(admin, "r-seal-in-unwrap")).await.unwrap();
+    barrier.unwrap_release.notify_waiters();
+
+    let err = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("guarded auto_unseal timed out")
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Sealed));
+    assert_eq!(peer.seal_status().await.state, SealState::Sealed);
+    assert!(peer.audit_pubkey().await.is_none());
+}
+
+struct ConflictOnceSeal {
+    inner: AutoSeal,
+    fail_once: AtomicBool,
+}
+
+#[async_trait]
+impl Seal for ConflictOnceSeal {
+    fn seal_type(&self) -> &'static str {
+        self.inner.seal_type()
+    }
+    fn auto_unseal_enabled(&self) -> bool {
+        self.inner.auto_unseal_enabled()
+    }
+    async fn state(&self) -> SealState {
+        self.inner.state().await
+    }
+    fn progress(&self) -> u8 {
+        self.inner.progress()
+    }
+    fn metadata(&self) -> Option<SealMetadata> {
+        self.inner.metadata()
+    }
+    async fn initialize(&self, config: SealInitConfig) -> Result<SealInitOutput, CoreError> {
+        self.inner.initialize(config).await
+    }
+    async fn submit_unseal_share(&self, share: SecretBytes) -> Result<UnsealProgress, CoreError> {
+        self.inner.submit_unseal_share(share).await
+    }
+    async fn auto_unseal(&self) -> Result<(), CoreError> {
+        if self.fail_once.swap(false, Ordering::SeqCst) {
+            return Err(CoreError::Conflict(
+                "seal state or metadata changed during auto-unseal; retry".into(),
+            ));
+        }
+        self.inner.auto_unseal().await
+    }
+    async fn reload_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
+        self.inner.reload_metadata(metadata).await
+    }
+    async fn sync_metadata(&self, metadata: SealMetadata) -> Result<SealState, CoreError> {
+        self.inner.sync_metadata(metadata).await
+    }
+    async fn seal(&self) -> Result<(), CoreError> {
+        self.inner.seal().await
+    }
+    async fn root_key(&self) -> Result<SecretBytes, CoreError> {
+        self.inner.root_key().await
+    }
+    async fn reset_progress(&self) -> Result<(), CoreError> {
+        self.inner.reset_progress().await
+    }
+    async fn prepare_rekey(
+        &self,
+        shares: &[SecretBytes],
+        new_config: SealInitConfig,
+    ) -> Result<SealInitOutput, CoreError> {
+        self.inner.prepare_rekey(shares, new_config).await
+    }
+    async fn commit_rekey_metadata(&self, metadata: SealMetadata) -> Result<(), CoreError> {
+        self.inner.commit_rekey_metadata(metadata).await
+    }
+    async fn prepare_seal_migration(
+        &self,
+        shares: &[SecretBytes],
+        target: SealMigrationTarget,
+    ) -> Result<SealMetadata, CoreError> {
+        self.inner.prepare_seal_migration(shares, target).await
+    }
+}
+
+#[tokio::test]
+async fn auto_join_retries_transient_conflict_error() {
+    let inner = Arc::new(InMemoryStorage::new());
+    let wrapper = Arc::new(MockRootKeyWrapper::new("mock_kms", "conflict-retry-key", 0xD4));
+    let node0 = VaultService::new(
+        ServiceConfig {
+            node_id: "node-0".into(),
+            enable_scheduler: false,
+            ..ServiceConfig::default()
+        },
+        inner.clone(),
+        Arc::new(AutoSeal::new_uninitialized(Some(
+            wrapper.clone() as Arc<dyn RootKeyWrapper>
+        ))),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+    node0
+        .init(InitRequest {
+            threshold: 2,
+            shares: 3,
+        })
+        .await
+        .unwrap();
+
+    let seal = Arc::new(ConflictOnceSeal {
+        inner: AutoSeal::new_uninitialized(Some(wrapper as Arc<dyn RootKeyWrapper>)),
+        fail_once: AtomicBool::new(true),
+    });
+    let peer = VaultService::new(
+        ServiceConfig {
+            node_id: "node-1".into(),
+            enable_scheduler: false,
+            auto_unseal_startup_retries: 2,
+            auto_unseal_retry_delay_secs: 0,
+            ..ServiceConfig::default()
+        },
+        inner,
+        seal.clone(),
+        Arc::new(CipherRegistry::new_default()),
+        Arc::new(FaultableAuditSink::new()),
+        Arc::new(MockClock::new(start_time())),
+    );
+
+    peer.sync_seal_metadata_from_storage().await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while peer.seal_status().await.state != SealState::Unsealed {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "auto-join must retry transient CoreError::Conflict"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!seal.fail_once.load(Ordering::SeqCst));
+    assert!(peer.audit_pubkey().await.is_some());
 }
 
 #[test]

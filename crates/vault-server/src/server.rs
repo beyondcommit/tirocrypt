@@ -605,11 +605,12 @@ async fn attempt_startup_auto_unseal(
         }
 
         let outcome = tokio::select! {
-            res = service.auto_unseal() => res,
+            biased;
             _ = wait_for_watch_shutdown(shutdown_rx.clone()) => {
                 tracing::info!("startup auto-unseal cancelled by shutdown signal");
                 return false;
             }
+            res = service.auto_unseal_if_not_manually_sealed(initial_manual_seal) => res,
         };
 
         match outcome {
@@ -623,12 +624,19 @@ async fn attempt_startup_auto_unseal(
                 return true;
             }
             Err(err) => {
+                if *shutdown_rx.borrow() {
+                    tracing::info!("startup auto-unseal cancelled by shutdown signal");
+                    return false;
+                }
                 if service.manual_seal_count() != initial_manual_seal {
                     tracing::info!("startup auto-unseal cancelled after manual seal");
                     return false;
                 }
                 if service.health().await.seal_state == vault_core::SealState::Unsealed {
                     return true;
+                }
+                if matches!(err, vault_core::CoreError::Sealed) {
+                    return false;
                 }
                 if attempt < total_attempts {
                     tracing::warn!(
