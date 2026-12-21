@@ -2707,3 +2707,116 @@ async fn transit_compat_encrypt_decrypt_datakey_and_rotate() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn policy_validate_dry_run_rest_and_grpc_does_not_persist() {
+    let (service, auth) = build_stack();
+    let (addr, handle) = spawn_rest(
+        service.clone(),
+        auth.clone(),
+        RestConfig::default(),
+    )
+    .await;
+    let (grpc_addr, grpc_handle) = spawn_grpc(service, auth).await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    let init_resp: Value = client
+        .post(format!("{base}/v1/sys/init"))
+        .json(&json!({ "threshold": 1, "shares": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = init_resp["bootstrap_token"].as_str().unwrap().to_string();
+    client
+        .post(format!("{base}/v1/sys/unseal"))
+        .json(&json!({ "share": init_resp["shares"][0] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let rules = json!([{
+        "effect": "Allow",
+        "key_spec_pattern": "app-*",
+        "actions": ["Encrypt", "Decrypt"]
+    }]);
+    let valid: Value = client
+        .post(format!("{base}/v1/namespaces/default/policies/validate"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "candidate", "rules": rules }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(valid["valid"], true);
+    assert_eq!(valid["name"], "candidate");
+    assert_eq!(valid["rule_count"], 1);
+
+    let missing = client
+        .get(format!("{base}/v1/namespaces/default/policies/candidate"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let invalid = client
+        .post(format!("{base}/v1/namespaces/default/policies/validate"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "rules": [{
+                "effect": "Allow",
+                "key_spec_pattern": "app-*-bad",
+                "actions": ["Encrypt"]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let mut grpc = VaultServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+    let grpc_valid = grpc
+        .validate_policy(with_bearer(
+            proto::ValidatePolicyRequest {
+                namespace: "default".into(),
+                name: Some("grpc-candidate".into()),
+                rules: vec![proto::PolicyRule {
+                    effect: ProtoEffect::Allow as i32,
+                    key_spec_pattern: "app-*".into(),
+                    actions: vec![ProtoAction::Encrypt as i32],
+                }],
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(grpc_valid.valid);
+    assert_eq!(grpc_valid.name.as_deref(), Some("grpc-candidate"));
+    assert_eq!(grpc_valid.rule_count, 1);
+
+    let missing_grpc = client
+        .get(format!("{base}/v1/namespaces/default/policies/grpc-candidate"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_grpc.status(), StatusCode::NOT_FOUND);
+
+    grpc_handle.abort();
+    handle.abort();
+}

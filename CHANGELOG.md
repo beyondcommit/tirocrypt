@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added dry-run policy validation across REST, gRPC, CLI, and OpenAPI without persisting policy changes.
+
 - Relicensed the project from MIT to Apache License 2.0 (`LICENSE`, workspace `license = "Apache-2.0"`, SDK package metadata).
 
 - Added Rust SDK (`crates/vault-sdk`) with remote encrypt/decrypt, local `tcsdk:v1:` envelope encryption, and a TTL-bounded zeroizing DEK cache; design in `docs/superpowers/specs/2026-12-20-sdk-transit-design.md`.

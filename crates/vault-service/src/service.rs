@@ -199,6 +199,22 @@ pub struct CreatePolicyRequest {
     pub rules: Vec<PolicyRule>,
 }
 
+/// Request to dry-run validate policy rules without persisting a policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatePolicyRequest {
+    pub namespace: String,
+    pub name: Option<String>,
+    pub rules: Vec<PolicyRule>,
+}
+
+/// Result of a successful policy dry-run validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyValidation {
+    pub name: Option<String>,
+    pub valid: bool,
+    pub rule_count: usize,
+}
+
 /// Request to bind an existing policy to a principal or role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindPolicyRequest {
@@ -2756,6 +2772,37 @@ impl VaultService {
         self.audit_ok(ctx, Some(ns.id), "policy.create", None, None, None)
             .await?;
         Ok(policy)
+    }
+
+    /// Dry-run validates policy rules without persisting or auditing a change.
+    pub async fn validate_policy(
+        &self,
+        ctx: &RequestContext,
+        req: ValidatePolicyRequest,
+    ) -> Result<PolicyValidation, CoreError> {
+        self.ensure_unsealed().await?;
+        let ns = self.resolve_namespace(&req.namespace).await?;
+        self.authorize_namespace(ctx, &ns, "*", Action::PolicyAdmin)
+            .await?;
+        self.enforce_system_admin_escalation_guard(ctx, &ns, &req.rules)
+            .await?;
+
+        if let Some(name) = &req.name {
+            if name.trim().is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "policy name must not be empty".into(),
+                ));
+            }
+        }
+        for rule in &req.rules {
+            validate_rule_pattern(&rule.key_spec_pattern)?;
+        }
+
+        Ok(PolicyValidation {
+            name: req.name,
+            valid: true,
+            rule_count: req.rules.len(),
+        })
     }
 
     /// Updates a policy's rules in place while preserving its bindings.

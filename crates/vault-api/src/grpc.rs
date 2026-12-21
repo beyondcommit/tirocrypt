@@ -18,7 +18,8 @@ use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
     GenerateDataKeyRequest, InitRequest, RekeyInitRequest, RekeyUpdateRequest, RequestContext,
-    RewrapRequest, SealStatusResponse, UpdateKeySpecPolicyRequest, VaultService,
+    RewrapRequest, SealStatusResponse, UpdateKeySpecPolicyRequest, ValidatePolicyRequest,
+    VaultService,
 };
 use tonic::{Code, Request, Response, Status};
 use uuid::Uuid;
@@ -1340,6 +1341,45 @@ impl TonicVaultService for GrpcVaultService {
             .map(|policy| Response::new(to_proto_policy(policy)))
             .map_err(to_tonic_status);
         self.finish("policy_create", started, res)
+    }
+
+    async fn validate_policy(
+        &self,
+        request: Request<proto::ValidatePolicyRequest>,
+    ) -> Result<Response<proto::PolicyValidation>, Status> {
+        let started = Instant::now();
+        if let Err(status) = self.check_rate_limit(self.client_ip(&request), RateTier::General) {
+            return self.finish("policy_validate", started, Err(status));
+        }
+        let ctx = match self.authenticate(&request).await {
+            Ok(c) => c,
+            Err(status) => return self.finish("policy_validate", started, Err(status)),
+        };
+        let req = request.into_inner();
+        let rules = match parse_policy_rules(req.rules) {
+            Ok(r) => r,
+            Err(err) => return self.finish("policy_validate", started, Err(to_tonic_status(err))),
+        };
+        let res = self
+            .service
+            .validate_policy(
+                &ctx,
+                ValidatePolicyRequest {
+                    namespace: req.namespace,
+                    name: req.name,
+                    rules,
+                },
+            )
+            .await
+            .map(|validation| {
+                Response::new(proto::PolicyValidation {
+                    name: validation.name,
+                    valid: validation.valid,
+                    rule_count: validation.rule_count as u64,
+                })
+            })
+            .map_err(to_tonic_status);
+        self.finish("policy_validate", started, res)
     }
 
     async fn update_policy(

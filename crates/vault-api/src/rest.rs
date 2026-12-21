@@ -30,6 +30,7 @@ use vault_crypto::{decode_rest, encode_hex_32, encode_rest};
 use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
+    ValidatePolicyRequest,
     GenerateDataKeyRequest, InitRequest, RekeyInitRequest, RekeyUpdateRequest, RequestContext,
     RewrapRequest, SealStatusResponse, UpdateKeySpecPolicyRequest, VaultService,
 };
@@ -528,6 +529,10 @@ pub fn build_router(
         .route(
             "/v1/namespaces/{ns}/policies",
             post(create_policy).get(list_policies),
+        )
+        .route(
+            "/v1/namespaces/{ns}/policies/validate",
+            post(validate_policy),
         )
         .route(
             "/v1/namespaces/{ns}/policies/{name}",
@@ -1615,6 +1620,65 @@ async fn create_policy(
         Err(err) => to_http_response(err),
     };
     finish(&state, "policy_create", started, resp)
+}
+
+#[derive(Deserialize)]
+struct ValidatePolicyBody {
+    name: Option<String>,
+    rules: Vec<PolicyRule>,
+}
+
+#[derive(Serialize)]
+struct ValidatePolicyResponse {
+    name: Option<String>,
+    valid: bool,
+    rule_count: usize,
+}
+
+async fn validate_policy(
+    State(state): State<AppState>,
+    ApiPath(ns): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<ValidatePolicyBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match authenticate(
+        &state,
+        &headers,
+        peer.as_ref().map(|e| &e.0),
+        connect_info.as_ref().map(|e| &e.0),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "policy_validate", started, to_http_response(err)),
+    };
+    let resp = match state
+        .service
+        .validate_policy(
+            &ctx,
+            ValidatePolicyRequest {
+                namespace: ns,
+                name: body.name,
+                rules: body.rules,
+            },
+        )
+        .await
+    {
+        Ok(validation) => (
+            StatusCode::OK,
+            Json(ValidatePolicyResponse {
+                name: validation.name,
+                valid: validation.valid,
+                rule_count: validation.rule_count,
+            }),
+        )
+            .into_response(),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "policy_validate", started, resp)
 }
 
 async fn update_policy(

@@ -21,7 +21,7 @@ pub use service::{
     CreatePolicyRequest, CreateTokenRequest, CreateTokenResponse, DecryptDataKeyRequest,
     DecryptDataKeyResponse, DecryptRequest, DecryptResponse, EncryptRequest, EncryptResponse,
     GenerateDataKeyRequest, GenerateDataKeyResponse, HealthResponse, InitRequest, InitResponse,
-    RekeyInitRequest, RekeyInitResponse, RekeyUpdateRequest, RekeyUpdateResponse, RequestContext,
-    RewrapRequest, RewrapResponse, SealResponse, SealStatusResponse, UpdateKeySpecPolicyRequest,
-    VaultService,
+    PolicyValidation, RekeyInitRequest, RekeyInitResponse, RekeyUpdateRequest, RekeyUpdateResponse,
+    RequestContext, RewrapRequest, RewrapResponse, SealResponse, SealStatusResponse,
+    UpdateKeySpecPolicyRequest, ValidatePolicyRequest, VaultService,
 };

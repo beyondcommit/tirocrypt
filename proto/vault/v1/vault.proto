@@ -37,6 +37,7 @@ service VaultService {
 
   // Control Plane: Policies & Bindings
   rpc CreatePolicy(CreatePolicyRequest) returns (Policy);
+  rpc ValidatePolicy(ValidatePolicyRequest) returns (PolicyValidation);
   rpc UpdatePolicy(UpdatePolicyRequest) returns (Policy);
   rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
   rpc GetPolicy(GetPolicyRequest) returns (Policy);
@@ -434,6 +435,18 @@ message UpdatePolicyRequest {
   string namespace = 1;
   string name = 2;
   repeated PolicyRule rules = 3;
+}
+
+message ValidatePolicyRequest {
+  string namespace = 1;
+  optional string name = 2;
+  repeated PolicyRule rules = 3;
+}
+
+message PolicyValidation {
+  optional string name = 1;
+  bool valid = 2;
+  uint64 rule_count = 3;
 }
 
 message ListPoliciesRequest {

@@ -744,6 +744,35 @@ paths:
           type: integer
           minimum: 0
           maximum: 18446744073709551615
+  /v1/namespaces/{ns}/policies/validate:
+    post:
+      operationId: validate_policy
+      summary: Dry-run validate policy rules without persistence
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyValidation'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ValidatePolicyBody'
   /v1/namespaces/{ns}/policies/{name}:
     get:
       operationId: get_policy
@@ -1965,6 +1994,35 @@ components:
             $ref: '#/components/schemas/PolicyRule'
       required:
       - rules
+    ValidatePolicyBody:
+      type: object
+      properties:
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyRule'
+      required:
+      - rules
+    PolicyValidation:
+      type: object
+      properties:
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+        valid:
+          type: boolean
+        rule_count:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+      required:
+      - valid
+      - rule_count
     BindPolicyBody:
       type: object
       properties:

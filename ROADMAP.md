@@ -154,7 +154,7 @@ flowchart TD
 - [x] IAM-002: Deny-by-default, tenant isolation, scoped encrypt/decrypt/rewrap permissions and separate administrative identities.
 - [x] IAM-003: Rate limits, quotas, input boundaries, per-key operation counters and bulk reveal controls; trusted context derived from authenticated identity. Prevent unrestricted encryption/decryption oracle access, enumerate-resistant errors and unauthorized cross-policy lookups.
 - [ ] POL-001 (partial — versioned RBAC policies exist; declarative JSON/YAML policy files and GitOps dry-run do not): Versioned declarative JSON/YAML policies, explicit algorithm, field/tenant scope, key reference, context and authorization.
-- [ ] POL-002 (partial — schema validation and immutable audit exist; dry-run/GitOps change review do not): Policy schema validation, immutable versions, dry-run, GitOps and change review.
+- [ ] POL-002 (partial — schema validation, immutable audit, and policy dry-run validation now ship across service, REST, gRPC, CLI, and OpenAPI; GitOps change review does not): Policy schema validation, immutable versions, dry-run, GitOps and change review.
 - [x] API-001: REST/OpenAPI, structured error contract, bounded requests and idempotency semantics where applicable.
 - [x] API-002: Batch encrypt/decrypt with record-level outcomes, request caps and clear atomicity semantics.
 - [x] API-003: Health/readiness, capabilities, policy validation, redacted audit and trace correlation. Define audit availability and backpressure: sensitive reveal operations fail closed if required security evidence cannot be recorded.

@@ -23,8 +23,8 @@ use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
     GenerateDataKeyRequest, InitRequest, KeyCache, RekeyInitRequest, RekeyUpdateRequest,
-    RequestContext, RewrapRequest, ServiceConfig, UpdateKeySpecPolicyRequest, VaultMetrics,
-    VaultService,
+    RequestContext, RewrapRequest, ServiceConfig, UpdateKeySpecPolicyRequest, ValidatePolicyRequest,
+    VaultMetrics, VaultService,
 };
 use vault_storage::InMemoryStorage;
 use uuid::Uuid;
@@ -6745,6 +6745,113 @@ async fn auto_join_retries_transient_conflict_error() {
     }
     assert!(!seal.fail_once.load(Ordering::SeqCst));
     assert!(peer.audit_pubkey().await.is_some());
+}
+
+#[tokio::test]
+async fn validate_policy_dry_run_valid_rejects_escalation_and_does_not_persist() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+
+    let valid = h
+        .service
+        .validate_policy(
+            &ctx(admin.clone(), "r-validate-policy"),
+            ValidatePolicyRequest {
+                namespace: "default".into(),
+                name: Some("candidate".into()),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "app-*".into(),
+                    actions: vec![Action::Encrypt, Action::Decrypt],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(valid.valid);
+    assert_eq!(valid.name.as_deref(), Some("candidate"));
+    assert_eq!(valid.rule_count, 1);
+    assert!(matches!(
+        h.service
+            .get_policy(&ctx(admin.clone(), "r-validate-get"), "default".into(), "candidate".into())
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    assert!(matches!(
+        h.service
+            .validate_policy(
+                &ctx(admin.clone(), "r-validate-invalid"),
+                ValidatePolicyRequest {
+                    namespace: "default".into(),
+                    name: Some("candidate".into()),
+                    rules: vec![PolicyRule {
+                        effect: Effect::Allow,
+                        key_spec_pattern: "app-*-bad".into(),
+                        actions: vec![Action::Encrypt],
+                    }],
+                },
+            )
+            .await,
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    let pol_admin_policy = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "r-validate-pa-policy"),
+            CreatePolicyRequest {
+                namespace: "default".into(),
+                name: "pol-admin".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::PolicyAdmin],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let pol_admin_token = h
+        .service
+        .create_token(
+            &ctx(admin.clone(), "r-validate-pa-token"),
+            CreateTokenRequest {
+                namespace: "default".into(),
+                name: "pol-admin-svc".into(),
+                policy_ids: vec![pol_admin_policy.id],
+                ttl_secs: 3_600,
+            },
+        )
+        .await
+        .unwrap();
+    let pol_admin = h
+        .auth
+        .authenticate(&AuthRequest {
+            bearer_token: Some(pol_admin_token.token),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        h.service
+            .validate_policy(
+                &ctx(pol_admin, "r-validate-escalation"),
+                ValidatePolicyRequest {
+                    namespace: "default".into(),
+                    name: None,
+                    rules: vec![PolicyRule {
+                        effect: Effect::Allow,
+                        key_spec_pattern: "*".into(),
+                        actions: vec![Action::SystemAdmin],
+                    }],
+                },
+            )
+            .await
+            .unwrap_err(),
+        CoreError::PermissionDenied
+    );
 }
 
 #[test]

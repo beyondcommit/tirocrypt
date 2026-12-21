@@ -315,6 +315,20 @@ pub enum PolicyCommand {
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
     },
+    /// Dry-run validate policy rules without creating a policy.
+    Validate {
+        name: Option<String>,
+        #[arg(long, conflicts_with = "rules_file")]
+        rules_json: Option<String>,
+        #[arg(long)]
+        rules_file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = EffectArg::Allow)]
+        effect: EffectArg,
+        #[arg(long)]
+        pattern: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        actions: Vec<String>,
+    },
     /// Update an existing policy's rules (PUT).
     Update {
         name: String,
@@ -1203,6 +1217,25 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 let res = client
                     .post_json(
                         &format!("/v1/namespaces/{namespace}/policies"),
+                        &json!({ "name": name, "rules": rules }),
+                        true,
+                    )
+                    .await?;
+                print_json(&res)
+            }
+            PolicyCommand::Validate {
+                name,
+                rules_json,
+                rules_file,
+                effect,
+                pattern,
+                actions,
+            } => {
+                let rules =
+                    resolve_policy_rules(rules_json, rules_file, effect, pattern, actions)?;
+                let res = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/policies/validate"),
                         &json!({ "name": name, "rules": rules }),
                         true,
                     )
