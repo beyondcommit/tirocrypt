@@ -51,10 +51,13 @@ See the [reproduction instructions](../../../deploy/helm/tirocrypt/README.md).
 
 - [x] Next milestone — PKCS#11 auto-unseal with SoftHSM, an HTTP/KMS seal wrapper and Shamir recovery (`c9d9403`).
 - [ ] Validate encrypted backup restoration, vault/node loss and high availability (`9687ece..3b19a15`: cross-node seal sync, external cloud-managed Postgres HA Helm chart, 3-node Postgres HA/DR and SQLite encrypted backup/restore verified via `scripts/check-ha-backup.py`; live Minikube KMS v2 `--vault-loss` scripted in `scripts/check-kms-etcd.py` and pending local Minikube run; PostgreSQL HA itself is out of scope and handled by cloud-managed PostgreSQL).
-- [ ] Obtain independent FF1 review before production use.
+  - 2026-12-20 resume: HA suite passes locally with PG16-matched client tools; CI on `583494f` failed in `ha-backup-dr` because the runner's PG17+ `pg_dump` is incompatible with the PG16 service (`transaction_timeout` / archive header). Fixed by pinning `postgresql-client-16` in CI (`1da4a0b`).
+- [ ] Obtain independent FF1 review before production use. *(external gate — no code change can close this)*
 - [ ] Exercise a tagged release end to end and verify signed artifacts, provenance and SBOMs. Confirm repository protections and private vulnerability reporting before public launch.
+  - 2026-12-20 resume: local dry-run green (release tarballs for `tirocrypt` + `tirocrypt-pkcs11` built, checksummed, smoke-tested; both Docker images build). GitHub checks: repository is private on a plan without branch protection/rulesets (403) and private vulnerability reporting returns 404 — both need a plan upgrade or public launch decision. Real `v0.1.0` tag pending green CI on the fix commit.
 - [ ] Build Rust, Go, TypeScript and Python SDKs with local DEK caching and a Vault/OpenBao Transit compatibility layer.
-- [ ] Add S3 WORM and RFC 3161 audit anchoring, Portal evidence bundles, hybrid ML-KEM wrapping and comparative benchmarks.
+  - 2026-12-20 resume: design approved in `docs/superpowers/specs/2026-12-20-sdk-transit-design.md`; Rust reference SDK (`crates/vault-sdk`) delivered with DEK cache (TTL + bounded eviction, zeroized) and live `--dev` smoke. Go/TypeScript/Python SDKs and the server-side Transit shim remain.
+- [ ] Add S3 WORM and RFC 3161 audit anchoring, Portal evidence bundles, hybrid ML-KEM wrapping and comparative benchmarks. *(not started)*
 
 ## Global Constraints
 

@@ -1,0 +1,470 @@
+#![forbid(unsafe_code)]
+//! Rust SDK for TiroCrypt.
+//!
+//! Remote operations call the REST API; bulk data can use local envelope
+//! encryption (`encrypt_local` / `decrypt_local`) backed by vault-issued
+//! data keys cached for a bounded TTL. See
+//! `docs/superpowers/specs/2026-12-20-sdk-transit-design.md`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+pub const LOCAL_ENVELOPE_PREFIX: &str = "tcsdk:v1:";
+const LOCAL_AAD_DOMAIN: &[u8] = b"tirocrypt-sdk:v1";
+
+#[derive(Debug)]
+pub enum SdkError {
+    Http(String),
+    Api { status: u16, message: String },
+    InvalidInput(String),
+    Crypto(String),
+}
+
+impl std::fmt::Display for SdkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(m) => write!(f, "http error: {m}"),
+            Self::Api { status, message } => write!(f, "api error {status}: {message}"),
+            Self::InvalidInput(m) => write!(f, "invalid input: {m}"),
+            Self::Crypto(m) => write!(f, "crypto error: {m}"),
+        }
+    }
+}
+impl std::error::Error for SdkError {}
+
+pub type Result<T> = std::result::Result<T, SdkError>;
+
+#[derive(Clone)]
+pub struct ClientConfig {
+    pub base_url: String,
+    pub token: Option<Zeroizing<String>>,
+    pub dek_cache_ttl: Duration,
+    pub dek_cache_max_entries: usize,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://127.0.0.1:8200".into(),
+            token: None,
+            dek_cache_ttl: Duration::from_secs(300),
+            dek_cache_max_entries: 128,
+        }
+    }
+}
+
+struct CachedDek {
+    plaintext: Zeroizing<[u8; 32]>,
+    wrapped: String,
+    key_version: u32,
+    expires_at: Instant,
+}
+
+struct DekCache {
+    entries: HashMap<String, CachedDek>,
+    max_entries: usize,
+}
+
+impl DekCache {
+    fn get(&mut self, id: &str) -> Option<(Zeroizing<[u8; 32]>, String, u32)> {
+        let now = Instant::now();
+        if let Some(e) = self.entries.get(id) {
+            if e.expires_at > now {
+                return Some((Zeroizing::new(*e.plaintext), e.wrapped.clone(), e.key_version));
+            }
+        }
+        self.entries.remove(id);
+        None
+    }
+
+    fn put(&mut self, id: String, dek: CachedDek) {
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&id) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(id, dek);
+    }
+}
+
+fn cache_id(namespace: &str, key: &str, aad: &[u8]) -> String {
+    format!("{namespace}\u{0}{key}\u{0}{}", STANDARD.encode(aad))
+}
+
+fn local_aad(namespace: &str, key: &str, aad: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(LOCAL_AAD_DOMAIN.len() + namespace.len() + key.len() + aad.len() + 3);
+    v.extend_from_slice(LOCAL_AAD_DOMAIN);
+    v.push(0);
+    v.extend_from_slice(namespace.as_bytes());
+    v.push(0);
+    v.extend_from_slice(key.as_bytes());
+    v.push(0);
+    v.extend_from_slice(aad);
+    v
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    base_url: String,
+    token: Option<Zeroizing<String>>,
+    ttl: Duration,
+    cache: Mutex<DekCache>,
+}
+
+#[derive(Deserialize)]
+struct EncryptResp {
+    ciphertext: String,
+    key_version: u32,
+}
+
+#[derive(Deserialize)]
+struct DecryptResp {
+    plaintext: String,
+    #[allow(dead_code)]
+    key_version: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct DataKeyResp {
+    plaintext_key: Option<String>,
+    wrapped_key: String,
+    key_version: u32,
+}
+
+#[derive(Deserialize)]
+struct UnwrapResp {
+    plaintext_key: String,
+    #[allow(dead_code)]
+    key_version: u32,
+}
+
+impl Client {
+    pub fn new(cfg: ClientConfig) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .use_rustls_tls()
+            .build()
+            .map_err(|e| SdkError::Http(e.to_string()))?;
+        Ok(Self {
+            http,
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            token: cfg.token,
+            ttl: cfg.dek_cache_ttl,
+            cache: Mutex::new(DekCache {
+                entries: HashMap::new(),
+                max_entries: cfg.dek_cache_max_entries.max(1),
+            }),
+        })
+    }
+
+    async fn post<T: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<R> {
+        let mut req = self
+            .http
+            .post(format!("{}{path}", self.base_url))
+            .json(body);
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t.as_str());
+        }
+        let resp = req.send().await.map_err(|e| SdkError::Http(e.to_string()))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| SdkError::Http(e.to_string()))?;
+        if !status.is_success() {
+            return Err(SdkError::Api {
+                status: status.as_u16(),
+                message: text.chars().take(300).collect(),
+            });
+        }
+        serde_json::from_str(&text).map_err(|e| SdkError::Http(e.to_string()))
+    }
+
+    fn ns_key_path(&self, namespace: &str, key: &str, suffix: &str) -> String {
+        format!("/v1/namespaces/{namespace}/keys/{key}{suffix}")
+    }
+
+    /// Remote encrypt. Returns the opaque `tc:v1:` ciphertext and key version.
+    pub async fn encrypt(
+        &self,
+        namespace: &str,
+        key: &str,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<(String, u32)> {
+        let body = serde_json::json!({
+            "plaintext": STANDARD.encode(plaintext),
+            "aad": if aad.is_empty() { None } else { Some(STANDARD.encode(aad)) },
+        });
+        let r: EncryptResp = self
+            .post(&self.ns_key_path(namespace, key, "/encrypt"), &body)
+            .await?;
+        Ok((r.ciphertext, r.key_version))
+    }
+
+    /// Remote decrypt of a `tc:v1:` ciphertext.
+    pub async fn decrypt(
+        &self,
+        namespace: &str,
+        key: &str,
+        ciphertext: &str,
+        aad: &[u8],
+        key_version: Option<u32>,
+    ) -> Result<Vec<u8>> {
+        let body = serde_json::json!({
+            "ciphertext": ciphertext,
+            "aad": if aad.is_empty() { None } else { Some(STANDARD.encode(aad)) },
+            "key_version": key_version,
+        });
+        let r: DecryptResp = self
+            .post(&self.ns_key_path(namespace, key, "/decrypt"), &body)
+            .await?;
+        STANDARD
+            .decode(r.plaintext.as_bytes())
+            .map_err(|e| SdkError::InvalidInput(e.to_string()))
+    }
+
+    /// Fetch (or reuse) a data key for local envelope encryption.
+    async fn data_key(
+        &self,
+        namespace: &str,
+        key: &str,
+        aad: &[u8],
+    ) -> Result<(Zeroizing<[u8; 32]>, String, u32)> {
+        let id = cache_id(namespace, key, aad);
+        if let Some(hit) = self.cache.lock().unwrap().get(&id) {
+            return Ok(hit);
+        }
+        let body = serde_json::json!({
+            "key_bits": 256,
+            "aad": if aad.is_empty() { None } else { Some(STANDARD.encode(aad)) },
+            "return_plaintext": true,
+        });
+        let r: DataKeyResp = self
+            .post(&self.ns_key_path(namespace, key, "/datakey"), &body)
+            .await?;
+        let raw = r
+            .plaintext_key
+            .ok_or_else(|| SdkError::Crypto("vault withheld plaintext data key".into()))?;
+        let bytes = STANDARD
+            .decode(raw.as_bytes())
+            .map_err(|e| SdkError::InvalidInput(e.to_string()))?;
+        let dek: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| SdkError::Crypto("data key is not 32 bytes".into()))?;
+        let out = (Zeroizing::new(dek), r.wrapped_key.clone(), r.key_version);
+        self.cache.lock().unwrap().put(
+            id,
+            CachedDek {
+                plaintext: Zeroizing::new(dek),
+                wrapped: r.wrapped_key,
+                key_version: r.key_version,
+                expires_at: Instant::now() + self.ttl,
+            },
+        );
+        Ok(out)
+    }
+
+    async fn unwrap_data_key(
+        &self,
+        namespace: &str,
+        key: &str,
+        wrapped: &str,
+        aad: &[u8],
+        key_version: u32,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let body = serde_json::json!({
+            "wrapped_key": wrapped,
+            "aad": if aad.is_empty() { None } else { Some(STANDARD.encode(aad)) },
+            "key_version": key_version,
+        });
+        let r: UnwrapResp = self
+            .post(&self.ns_key_path(namespace, key, "/datakey/decrypt"), &body)
+            .await?;
+        let bytes = STANDARD
+            .decode(r.plaintext_key.as_bytes())
+            .map_err(|e| SdkError::InvalidInput(e.to_string()))?;
+        bytes
+            .try_into()
+            .map(Zeroizing::new)
+            .map_err(|_| SdkError::Crypto("unwrapped key is not 32 bytes".into()))
+    }
+
+    /// Local envelope encryption; only the first call per `(ns, key, aad)`
+    /// within the cache TTL contacts the vault.
+    pub async fn encrypt_local(
+        &self,
+        namespace: &str,
+        key: &str,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<String> {
+        let (dek, wrapped, kv) = self.data_key(namespace, key, aad).await?;
+        seal_local(&dek, namespace, key, plaintext, aad, &wrapped, kv)
+    }
+
+    /// Decrypt a `tcsdk:v1:` envelope, unwrapping its DEK when uncached.
+    pub async fn decrypt_local(
+        &self,
+        namespace: &str,
+        key: &str,
+        envelope: &str,
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        let rest = envelope
+            .strip_prefix(LOCAL_ENVELOPE_PREFIX)
+            .ok_or_else(|| SdkError::InvalidInput("not a tcsdk:v1 envelope".into()))?;
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 {
+            return Err(SdkError::InvalidInput("malformed tcsdk:v1 envelope".into()));
+        }
+        let key_version: u32 = parts[0]
+            .parse()
+            .map_err(|_| SdkError::InvalidInput("bad key_version in envelope".into()))?;
+        let wrapped = String::from_utf8(
+            URL_SAFE_NO_PAD
+                .decode(parts[1].as_bytes())
+                .map_err(|e| SdkError::InvalidInput(e.to_string()))?,
+        )
+        .map_err(|e| SdkError::InvalidInput(e.to_string()))?;
+        let sealed = URL_SAFE_NO_PAD
+            .decode(parts[2].as_bytes())
+            .map_err(|e| SdkError::InvalidInput(e.to_string()))?;
+        let id = cache_id(namespace, key, aad);
+        let hit = {
+            let mut guard = self.cache.lock().unwrap();
+            match guard.get(&id) {
+                Some((d, w, _)) if w == wrapped => Some(d),
+                _ => None,
+            }
+        };
+        let dek = match hit {
+            Some(d) => d,
+            None => {
+                let d = self
+                    .unwrap_data_key(namespace, key, &wrapped, aad, key_version)
+                    .await?;
+                self.cache.lock().unwrap().put(
+                    id,
+                    CachedDek {
+                        plaintext: Zeroizing::new(*d),
+                        wrapped: wrapped.clone(),
+                        key_version,
+                        expires_at: Instant::now() + self.ttl,
+                    },
+                );
+                d
+            }
+        };
+        open_local(&dek, namespace, key, &sealed, aad)
+    }
+}
+
+fn seal_local(
+    dek: &[u8; 32],
+    namespace: &str,
+    key: &str,
+    plaintext: &[u8],
+    aad: &[u8],
+    wrapped: &str,
+    key_version: u32,
+) -> Result<String> {
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek));
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &local_aad(namespace, key, aad),
+            },
+        )
+        .map_err(|e| SdkError::Crypto(e.to_string()))?;
+    let mut sealed = nonce.to_vec();
+    sealed.extend_from_slice(&ct);
+    Ok(format!(
+        "{LOCAL_ENVELOPE_PREFIX}{key_version}:{}:{}",
+        URL_SAFE_NO_PAD.encode(wrapped.as_bytes()),
+        URL_SAFE_NO_PAD.encode(sealed)
+    ))
+}
+
+fn open_local(
+    dek: &[u8; 32],
+    namespace: &str,
+    key: &str,
+    sealed: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    if sealed.len() < 12 + 16 {
+        return Err(SdkError::InvalidInput("sealed payload too short".into()));
+    }
+    let (nonce, ct) = sealed.split_at(12);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(dek));
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: &local_aad(namespace, key, aad),
+            },
+        )
+        .map_err(|e| SdkError::Crypto(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_open_round_trip_and_aad_binding() {
+        let dek = [7u8; 32];
+        let env = seal_local(&dek, "ns", "k", b"hello", b"ctx", "tc:v1:fake", 3).unwrap();
+        assert!(env.starts_with("tcsdk:v1:3:"));
+        let rest = env.strip_prefix(LOCAL_ENVELOPE_PREFIX).unwrap();
+        let parts: Vec<&str> = rest.split(':').collect();
+        assert_eq!(parts.len(), 3);
+        let sealed = URL_SAFE_NO_PAD.decode(parts[2].as_bytes()).unwrap();
+        assert_eq!(open_local(&dek, "ns", "k", &sealed, b"ctx").unwrap(), b"hello");
+        // Transplanting across key or aad must fail.
+        assert!(open_local(&dek, "ns", "other", &sealed, b"ctx").is_err());
+        assert!(open_local(&dek, "ns", "k", &sealed, b"wrong").is_err());
+        assert!(open_local(&[9u8; 32], "ns", "k", &sealed, b"ctx").is_err());
+    }
+
+    #[test]
+    fn dek_cache_expires_and_evicts_oldest() {
+        let mut cache = DekCache {
+            entries: HashMap::new(),
+            max_entries: 1,
+        };
+        let mk = |b: u8, wrapped: &str, ttl: Duration| CachedDek {
+            plaintext: Zeroizing::new([b; 32]),
+            wrapped: wrapped.into(),
+            key_version: 1,
+            expires_at: Instant::now() + ttl,
+        };
+        cache.put("a".into(), mk(1, "w-a", Duration::from_secs(60)));
+        assert!(cache.get("a").is_some());
+        cache.put("b".into(), mk(2, "w-b", Duration::from_secs(60)));
+        assert!(cache.get("a").is_none(), "oldest must be evicted at capacity");
+        assert!(cache.get("b").is_some());
+        cache.put("c".into(), mk(3, "w-c", Duration::ZERO));
+        assert!(cache.get("c").is_none(), "expired entry must miss");
+    }
+}

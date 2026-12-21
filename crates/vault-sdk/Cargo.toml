@@ -1,0 +1,22 @@
+[package]
+name = "vault-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rust SDK for TiroCrypt: remote crypto plus local envelope encryption with DEK caching"
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+rand_core.workspace = true
+reqwest.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

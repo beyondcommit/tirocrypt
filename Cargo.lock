@@ -3456,6 +3456,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vault-sdk"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "rand_core 0.6.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "vault-server"
 version = "0.1.0"
 dependencies = [
