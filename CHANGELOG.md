@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Completed DIST-004: `docs/releases.md` now documents an air-gapped configuration profile (Shamir seal, single-node SQLite, loopback listeners, no outbound telemetry) and offline dependency mirroring for source builds (`cargo vendor` plus `--offline --locked`, verified against this workspace).
+
 - Removed the patent/legal-review track (IP-001 freedom-to-operate workflow and legal gates) from the roadmap per owner decision; FF1 remains gated on independent cryptographic review only.
 
 - Added `tirocrypt-cli audit inventory`: namespace encryption inventory combining key posture, policy names, and service-token status counts (metadata only, no residency claim).

@@ -115,3 +115,43 @@ release assets — deploy the prebuilt, verified artifacts.
    cycle. Report the deployed version and digest through whatever
    change record the air-gapped environment uses; the artifacts carry
    no telemetry and phone nothing home.
+
+## Offline source builds (dependency mirroring)
+
+The prebuilt artifacts above are the supported air-gapped deployment
+path. If a source build is required, mirror the dependencies on a
+connected machine and transfer them with the source tree:
+
+1. On the connected machine, from a clean checkout of the release tag:
+   `cargo vendor vendor` and save the `.cargo/config.toml` snippet it
+   prints (it replaces the crates.io source with the `vendor/`
+   directory). Record `sha256sum Cargo.lock` in the transfer manifest.
+2. Transfer the source tree, the `vendor/` directory, the snippet, and
+   the toolchain installer for the version pinned in
+   `rust-toolchain.toml` through the same verified transfer as the
+   release assets.
+3. On the air-gapped host, install the pinned toolchain, place the
+   snippet at `.cargo/config.toml` in the checkout, and build with
+   `cargo build --release --offline --locked`. The `--locked` flag
+   refuses any dependency change, and `--offline` refuses any network
+   fetch, so a build that starts has exactly the mirrored inputs.
+   (Verified for this workspace: `cargo vendor` plus an
+   `--offline --locked` check build against the vendored sources.)
+
+## Air-gapped configuration profile
+
+A single-node air-gapped deployment needs no external service:
+
+- `TIROCRYPT_STORAGE_BACKEND=sqlite` with a local `TIROCRYPT_DATABASE_URL`;
+  no database server is contacted.
+- `TIROCRYPT_SEAL_TYPE=shamir` (the default): unsealing is a local
+  operator action with recovery shares, so no KMS endpoint is needed.
+  The `http_kms` and `pkcs11_uds` seal types contact an external
+  endpoint or helper and are only for sites that provide one locally.
+- Listeners default to loopback (`127.0.0.1:8200` REST, `127.0.0.1:8201`
+  gRPC). Widen them only to the site's isolated network, and keep the
+  metrics listener unset or loopback-only (`TIROCRYPT_METRICS_ENABLED`
+  may also be set to `false`).
+- No configuration option enables outbound telemetry; audit output is
+  the local JSON file or PostgreSQL sinks described in the
+  [operator guide](guide.md).
