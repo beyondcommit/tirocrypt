@@ -957,6 +957,68 @@ export function remediationPlan(value: unknown): RemediationAction[] {
   }));
 }
 
+export interface LineageEntry {
+  path: string;
+  kind: PiiKind;
+  basis: string;
+  action: string;
+  reversible: boolean;
+}
+
+/** POST-002 data lineage: field-policy mapping from document metadata
+ * (paths, kinds, and field names only, never values), one entry per
+ * (path, kind), sorted by path then kind. Content findings from
+ * `scanJson` (basis `"content"`) outrank field-name classification
+ * (basis `"name"`), so a leaf with any content kind gets no name
+ * entry. Protected-form string values are omitted entirely. Action
+ * and reversibility reuse `remediationPlan`'s recommended mapping.
+ * Server-side mapping is out of scope. */
+export function dataLineage(document: unknown): LineageEntry[] {
+  const entries = new Map<string, LineageEntry>();
+  const add = (path: string, kind: PiiKind, basis: string): void => {
+    const key = `${path}\0${kind}`;
+    if (!entries.has(key)) {
+      entries.set(key, { path, kind, basis, ...recommendedAction(kind) });
+    }
+  };
+  const contentKinds = new Map<string, Set<PiiKind>>();
+  for (const finding of scanJson(document)) {
+    let kinds = contentKinds.get(finding.path);
+    if (!kinds) {
+      kinds = new Set();
+      contentKinds.set(finding.path, kinds);
+    }
+    if (!kinds.has(finding.kind)) {
+      kinds.add(finding.kind);
+      add(finding.path, finding.kind, "content");
+    }
+  }
+  const walk = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => walk(item, `${path}[${i}]`));
+    } else if (node && typeof node === "object") {
+      for (const [key, sub] of Object.entries(node as Record<string, unknown>)) {
+        walk(sub, path ? `${path}.${key}` : key);
+      }
+    } else {
+      if (typeof node === "string" && isProtectedValue(node)) {
+        for (const kind of contentKinds.get(path) ?? []) {
+          entries.delete(`${path}\0${kind}`);
+        }
+        return;
+      }
+      if (contentKinds.has(path)) return;
+      const leafName = path.slice(path.lastIndexOf(".") + 1).replace(/(\[\d+\])+$/, "");
+      const kind = classifyFieldName(leafName);
+      if (kind !== null) add(path, kind, "name");
+    }
+  };
+  walk(document, "");
+  return [...entries.values()].sort((a, b) => (
+    a.path < b.path ? -1 : a.path > b.path ? 1 : a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0
+  ));
+}
+
 export type PromptAction = "leave" | "redact" | "mask" | "pseudonymize";
 
 export interface PromptPolicy {

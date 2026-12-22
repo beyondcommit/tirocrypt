@@ -1344,6 +1344,117 @@ func RemediationPlan(value any) []RemediationAction {
 	return plan
 }
 
+// LineageEntry is one data-lineage entry (POST-002): a PII-bearing
+// field path, its kind, the evidence basis, and the recommended
+// transform. Carries paths, kinds and action names only — never values.
+type LineageEntry struct {
+	Path       string
+	Kind       PiiKind
+	Basis      string
+	Action     string
+	Reversible bool
+}
+
+func lineageLeafName(path string) string {
+	leaf := path
+	if idx := strings.LastIndex(leaf, "."); idx >= 0 {
+		leaf = leaf[idx+1:]
+	}
+	if idx := strings.Index(leaf, "["); idx >= 0 {
+		leaf = leaf[:idx]
+	}
+	return leaf
+}
+
+// DataLineage builds a data-lineage / field-policy map for a document
+// (POST-002) from non-sensitive metadata. Content findings outrank
+// field-name hints: a path with content kinds gets no name entry, and
+// already-protected string fields are omitted entirely. Fields with
+// neither content nor name evidence are omitted. Entries are sorted
+// by path, then kind. Server-side field-policy mapping is out of
+// scope for this SDK helper.
+func DataLineage(document any) []LineageEntry {
+	content := make(map[string][]PiiKind)
+	for _, finding := range PostureJSON(document).UnprotectedPII {
+		kinds := content[finding.Path]
+		found := false
+		for _, k := range kinds {
+			if k == finding.Kind {
+				found = true
+				break
+			}
+		}
+		if !found {
+			content[finding.Path] = append(kinds, finding.Kind)
+		}
+	}
+	var out []LineageEntry
+	for path, kinds := range content {
+		for _, kind := range kinds {
+			action, reversible := recommendedAction(kind)
+			out = append(out, LineageEntry{
+				Path: path, Kind: kind, Basis: "content", Action: action, Reversible: reversible,
+			})
+		}
+	}
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch node := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(node))
+			for k := range node {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				child := k
+				if path != "" {
+					child = path + "." + k
+				}
+				walk(node[k], child)
+			}
+		case []any:
+			for i, item := range node {
+				walk(item, fmt.Sprintf("%s[%d]", path, i))
+			}
+		case string:
+			if isProtectedValue(node) {
+				return
+			}
+			if _, hasContent := content[path]; hasContent {
+				return
+			}
+			if kind, ok := ClassifyFieldName(lineageLeafName(path)); ok {
+				action, reversible := recommendedAction(kind)
+				out = append(out, LineageEntry{
+					Path: path, Kind: kind, Basis: "name", Action: action, Reversible: reversible,
+				})
+			}
+		default:
+			if path == "" {
+				return
+			}
+			if _, hasContent := content[path]; hasContent {
+				return
+			}
+			if kind, ok := ClassifyFieldName(lineageLeafName(path)); ok {
+				action, reversible := recommendedAction(kind)
+				out = append(out, LineageEntry{
+					Path: path, Kind: kind, Basis: "name", Action: action, Reversible: reversible,
+				})
+			}
+		}
+	}
+	walk(document, "")
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return string(out[i].Kind) < string(out[j].Kind)
+	})
+	return out
+}
+
 // ReviewDecision is one human reviewer's decision on a scan finding
 // (DISC-003).
 type ReviewDecision int

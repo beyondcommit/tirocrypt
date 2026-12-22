@@ -423,6 +423,7 @@ pub enum ClassificationBasis {
     Name,
     Format,
     FormatAndName,
+    Content,
 }
 
 impl ClassificationBasis {
@@ -431,6 +432,7 @@ impl ClassificationBasis {
             Self::Name => "name",
             Self::Format => "format",
             Self::FormatAndName => "format+name",
+            Self::Content => "content",
         }
     }
 }
@@ -845,6 +847,115 @@ pub fn remediation_plan(value: &serde_json::Value) -> Vec<RemediationAction> {
             }
         })
         .collect()
+}
+
+/// One data-lineage entry (POST-002): a PII-bearing field path, its
+/// kind, the evidence basis, and the recommended transform. Carries
+/// paths, kinds and action names only — never values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineageEntry {
+    pub path: String,
+    pub kind: PiiKind,
+    pub basis: ClassificationBasis,
+    pub action: &'static str,
+    pub reversible: bool,
+}
+
+/// Build a data-lineage / field-policy map for a document (POST-002)
+/// from non-sensitive metadata. Content findings from `scan_json`
+/// outrank field-name hints: a path with content kinds gets no name
+/// entry, and already-protected string fields are omitted entirely.
+/// Fields with neither content nor name evidence are omitted. Entries
+/// are sorted by path, then kind. Server-side field-policy mapping is
+/// out of scope for this SDK helper.
+pub fn data_lineage(document: &serde_json::Value) -> Vec<LineageEntry> {
+    let mut content: std::collections::BTreeMap<String, Vec<PiiKind>> =
+        std::collections::BTreeMap::new();
+    for finding in posture_json(document).unprotected_pii {
+        let kinds = content.entry(finding.path).or_default();
+        if !kinds.contains(&finding.kind) {
+            kinds.push(finding.kind);
+        }
+    }
+    fn leaf_name(path: &str) -> &str {
+        let tail = path.rsplit('.').next().unwrap_or(path);
+        tail.split('[').next().unwrap_or(tail)
+    }
+    fn walk(
+        value: &serde_json::Value,
+        path: String,
+        content: &std::collections::BTreeMap<String, Vec<PiiKind>>,
+        out: &mut Vec<LineageEntry>,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (name, sub) in map {
+                    let child = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    walk(sub, child, content, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, sub) in items.iter().enumerate() {
+                    walk(sub, format!("{path}[{index}]"), content, out);
+                }
+            }
+            serde_json::Value::String(text) => {
+                if is_protected_value(text) || content.contains_key(&path) {
+                    return;
+                }
+                if let Some(kind) = classify_field_name(leaf_name(&path)) {
+                    let (action, reversible) = recommended_action(kind);
+                    out.push(LineageEntry {
+                        path: path.clone(),
+                        kind,
+                        basis: ClassificationBasis::Name,
+                        action,
+                        reversible,
+                    });
+                }
+            }
+            _ => {
+                // Non-string leaves can still carry a name hint; they
+                // cannot have content findings.
+                if !path.is_empty() {
+                    if let Some(kind) = classify_field_name(leaf_name(&path)) {
+                        let (action, reversible) = recommended_action(kind);
+                        out.push(LineageEntry {
+                            path: path.clone(),
+                            kind,
+                            basis: ClassificationBasis::Name,
+                            action,
+                            reversible,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (path, kinds) in &content {
+        for kind in kinds {
+            let (action, reversible) = recommended_action(*kind);
+            out.push(LineageEntry {
+                path: path.clone(),
+                kind: *kind,
+                basis: ClassificationBasis::Content,
+                action,
+                reversible,
+            });
+        }
+    }
+    walk(document, String::new(), &content, &mut out);
+    out.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+    });
+    out
 }
 
 /// Policy action for one PII kind in prompt text (AI-001).
@@ -2579,6 +2690,30 @@ mod tests {
             .inspect_tokens("ns", "k", &[&future, "not-a-token"], b"ctx")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn data_lineage_combines_content_and_name_evidence() {
+        let doc = serde_json::json!({"user": {
+            "email_address": "a@example.com",
+            "contact_email": "not-an-email",
+            "backup_email": "tctok:v1:x",
+            "id": 7
+        }});
+        let lineage = data_lineage(&doc);
+        let got: Vec<(&str, PiiKind, &str, &str)> = lineage
+            .iter()
+            .map(|e| (e.path.as_str(), e.kind, e.basis.as_str(), e.action))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("user.contact_email", PiiKind::Email, "name", "pseudonymize"),
+                ("user.email_address", PiiKind::Email, "content", "pseudonymize"),
+            ]
+        );
+        assert!(data_lineage(&serde_json::json!({})).is_empty());
+        assert!(data_lineage(&serde_json::json!({"a": 1})).is_empty());
     }
 
     #[test]

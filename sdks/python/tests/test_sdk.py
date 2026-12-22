@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -336,6 +336,25 @@ class EnvelopeTests(unittest.TestCase):
         empty = posture_json({"amount": 42})
         self.assertEqual((empty.string_fields, empty.protected_ratio), (0, 1.0))
         self.assertEqual(remediation_plan({"amount": 42}), [])
+
+    def test_data_lineage(self):
+        document = {"user": {
+            "email_address": "a@example.com",
+            "contact_email": "not-an-email",
+            "backup_email": "tctok:v1:x",
+            "id": 7,
+        }}
+        got = data_lineage(document)
+        self.assertEqual(got, [
+            LineageEntry("user.contact_email", PiiKind.EMAIL, "name", "pseudonymize", False),
+            LineageEntry("user.email_address", PiiKind.EMAIL, "content", "pseudonymize", False),
+        ])
+        self.assertEqual(
+            [(e.path, e.kind, e.basis, e.action, e.reversible) for e in got],
+            [("user.contact_email", PiiKind.EMAIL, "name", "pseudonymize", False),
+             ("user.email_address", PiiKind.EMAIL, "content", "pseudonymize", False)])
+        self.assertNotIn("user.backup_email", [e.path for e in got])
+        self.assertEqual(data_lineage({}), [])
 
     def test_review_scan_findings(self):
         findings = [

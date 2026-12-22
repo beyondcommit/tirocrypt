@@ -960,6 +960,62 @@ def remediation_plan(value) -> list:
     ]
 
 
+@dataclass(frozen=True)
+class LineageEntry:
+    path: str
+    kind: PiiKind
+    basis: str
+    action: str
+    reversible: bool
+
+
+def data_lineage(document) -> list[LineageEntry]:
+    """POST-002 data lineage: a field-policy mapping from document
+    metadata. Each entry carries only a path, a kind, its basis, and
+    the recommended action and reversibility from
+    ``remediation_plan``'s mapping; it never includes field values.
+    Content findings (basis ``"content"``) outrank field-name
+    classification (basis ``"name"``), so a leaf field with any
+    content kind gets no name entry. Protected-form strings are
+    omitted entirely. Server-side mapping is out of scope."""
+    leaves: list = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for key, sub in node.items():
+                walk(sub, f"{path}.{key}" if path else key)
+        elif isinstance(node, list):
+            for index, sub in enumerate(node):
+                walk(sub, f"{path}[{index}]")
+        else:
+            leaves.append((path, node))
+
+    walk(document, "")
+    protected_paths = {
+        path for path, node in leaves
+        if isinstance(node, str) and _is_protected_value(node)
+    }
+    content_kinds: dict = {}
+    for finding in scan_json(document):
+        if finding.path in protected_paths:
+            continue
+        content_kinds.setdefault(finding.path, set()).add(finding.kind)
+    entries: list[LineageEntry] = []
+    for path, kinds in content_kinds.items():
+        for kind in kinds:
+            action, reversible = _RECOMMENDED_ACTIONS[kind]
+            entries.append(LineageEntry(path, kind, "content", action, reversible))
+    for path, node in leaves:
+        if path in content_kinds or path in protected_paths:
+            continue
+        leaf_name = re.sub(r"(\[\d+\])+$", "", path.rsplit(".", 1)[-1])
+        kind = classify_field_name(leaf_name)
+        if kind is not None:
+            action, reversible = _RECOMMENDED_ACTIONS[kind]
+            entries.append(LineageEntry(path, kind, "name", action, reversible))
+    return sorted(entries, key=lambda entry: (entry.path, entry.kind))
+
+
 class PromptAction:
     LEAVE = "leave"
     REDACT = "redact"

@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, dataLineage, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -238,6 +238,22 @@ test("posture and remediation plan shared fixture", () => {
   assert.equal(empty.stringFields, 0);
   assert.equal(empty.protectedRatio, 1);
   assert.deepEqual(remediationPlan({ amount: 42 }), []);
+});
+
+test("dataLineage POST-002 lineage from content and name", () => {
+  const document = {
+    user: {
+      email_address: "a@example.com",
+      contact_email: "not-an-email",
+      backup_email: "tctok:v1:x",
+      id: 7,
+    },
+  };
+  assert.deepEqual(dataLineage(document), [
+    { path: "user.contact_email", kind: "email", basis: "name", action: "pseudonymize", reversible: false },
+    { path: "user.email_address", kind: "email", basis: "content", action: "pseudonymize", reversible: false },
+  ]);
+  assert.deepEqual(dataLineage({}), []);
 });
 
 test("evaluate scan shared corpus", () => {

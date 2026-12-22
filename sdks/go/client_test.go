@@ -636,6 +636,37 @@ func TestPostureAndRemediationPlan(t *testing.T) {
 	}
 }
 
+func TestDataLineageCombinesContentAndNameEvidence(t *testing.T) {
+	doc := map[string]any{
+		"user": map[string]any{
+			"email_address": "a@example.com",
+			"contact_email": "not-an-email",
+			"backup_email":  "tctok:v1:x",
+			"token":         "tcpseudo:v1:abc",
+			"id":            7,
+		},
+	}
+	got := DataLineage(doc)
+	want := []LineageEntry{
+		{Path: "user.contact_email", Kind: PiiEmail, Basis: "name", Action: "pseudonymize", Reversible: false},
+		{Path: "user.email_address", Kind: PiiEmail, Basis: "content", Action: "pseudonymize", Reversible: false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("DataLineage: got %+v want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("entry %d: got %+v want %+v", i, got[i], want[i])
+		}
+	}
+	if got := DataLineage(map[string]any{}); len(got) != 0 {
+		t.Fatalf("empty doc must return empty: %+v", got)
+	}
+	if got := DataLineage(nil); len(got) != 0 {
+		t.Fatalf("nil doc must return empty: %+v", got)
+	}
+}
+
 func TestEvaluateScanSharedCorpus(t *testing.T) {
 	cases := []ScanCase{
 		{Text: "Contact ada@example.com", Expected: []PiiKind{PiiEmail}},
