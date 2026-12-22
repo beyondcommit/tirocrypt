@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Marked DISC-003 complete: dry-run detection, `evaluate_scan` false-positive/negative evaluation, `review_scan_findings` human review, and `remediation_plan` recommended actions ship in all four SDKs with a published detection-quality benchmark; no automatic destructive transformation exists.
+
 - Extended the coordinated migration pass to `tirocrypt-cli transform csv` (MIG-006, partial): `--column` is now repeatable with the same guarantees as the JSON connector (all columns collected and validated before any transform call, duplicate columns rejected, one atomic write, per-column reconciliation), plus `--require-unique` on input values (empty cells count as values). Summary output reports `columns` and `total_values`; single-column invocations also keep the previous `column` key.
 
 - Added coordinated multi-field migration to `tirocrypt-cli transform json` (MIG-006, partial): `--selector` is now repeatable (duplicate and overlapping selectors are rejected), every selected field of every record is validated before any transform call, and all fields are written in one atomic pass. New `--require-unique` fails closed on duplicate input values per field. Summary output now reports `selectors` and `total_values`; single-selector invocations also keep the previous `selector` key.
