@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Removed the patent/legal-review track (IP-001 freedom-to-operate workflow and legal gates) from the roadmap per owner decision; FF1 remains gated on independent cryptographic review only.
+
 - Added `tirocrypt-cli audit inventory`: namespace encryption inventory combining key posture, policy names, and service-token status counts (metadata only, no residency claim).
 
 - Added hash-bound plan approval to the CLI: `policy plan` prints a canonical `plan_hash`, and `policy apply --approved-hash <hash>` refuses to apply a plan that changed after review, before any server call.
