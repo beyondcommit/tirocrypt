@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added hash-bound plan approval to the CLI: `policy plan` prints a canonical `plan_hash`, and `policy apply --approved-hash <hash>` refuses to apply a plan that changed after review, before any server call.
+
 - Extended the cross-SDK conformance suite with a fixed local-envelope vector that all four SDKs must open to the same plaintext, proving envelope-format compatibility across SDKs.
 
 - Added batch properties to the file transform connectors: `--dry-run` (validate and count, no transform calls, no output), `--max-retries` for transient 429/5xx errors, and reconciliation of transformed values against server outputs before writing.

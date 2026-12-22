@@ -455,11 +455,16 @@ pub enum PolicyCommand {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Validate then sequentially create or update policies from a declarative JSON plan file.
+    /// Validate then atomically (verified rollback) create or update policies from a declarative JSON plan file.
     Apply {
         /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
         #[arg(long)]
         file: PathBuf,
+        /// Refuse to apply unless the plan's canonical hash (printed
+        /// by `policy plan` as `plan_hash`) matches this approved
+        /// value, binding the apply to the exact reviewed plan.
+        #[arg(long)]
+        approved_hash: Option<String>,
     },
     /// Report drift between a declarative JSON plan file and current policies.
     Drift {
@@ -856,6 +861,28 @@ enum PolicyApplyAction {
     Create,
     Update,
     Unchanged,
+}
+
+/// Canonical hash of a policy plan for hash-bound approval: policies
+/// sorted by name, each serialized as `{"name","rules"}` through the
+/// typed rule structs (so input key order does not matter), SHA-256
+/// over the canonical JSON. An approver reviews the plan, records
+/// this hash, and `policy apply --approved-hash` refuses any plan
+/// whose hash differs.
+fn policy_plan_hash(policies: &[PolicyPlanPolicy]) -> Result<String, String> {
+    let mut sorted: Vec<&PolicyPlanPolicy> = policies.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let canonical: Vec<Value> = sorted
+        .iter()
+        .map(|policy| {
+            serde_json::to_value(&policy.rules)
+                .map(|rules| json!({ "name": policy.name, "rules": rules }))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("failed to encode policy plan for hashing: {e}"))?;
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|e| format!("failed to encode policy plan for hashing: {e}"))?;
+    Ok(crate::sigv4::sha256_hex(&bytes))
 }
 
 fn policy_apply_action(existing: Option<&Value>, desired_rules: &Value) -> PolicyApplyAction {
@@ -2177,8 +2204,9 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
             }
             PolicyCommand::Plan { file } => {
                 let policies = read_policy_plan_file(&file)?;
+                let plan_hash = policy_plan_hash(&policies)?;
                 let mut results = Vec::with_capacity(policies.len());
-                for policy in policies {
+                for policy in &policies {
                     let res = client
                         .post_json(
                             &format!("/v1/namespaces/{namespace}/policies/validate"),
@@ -2192,12 +2220,21 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 print_json(&json!({
                     "namespace": namespace,
                     "valid": true,
+                    "plan_hash": plan_hash,
                     "policy_count": results.len(),
                     "policies": results,
                 }))
             }
-            PolicyCommand::Apply { file } => {
+            PolicyCommand::Apply { file, approved_hash } => {
                 let policies = read_policy_plan_file(&file)?;
+                let plan_hash = policy_plan_hash(&policies)?;
+                if let Some(approved) = &approved_hash {
+                    if approved.trim() != plan_hash {
+                        return Err(format!(
+                            "plan hash mismatch: approved {approved}, current {plan_hash}; re-review the plan and approve its current hash"
+                        ));
+                    }
+                }
                 // Validate the complete plan before mutating any policy.
                 for policy in &policies {
                     client
@@ -2366,6 +2403,7 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 print_json(&json!({
                     "namespace": namespace,
                     "applied": true,
+                    "plan_hash": plan_hash,
                     "policy_count": results.len(),
                     "policies": results,
                 }))
@@ -3168,6 +3206,35 @@ mod tests {
         assert_eq!(
             build_key_posture("default", &[], now, Some(90))["total_keys"],
             0
+        );
+    }
+
+    #[test]
+    fn policy_plan_hash_is_canonical_and_sensitive() {
+        let parse = |text: &str| -> Vec<PolicyPlanPolicy> { parse_policy_plan_str(text).unwrap() };
+        let a = parse(
+            r#"{"policies":[
+                {"name":"b","rules":[{"effect":"Allow","key_spec_pattern":"b-*","actions":["Decrypt"]}]},
+                {"name":"a","rules":[{"effect":"Allow","key_spec_pattern":"a-*","actions":["Encrypt"]}]}
+            ]}"#,
+        );
+        // Same plan, shuffled policy order and JSON key order.
+        let b = parse(
+            r#"{"policies":[
+                {"rules":[{"actions":["Encrypt"],"key_spec_pattern":"a-*","effect":"Allow"}],"name":"a"},
+                {"name":"b","rules":[{"effect":"Allow","key_spec_pattern":"b-*","actions":["Decrypt"]}]}
+            ]}"#,
+        );
+        assert_eq!(policy_plan_hash(&a).unwrap(), policy_plan_hash(&b).unwrap());
+        assert_eq!(policy_plan_hash(&a).unwrap().len(), 64);
+        let changed = parse(
+            r#"{"policies":[
+                {"name":"a","rules":[{"effect":"Deny","key_spec_pattern":"a-*","actions":["Encrypt"]}]}
+            ]}"#,
+        );
+        assert_ne!(
+            policy_plan_hash(&a).unwrap(),
+            policy_plan_hash(&changed).unwrap()
         );
     }
 
