@@ -97,6 +97,21 @@ test("transformJsonWithSchema validates before transform", async () => {
   );
 });
 
+test("synthetic data environment policy", () => {
+  const want = {
+    name: "Edsger Hopper",
+    email: "user255764@example.invalid",
+    card: "4111110258547681",
+    token: "851f977347ed6db7aa47e31c02e78edc",
+  };
+  for (const env of ["dev", "test", "staging", "qa-eu", "nonprod"]) {
+    assert.deepEqual(SyntheticData.forEnvironment(42, env).record(), want);
+  }
+  for (const env of ["", "   ", "prod", "Production", "prod-eu-1", "live", "prd", "env.production", "PROD"]) {
+    assert.throws(() => SyntheticData.forEnvironment(42, env));
+  }
+});
+
 test("JSON Schema subset v2 keywords", () => {
   const schema = {
     type: "object", required: ["customer", "tags"], minProperties: 2, maxProperties: 3,

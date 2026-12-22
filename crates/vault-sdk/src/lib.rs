@@ -111,9 +111,37 @@ const SYNTHETIC_LAST: [&str; 8] = [
     "Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth", "Liskov", "Torvalds",
 ];
 
+/// Environment name tokens treated as production for synthetic data.
+/// Matching is token-based: the name is lowercased and split on
+/// non-alphanumeric characters, so `prod-eu-1` and `Production` match
+/// while `nonprod` does not.
+const PRODUCTION_ENV_TOKENS: [&str; 4] = ["live", "prd", "prod", "production"];
+
 impl SyntheticData {
     pub fn new(seed: u64) -> Self {
         Self { state: seed ^ 0x9e37_79b9_7f4a_7c15 }
+    }
+
+    /// Create a generator only for a declared non-production
+    /// environment. Empty names and recognized production labels
+    /// (`prod`, `production`, `live`, `prd` tokens) are rejected, so
+    /// synthetic fixtures cannot be wired into production by name.
+    pub fn for_environment(seed: u64, environment: &str) -> Result<Self> {
+        if environment.trim().is_empty() {
+            return Err(SdkError::InvalidInput(
+                "environment must be declared for synthetic data".into(),
+            ));
+        }
+        let is_production = environment
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| PRODUCTION_ENV_TOKENS.contains(&token));
+        if is_production {
+            return Err(SdkError::InvalidInput(
+                "synthetic data is not allowed in production environments".into(),
+            ));
+        }
+        Ok(Self::new(seed))
     }
 
     fn next_u64(&mut self) -> u64 {

@@ -89,12 +89,27 @@ const SYNTHETIC_FIRST = ["Ada", "Alan", "Grace", "Edsger", "Radia", "Donald", "B
 const SYNTHETIC_LAST = ["Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth", "Liskov", "Torvalds"];
 const MASK64 = (1n << 64n) - 1n;
 
+const PRODUCTION_ENV_TOKENS = new Set(["live", "prd", "prod", "production"]);
+
 /** Deterministic synthetic fixture generator for non-production tests. */
 export class SyntheticData {
   private state: bigint;
 
   constructor(seed: bigint | number) {
     this.state = (BigInt(seed) ^ 0x9e3779b97f4a7c15n) & MASK64;
+  }
+
+  /** Create a generator only for a declared non-production environment.
+   * The name is lowercased and split on non-alphanumeric characters; any
+   * prod/production/live/prd token is rejected, so `prod-eu-1` fails
+   * while `nonprod` passes. */
+  static forEnvironment(seed: bigint | number, environment: string): SyntheticData {
+    if (!environment.trim()) throw new Error("environment must be declared for synthetic data");
+    const tokens = environment.toLowerCase().split(/[^a-z0-9]+/);
+    if (tokens.some((token) => PRODUCTION_ENV_TOKENS.has(token))) {
+      throw new Error("synthetic data is not allowed in production environments");
+    }
+    return new SyntheticData(seed);
   }
 
   private next(): bigint {

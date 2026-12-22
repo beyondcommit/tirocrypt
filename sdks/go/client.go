@@ -576,6 +576,27 @@ func NewSyntheticData(seed uint64) *SyntheticData {
 	return &SyntheticData{state: seed ^ 0x9e3779b97f4a7c15}
 }
 
+var productionEnvTokens = map[string]bool{"live": true, "prd": true, "prod": true, "production": true}
+
+// NewSyntheticDataForEnvironment creates a generator only for a declared
+// non-production environment. The name is lowercased and split on
+// non-alphanumeric characters; any prod/production/live/prd token is
+// rejected, so `prod-eu-1` fails while `nonprod` passes.
+func NewSyntheticDataForEnvironment(seed uint64, environment string) (*SyntheticData, error) {
+	if strings.TrimSpace(environment) == "" {
+		return nil, fmt.Errorf("environment must be declared for synthetic data")
+	}
+	tokens := strings.FieldsFunc(strings.ToLower(environment), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	for _, token := range tokens {
+		if productionEnvTokens[token] {
+			return nil, fmt.Errorf("synthetic data is not allowed in production environments")
+		}
+	}
+	return NewSyntheticData(seed), nil
+}
+
 func (g *SyntheticData) next() uint64 {
 	g.state += 0x9e3779b97f4a7c15
 	z := g.state

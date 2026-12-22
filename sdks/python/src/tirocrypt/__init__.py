@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -93,11 +94,27 @@ _SYNTHETIC_LAST = ["Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth
 _MASK64 = (1 << 64) - 1
 
 
+_PRODUCTION_ENV_TOKENS = {"live", "prd", "prod", "production"}
+
+
 class SyntheticData:
     """Deterministic synthetic fixture generator for non-production tests."""
 
     def __init__(self, seed: int):
         self._state = (seed ^ 0x9E3779B97F4A7C15) & _MASK64
+
+    @classmethod
+    def for_environment(cls, seed: int, environment: str) -> "SyntheticData":
+        """Create a generator only for a declared non-production
+        environment. The name is lowercased and split on
+        non-alphanumeric characters; any prod/production/live/prd token
+        is rejected, so ``prod-eu-1`` fails while ``nonprod`` passes."""
+        if not environment.strip():
+            raise ValueError("environment must be declared for synthetic data")
+        tokens = re.split(r"[^a-z0-9]+", environment.lower())
+        if any(token in _PRODUCTION_ENV_TOKENS for token in tokens):
+            raise ValueError("synthetic data is not allowed in production environments")
+        return cls(seed)
 
     def _next(self) -> int:
         self._state = (self._state + 0x9E3779B97F4A7C15) & _MASK64

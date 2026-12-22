@@ -158,6 +158,32 @@ func TestTransformJSONWithSchemaValidatesFirst(t *testing.T) {
 	}
 }
 
+func TestSyntheticDataEnvironmentPolicy(t *testing.T) {
+	want := map[string]string{
+		"name":  "Edsger Hopper",
+		"email": "user255764@example.invalid",
+		"card":  "4111110258547681",
+		"token": "851f977347ed6db7aa47e31c02e78edc",
+	}
+	for _, env := range []string{"dev", "test", "staging", "qa-eu", "nonprod"} {
+		g, err := NewSyntheticDataForEnvironment(42, env)
+		if err != nil {
+			t.Fatalf("env %q: %v", env, err)
+		}
+		got := g.Record()
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("env %q %s: got %q want %q", env, k, got[k], v)
+			}
+		}
+	}
+	for _, env := range []string{"", "   ", "prod", "Production", "prod-eu-1", "live", "prd", "env.production", "PROD"} {
+		if _, err := NewSyntheticDataForEnvironment(42, env); err == nil {
+			t.Fatalf("env %q must fail", env)
+		}
+	}
+}
+
 func TestJSONSchemaSubsetV2Keywords(t *testing.T) {
 	schema := map[string]any{
 		"type": "object", "required": []any{"customer", "tags"},

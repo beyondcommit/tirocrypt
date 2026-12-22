@@ -110,6 +110,20 @@ class EnvelopeTests(unittest.TestCase):
                                          "customer.email", "ns", "k",
                                          method=TransformMethod(TransformKind.REDACT))
 
+    def test_synthetic_data_environment_policy(self):
+        want = {
+            "name": "Edsger Hopper",
+            "email": "user255764@example.invalid",
+            "card": "4111110258547681",
+            "token": "851f977347ed6db7aa47e31c02e78edc",
+        }
+        for env in ["dev", "test", "staging", "qa-eu", "nonprod"]:
+            self.assertEqual(SyntheticData.for_environment(42, env).record(), want)
+        for env in ["", "   ", "prod", "Production", "prod-eu-1", "live", "prd",
+                    "env.production", "PROD"]:
+            with self.assertRaises(ValueError, msg=f"env {env!r} must fail"):
+                SyntheticData.for_environment(42, env)
+
     def test_json_schema_subset_v2_keywords(self):
         import copy
 

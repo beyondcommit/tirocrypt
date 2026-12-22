@@ -5,8 +5,8 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    validate_json_schema, Client, ClientConfig, TransformJsonRequest, TransformMethod,
-    TransformOutput, LOCAL_ENVELOPE_PREFIX,
+    validate_json_schema, Client, ClientConfig, SyntheticData, TransformJsonRequest,
+    TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -202,6 +202,29 @@ async fn transform_json_with_schema_validates_before_transform() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsupported"), "got: {err}");
+}
+
+#[test]
+fn synthetic_data_environment_policy() {
+    for env in ["dev", "test", "staging", "qa-eu", "nonprod"] {
+        let mut generator = SyntheticData::for_environment(42, env).unwrap();
+        assert_eq!(
+            generator.record(),
+            serde_json::json!({
+                "name": "Edsger Hopper",
+                "email": "user255764@example.invalid",
+                "card": "4111110258547681",
+                "token": "851f977347ed6db7aa47e31c02e78edc"
+            }),
+            "environment {env} must produce the shared record"
+        );
+    }
+    for env in ["", "   ", "prod", "Production", "prod-eu-1", "live", "prd", "env.production", "PROD"] {
+        let err = SyntheticData::for_environment(42, env)
+            .err()
+            .expect("production environment must fail");
+        assert!(!err.to_string().is_empty(), "environment {env:?} must fail");
+    }
 }
 
 #[test]
