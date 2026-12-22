@@ -101,6 +101,14 @@
       "valid": false
     }
   ],
+  "local_envelope": {
+    "dek_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+    "namespace": "ns",
+    "key": "k",
+    "aad": "ctx",
+    "envelope": "tcsdk:v1:3:dGM6djE6ZmFrZQ:E-B-4Xnx83bqsAdOS1upha1fqMb_mkdv46lCQ8O_ykQMoo0Lu-oXc_g5S5S1",
+    "plaintext": "hello conformance"
+  },
   "parse_token": [
     { "token": "tctok:v1:1:dGVzdA:c2VhbGVk", "key_version": 1, "expiring": false },
     { "token": "tctokexp:v1:7:dGVzdA:c2VhbGVk", "key_version": 7, "expiring": true }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extended the cross-SDK conformance suite with a fixed local-envelope vector that all four SDKs must open to the same plaintext, proving envelope-format compatibility across SDKs.
+
 - Added batch properties to the file transform connectors: `--dry-run` (validate and count, no transform calls, no output), `--max-retries` for transient 429/5xx errors, and reconciliation of transformed values against server outputs before writing.
 
 - Closed an SDK parity gap: recognizer-subset scans (`scan_json_kinds`, plus public `ScanJSONKinds`) now exist in the Go, TypeScript, and Python SDKs as they already did in Rust, with shared conformance vectors covering them.

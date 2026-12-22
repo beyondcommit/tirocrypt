@@ -784,6 +784,27 @@ class ConformanceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_token(token)
 
+    def test_conformance_local_envelope(self):
+        section = self.fixtures["local_envelope"]
+        dek = bytes.fromhex(section["dek_hex"])
+        aad = section["aad"].encode()
+        envelope = section["envelope"]
+        parts = envelope[len("tcsdk:v1:"):].split(":")
+        key_version = int(parts[0])
+        wrapped = unb64url(parts[1]).decode()
+        c = Client(base_url="http://127.0.0.1:1")
+        c._cache_put(c._cache_id(section["namespace"], section["key"], aad),
+                     _CachedDek(bytearray(dek), wrapped, key_version, time.time() + 60))
+        self.assertEqual(
+            c.decrypt_local(section["namespace"], section["key"], envelope, aad),
+            section["plaintext"].encode(),
+        )
+        wrong_aad = b"wrong"
+        c._cache_put(c._cache_id(section["namespace"], section["key"], wrong_aad),
+                     _CachedDek(bytearray(dek), wrapped, key_version, time.time() + 60))
+        with self.assertRaises(Exception):
+            c.decrypt_local(section["namespace"], section["key"], envelope, wrong_aad)
+
 
 if __name__ == "__main__":
     unittest.main()

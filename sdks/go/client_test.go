@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1250,6 +1251,14 @@ func TestConformanceFixtures(t *testing.T) {
 		KeyVersion uint32 `json:"key_version"`
 		Expiring   bool   `json:"expiring"`
 	}
+	type localEnvelopeCase struct {
+		DEKHex    string `json:"dek_hex"`
+		Namespace string `json:"namespace"`
+		Key       string `json:"key"`
+		AAD       string `json:"aad"`
+		Envelope  string `json:"envelope"`
+		Plaintext string `json:"plaintext"`
+	}
 	var fixtures struct {
 		KeyHex          string          `json:"key_hex"`
 		Pseudonymize    []pseudonymCase `json:"pseudonymize"`
@@ -1259,12 +1268,13 @@ func TestConformanceFixtures(t *testing.T) {
 			Seed     uint64            `json:"seed"`
 			Expected map[string]string `json:"expected"`
 		} `json:"synthetic_record"`
-		ScanText          []scanCase      `json:"scan_text"`
-		ScanKinds         []scanKindsCase `json:"scan_kinds"`
-		ClassifyFieldName []classifyCase  `json:"classify_field_name"`
-		ValidateSchema    []schemaCase    `json:"validate_schema"`
-		ParseToken        []tokenCase     `json:"parse_token"`
-		ParseTokenInvalid []string        `json:"parse_token_invalid"`
+		ScanText          []scanCase        `json:"scan_text"`
+		ScanKinds         []scanKindsCase   `json:"scan_kinds"`
+		ClassifyFieldName []classifyCase    `json:"classify_field_name"`
+		ValidateSchema    []schemaCase      `json:"validate_schema"`
+		ParseToken        []tokenCase       `json:"parse_token"`
+		ParseTokenInvalid []string          `json:"parse_token_invalid"`
+		LocalEnvelope     localEnvelopeCase `json:"local_envelope"`
 	}
 
 	// Resolve fixtures relative to this source file (sdks/go/) so the
@@ -1448,6 +1458,62 @@ func TestConformanceFixtures(t *testing.T) {
 			if _, err := ParseToken(token); err == nil {
 				t.Errorf("ParseToken(%q): got no error, want error", token)
 			}
+		}
+	})
+
+	t.Run("local_envelope", func(t *testing.T) {
+		le := fixtures.LocalEnvelope
+		if le.Envelope == "" || le.DEKHex == "" {
+			t.Fatalf("local_envelope fixture missing: %+v", le)
+		}
+		dek, err := hex.DecodeString(le.DEKHex)
+		if err != nil {
+			t.Fatalf("decode dek_hex: %v", err)
+		}
+		if len(dek) != 32 {
+			t.Fatalf("dek_hex: got %d bytes, want 32", len(dek))
+		}
+		// Parse the envelope's version and wrapped DEK so the cache
+		// entry below matches what DecryptLocal looks up, mirroring
+		// how DecryptLocal itself parses the envelope.
+		rest, ok := strings.CutPrefix(le.Envelope, LocalEnvelopePrefix)
+		if !ok {
+			t.Fatalf("local_envelope envelope %q lacks %q prefix", le.Envelope, LocalEnvelopePrefix)
+		}
+		parts := strings.Split(rest, ":")
+		if len(parts) != 3 {
+			t.Fatalf("local_envelope envelope malformed: %q", le.Envelope)
+		}
+		version64, err := strconv.ParseUint(parts[0], 10, 32)
+		if err != nil {
+			t.Fatalf("local_envelope key_version: %v", err)
+		}
+		wrappedRaw, err := decodeB64URL(parts[1])
+		if err != nil {
+			t.Fatalf("local_envelope wrapped DEK: %v", err)
+		}
+		wrapped := string(wrappedRaw)
+
+		aad := []byte(le.AAD)
+		c := New(Config{BaseURL: "http://127.0.0.1:1"})
+		// Prime the DEK cache in-package, as the InspectToken/token
+		// tests do, so DecryptLocal opens the fixture envelope locally
+		// without a vault round-trip.
+		c.cachePut(cacheID(le.Namespace, le.Key, aad), cachedDEK{plaintext: dek, wrapped: wrapped, version: uint32(version64), expiresAt: time.Now().Add(time.Minute)})
+		got, err := c.DecryptLocal(le.Namespace, le.Key, le.Envelope, aad)
+		if err != nil {
+			t.Fatalf("DecryptLocal(local_envelope): %v", err)
+		}
+		if string(got) != le.Plaintext {
+			t.Errorf("DecryptLocal(local_envelope): got %q, want %q", got, le.Plaintext)
+		}
+		// Wrong AAD must fail. Prime the wrong-AAD cache entry too, so
+		// the failure comes from the AEAD AAD binding rather than from
+		// a cache miss falling through to a vault unwrap.
+		wrongAAD := []byte("wrong")
+		c.cachePut(cacheID(le.Namespace, le.Key, wrongAAD), cachedDEK{plaintext: dek, wrapped: wrapped, version: uint32(version64), expiresAt: time.Now().Add(time.Minute)})
+		if _, err := c.DecryptLocal(le.Namespace, le.Key, le.Envelope, wrongAAD); err == nil {
+			t.Fatal("DecryptLocal(local_envelope) with wrong aad must fail")
 		}
 	})
 }
