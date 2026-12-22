@@ -205,6 +205,20 @@ async fn transform_json_with_schema_validates_before_transform() {
 }
 
 #[tokio::test]
+async fn detokenize_rejects_foreign_token_without_network() {
+    let client = Client::new(ClientConfig {
+        base_url: "http://127.0.0.1:1".into(),
+        ..ClientConfig::default()
+    })
+    .unwrap();
+    let err = client
+        .detokenize("ns", "k", "tcsdk:v1:not-a-token", b"")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("tctok:v1"), "got: {err}");
+}
+
+#[tokio::test]
 async fn decrypt_local_rejects_malformed_envelope() {
     let client = Client::new(ClientConfig::default()).unwrap();
     let err = client

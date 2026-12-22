@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 pub const LOCAL_ENVELOPE_PREFIX: &str = "tcsdk:v1:";
 pub const PSEUDONYM_PREFIX: &str = "tcpseudo:v1:";
+pub const TOKEN_PREFIX: &str = "tctok:v1:";
 const LOCAL_AAD_DOMAIN: &[u8] = b"tirocrypt-sdk:v1";
 const PSEUDONYM_DOMAIN: &[u8] = b"tirocrypt-pseudonym:v1";
 
@@ -183,11 +184,16 @@ pub enum TransformMethod {
     /// Local irreversible scoped HMAC pseudonymization. A dedicated
     /// pseudonym key must be supplied separately to `Client::transform`.
     Pseudonymize { context: String },
+    /// Reversible tokenization backed by local envelope encryption.
+    /// The token carries its authenticated encrypted mapping; it is not
+    /// anonymization and detokenization must be access-controlled by
+    /// the caller's vault policies.
+    Tokenize,
 }
 
 impl TransformMethod {
     pub fn reversible(&self) -> bool {
-        matches!(self, Self::Encrypt)
+        matches!(self, Self::Encrypt | Self::Tokenize)
     }
 }
 
@@ -197,19 +203,34 @@ pub enum TransformOutput {
     Ciphertext { value: String, key_version: u32 },
     Masked(String),
     Pseudonym(String),
+    Token(String),
 }
 
 impl TransformOutput {
     pub fn reversible(&self) -> bool {
-        matches!(self, Self::Ciphertext { .. })
+        matches!(self, Self::Ciphertext { .. } | Self::Token(_))
     }
 
     pub fn as_str(&self) -> &str {
         match self {
             Self::Ciphertext { value, .. } => value,
-            Self::Masked(value) | Self::Pseudonym(value) => value,
+            Self::Masked(value) | Self::Pseudonym(value) | Self::Token(value) => value,
         }
     }
+}
+
+fn envelope_to_token(envelope: &str) -> Result<String> {
+    envelope
+        .strip_prefix(LOCAL_ENVELOPE_PREFIX)
+        .map(|rest| format!("{TOKEN_PREFIX}{rest}"))
+        .ok_or_else(|| SdkError::InvalidInput("not a tcsdk:v1 envelope".into()))
+}
+
+fn token_to_envelope(token: &str) -> Result<String> {
+    token
+        .strip_prefix(TOKEN_PREFIX)
+        .map(|rest| format!("{LOCAL_ENVELOPE_PREFIX}{rest}"))
+        .ok_or_else(|| SdkError::InvalidInput("not a tctok:v1 token".into()))
 }
 
 /// Request for `Client::transform_json`.
@@ -447,6 +468,14 @@ impl Client {
                 })?;
                 Ok(TransformOutput::Masked(mask_last(text, *visible)))
             }
+            TransformMethod::Tokenize => {
+                let text = std::str::from_utf8(plaintext).map_err(|_| {
+                    SdkError::InvalidInput("tokenize transform requires UTF-8 plaintext".into())
+                })?;
+                Ok(TransformOutput::Token(
+                    self.tokenize(namespace, key, text, aad).await?,
+                ))
+            }
             TransformMethod::Pseudonymize { context } => {
                 let key = pseudonym_key.ok_or_else(|| {
                     SdkError::InvalidInput(
@@ -535,6 +564,35 @@ impl Client {
     ) -> Result<TransformOutput> {
         validate_json_schema(document, schema, "$")?;
         self.transform_json(document, request).await
+    }
+
+    /// Tokenize a string into a `tctok:v1:` token backed by local
+    /// envelope encryption. Random nonces make repeated tokenization
+    /// of the same value produce distinct tokens.
+    pub async fn tokenize(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &str,
+        aad: &[u8],
+    ) -> Result<String> {
+        envelope_to_token(&self.encrypt_local(namespace, key, value.as_bytes(), aad).await?)
+    }
+
+    /// Reverse `tokenize`. Callers must gate this with the same vault
+    /// policy discipline as decrypt; tokens are not anonymous.
+    pub async fn detokenize(
+        &self,
+        namespace: &str,
+        key: &str,
+        token: &str,
+        aad: &[u8],
+    ) -> Result<String> {
+        let envelope = token_to_envelope(token)?;
+        let plaintext = self.decrypt_local(namespace, key, &envelope, aad).await?;
+        String::from_utf8(plaintext).map_err(|_| {
+            SdkError::InvalidInput("detokenized value is not valid UTF-8".into())
+        })
     }
 
     /// Fetch (or reuse) a data key for local envelope encryption.
@@ -847,6 +905,18 @@ mod tests {
         );
         assert!(pseudonymize(&[0u8; 31], "ctx", "value").is_err());
         assert!(pseudonymize(&key, " ", "value").is_err());
+    }
+
+    #[test]
+    fn token_prefix_conversion_round_trips() {
+        let envelope = "tcsdk:v1:1:dGVzdA:c2VhbGVk";
+        let token = envelope_to_token(envelope).unwrap();
+        assert_eq!(token, "tctok:v1:1:dGVzdA:c2VhbGVk");
+        assert_eq!(token_to_envelope(&token).unwrap(), envelope);
+        assert!(envelope_to_token("tctok:v1:x").is_err());
+        assert!(token_to_envelope("tcsdk:v1:x").is_err());
+        assert!(TransformMethod::Tokenize.reversible());
+        assert!(TransformOutput::Token(token).reversible());
     }
 
     #[test]

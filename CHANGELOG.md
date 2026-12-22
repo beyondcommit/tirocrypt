@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Rust SDK reversible `tctok:v1:` tokenization backed by local envelope encryption.
+
 - Mirrored JSON Schema subset validation across the Go, TypeScript, and Python SDKs.
 
 - Added Rust SDK JSON Schema subset validation before structured field transforms.

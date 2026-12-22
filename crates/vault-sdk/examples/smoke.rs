@@ -23,6 +23,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pt = client.decrypt_local(&ns, &key, &env, b"ctx").await?;
     assert_eq!(pt, b"local-bulk");
 
+    let token = client.tokenize(&ns, &key, "4111111111111111", b"ctx").await?;
+    assert!(token.starts_with("tctok:v1:"));
+    let detokenized = client.detokenize(&ns, &key, &token, b"ctx").await?;
+    assert_eq!(detokenized, "4111111111111111");
+
     println!("SDK SMOKE PASS (key_version={kv})");
     Ok(())
 }
