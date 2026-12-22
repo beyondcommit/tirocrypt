@@ -565,6 +565,62 @@ pub fn evaluate_scan(cases: &[ScanCase]) -> ScanEvaluation {
     }
 }
 
+/// Aggregate protection quality against labeled cases (AI-007).
+/// `missed` counts expected entities the recognizers did not find
+/// (per-kind, like `evaluate_scan`); `left_exposed` counts findings
+/// the policy deliberately left unchanged (`PromptAction::Leave`).
+/// `recall` is vacuously 1.0 when nothing was expected. This measures
+/// the shipped recognizers and the given policy against the caller's
+/// synthetic fixtures only — it is not a general privacy claim, and
+/// malicious prompts, documents, or compromised agents are out of
+/// scope for this helper.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtectionEvaluation {
+    pub cases: usize,
+    pub expected: usize,
+    pub missed: usize,
+    pub left_exposed: usize,
+    pub recall: f64,
+}
+
+/// Run `protect_text` over labeled cases and aggregate missed and
+/// left-exposed entities. Propagates protection errors (for example,
+/// a pseudonymize action without a pseudonym key).
+pub fn evaluate_protection(
+    cases: &[ScanCase],
+    policy: &PromptPolicy,
+    pseudonym_key: Option<&[u8]>,
+    context: &str,
+) -> Result<ProtectionEvaluation> {
+    let (mut expected, mut missed, mut left_exposed) = (0usize, 0usize, 0usize);
+    for case in cases {
+        let protected = protect_text(case.text, policy, pseudonym_key, context)?;
+        expected += case.expected.len();
+        for kind in ALL_PII_KINDS {
+            let detected = protected.findings.iter().filter(|f| f.kind == kind).count();
+            let wanted = case.expected.iter().filter(|k| **k == kind).count();
+            missed += wanted.saturating_sub(detected);
+        }
+        left_exposed += protected
+            .findings
+            .iter()
+            .filter(|f| policy.action_for(f.kind) == PromptAction::Leave)
+            .count();
+    }
+    let recall = if expected == 0 {
+        1.0
+    } else {
+        (expected - missed) as f64 / expected as f64
+    };
+    Ok(ProtectionEvaluation {
+        cases: cases.len(),
+        expected,
+        missed,
+        left_exposed,
+        recall,
+    })
+}
+
 /// Prefixes that mark a string field as already protected. The
 /// remote ciphertext prefix is matched literally because this crate
 /// treats `tc:v1:` envelopes as opaque.
@@ -2425,6 +2481,48 @@ mod tests {
             .inspect_tokens("ns", "k", &[&future, "not-a-token"], b"ctx")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn evaluate_protection_counts_missed_and_left_exposed() {
+        let key = [3u8; 32];
+        let cases = [
+            ScanCase {
+                text: "mail a@example.com",
+                expected: &[PiiKind::Email],
+            },
+            // Unformatted phone numbers are a known recognizer miss.
+            ScanCase {
+                text: "call 2125550147 now",
+                expected: &[PiiKind::Phone],
+            },
+            ScanCase {
+                text: "mail b@example.com",
+                expected: &[PiiKind::Email],
+            },
+        ];
+        let got = evaluate_protection(&cases, &PromptPolicy::default(), Some(&key), "eval")
+            .unwrap();
+        assert_eq!(got.cases, 3);
+        assert_eq!(got.expected, 3);
+        assert_eq!(got.missed, 1);
+        assert_eq!(got.left_exposed, 0);
+        assert!((got.recall - 2.0 / 3.0).abs() < 1e-9);
+
+        let leave_all = PromptPolicy {
+            email: PromptAction::Leave,
+            credit_card: PromptAction::Leave,
+            ssn: PromptAction::Leave,
+            phone: PromptAction::Leave,
+        };
+        let got = evaluate_protection(&cases[..1], &leave_all, None, "eval").unwrap();
+        assert_eq!(got.left_exposed, 1);
+        assert_eq!(got.missed, 0);
+
+        // Pseudonymize without a key propagates the protection error.
+        assert!(evaluate_protection(&cases[..1], &PromptPolicy::default(), None, "eval").is_err());
+        let empty = evaluate_protection(&[], &PromptPolicy::default(), Some(&key), "eval").unwrap();
+        assert_eq!(empty.recall, 1.0);
     }
 
     #[test]

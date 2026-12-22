@@ -972,6 +972,52 @@ export async function protectText(
   return { text: output, findings };
 }
 
+export interface ProtectionEvaluation {
+  cases: number;
+  expected: number;
+  missed: number;
+  leftExposed: number;
+  recall: number;
+}
+
+/** AI-007 missed-entity evaluation of `protectText` on caller-labeled
+ * synthetic fixtures (never real customer data). `expected` counts every
+ * labeled entity; `missed` counts, per kind, labeled entities the
+ * recognizers did not detect (`max(0, expectedCount - detectedCount)`);
+ * `leftExposed` counts detected findings whose policy action is
+ * `"leave"`. `recall` is `(expected - missed) / expected`, vacuously 1
+ * when `expected` is 0. This measures the shipped recognizers and the
+ * caller's policy on the caller's fixtures only; it is not a general
+ * privacy claim. Malicious prompt, document, and agent evaluation are
+ * out of scope. Errors from `protectText` propagate to the caller. */
+export async function evaluateProtection(
+  cases: ScanCase[],
+  policy: PromptPolicy,
+  pseudonymKey?: Uint8Array | null,
+  context = "",
+): Promise<ProtectionEvaluation> {
+  let expected = 0;
+  let missed = 0;
+  let leftExposed = 0;
+  for (const c of cases) {
+    const { findings } = await protectText(c.text, policy, pseudonymKey ?? undefined, context);
+    expected += c.expected.length;
+    for (const kind of ALL_PII_KINDS) {
+      const expectedCount = c.expected.filter((k) => k === kind).length;
+      const detectedCount = findings.filter((f) => f.kind === kind).length;
+      missed += Math.max(0, expectedCount - detectedCount);
+    }
+    leftExposed += findings.filter((f) => promptActionFor(policy, f.kind) === "leave").length;
+  }
+  return {
+    cases: cases.length,
+    expected,
+    missed,
+    leftExposed,
+    recall: expected === 0 ? 1 : (expected - missed) / expected,
+  };
+}
+
 export interface ProtectedJsonDataset {
   document: unknown;
   findings: PiiFieldFinding[];

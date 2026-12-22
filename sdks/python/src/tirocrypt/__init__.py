@@ -761,6 +761,48 @@ def evaluate_scan(cases) -> ScanEvaluation:
     )
 
 
+@dataclass(frozen=True)
+class ProtectionEvaluation:
+    cases: int
+    expected: int
+    missed: int
+    left_exposed: int
+    recall: float
+
+
+def evaluate_protection(cases, policy=None, pseudonym_key=None,
+                        context="") -> ProtectionEvaluation:
+    """AI-007 missed-entity evaluation on caller-labeled synthetic
+    fixtures. Runs ``protect_text`` over each case: ``missed`` counts
+    expected entities the recognizers did not find (per kind, like
+    ``evaluate_scan``) and ``left_exposed`` counts findings the policy
+    deliberately left unchanged (``PromptAction.LEAVE``). ``recall``
+    is vacuously 1.0 when nothing was expected. This measures the
+    shipped recognizers and the given policy only; it is not a
+    general privacy claim, and evaluation of malicious prompts,
+    documents, or compromised agents is out of scope. Propagates
+    ``protect_text`` errors (for example, a pseudonymize action
+    without a pseudonym key)."""
+    policy = policy or PromptPolicy()
+    cases = list(cases)
+    expected = missed = left_exposed = 0
+    for case in cases:
+        protected = protect_text(case.text, policy, pseudonym_key, context)
+        expected += len(case.expected)
+        for kind in _ALL_PII_KINDS:
+            detected_count = sum(1 for f in protected.findings if f.kind == kind)
+            expected_count = sum(1 for k in case.expected if k == kind)
+            missed += max(0, expected_count - detected_count)
+        left_exposed += sum(
+            1 for f in protected.findings
+            if policy.action_for(f.kind) == PromptAction.LEAVE)
+    return ProtectionEvaluation(
+        cases=len(cases), expected=expected, missed=missed,
+        left_exposed=left_exposed,
+        recall=1.0 if expected == 0 else (expected - missed) / expected,
+    )
+
+
 _PROTECTED_PREFIXES = (
     "tc:v1:", LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, EXPIRING_TOKEN_PREFIX,
     PSEUDONYM_PREFIX, BLIND_INDEX_PREFIX,

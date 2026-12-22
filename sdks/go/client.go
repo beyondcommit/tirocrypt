@@ -1376,6 +1376,63 @@ func ProtectText(text string, policy PromptPolicy, pseudonymKey []byte, context 
 	return ProtectedText{Text: output, Findings: findings}, nil
 }
 
+// ProtectionEvaluation aggregates missed and left-exposed counts over
+// ScanCases run through ProtectText.
+type ProtectionEvaluation struct {
+	Cases       int
+	Expected    int
+	Missed      int
+	LeftExposed int
+	Recall      float64
+}
+
+// EvaluateProtection is the AI-007 evaluation of missed entities
+// against caller-labeled synthetic fixtures: it runs ProtectText on
+// each case and compares the findings per kind against the expected
+// kinds. Expected counts every expected entity, Missed counts, per
+// kind, how many expected entities the recognizers did not detect,
+// and LeftExposed counts findings whose policy action is Leave.
+// Recall is 1.0 when Expected is 0, otherwise
+// (Expected-Missed)/Expected. This measures these recognizers and
+// this policy only; it is not a general privacy claim.
+// Malicious-prompt, malicious-document, and compromised-agent
+// evaluation is out of scope.
+func EvaluateProtection(cases []ScanCase, policy PromptPolicy, pseudonymKey []byte, context string) (ProtectionEvaluation, error) {
+	evaluation := ProtectionEvaluation{Cases: len(cases), Recall: 1.0}
+	for _, c := range cases {
+		protected, err := ProtectText(c.Text, policy, pseudonymKey, context)
+		if err != nil {
+			return ProtectionEvaluation{}, err
+		}
+		evaluation.Expected += len(c.Expected)
+		for _, kind := range allPiiKinds {
+			expectedCount, detectedCount := 0, 0
+			for _, k := range c.Expected {
+				if k == kind {
+					expectedCount++
+				}
+			}
+			for _, f := range protected.Findings {
+				if f.Kind == kind {
+					detectedCount++
+				}
+			}
+			if expectedCount > detectedCount {
+				evaluation.Missed += expectedCount - detectedCount
+			}
+		}
+		for _, f := range protected.Findings {
+			if policy.actionFor(f.Kind) == PromptLeave {
+				evaluation.LeftExposed++
+			}
+		}
+	}
+	if evaluation.Expected > 0 {
+		evaluation.Recall = float64(evaluation.Expected-evaluation.Missed) / float64(evaluation.Expected)
+	}
+	return evaluation, nil
+}
+
 // ProtectedDataset is the result of ProtectJSONDataset: the transformed
 // document plus every finding, whose paths and spans mirror ScanJSON.
 type ProtectedDataset struct {

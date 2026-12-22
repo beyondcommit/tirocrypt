@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -304,6 +304,31 @@ class EnvelopeTests(unittest.TestCase):
         self.assertAlmostEqual(got.recall, 0.8)
         empty = evaluate_scan([])
         self.assertEqual((empty.cases, empty.precision, empty.recall), (0, 1.0, 1.0))
+
+    def test_evaluate_protection_missed_and_left_exposed(self):
+        key = bytes([3]) * 32
+        cases = [
+            ScanCase("mail a@example.com", (PiiKind.EMAIL,)),
+            ScanCase("call 2125550147", (PiiKind.PHONE,)),
+            ScanCase("mail b@example.com", (PiiKind.EMAIL,)),
+        ]
+        got = evaluate_protection(cases, pseudonym_key=key, context="eval")
+        self.assertIsInstance(got, ProtectionEvaluation)
+        self.assertEqual((got.cases, got.expected, got.missed, got.left_exposed),
+                         (3, 3, 1, 0))
+        self.assertAlmostEqual(got.recall, 2 / 3)
+        email_only = evaluate_protection(cases[:1], pseudonym_key=key, context="eval")
+        self.assertEqual(email_only.missed, 0)
+        phone_only = evaluate_protection(cases[1:2], pseudonym_key=key, context="eval")
+        self.assertEqual(phone_only.missed, 1)
+        leave_all = PromptPolicy(email=PromptAction.LEAVE, credit_card=PromptAction.LEAVE,
+                                 ssn=PromptAction.LEAVE, phone=PromptAction.LEAVE)
+        left = evaluate_protection(cases[:1], leave_all, context="eval")
+        self.assertEqual((left.missed, left.left_exposed), (0, 1))
+        with self.assertRaisesRegex(ValueError, "pseudonym"):
+            evaluate_protection(cases[:1], context="eval")
+        empty = evaluate_protection([], pseudonym_key=key, context="eval")
+        self.assertEqual((empty.cases, empty.expected, empty.recall), (0, 0, 1.0))
 
     def test_blind_index_shared_vector_and_scoping(self):
         key = bytes([3]) * 32

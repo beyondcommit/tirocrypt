@@ -377,6 +377,67 @@ func TestProtectTextPromptPolicy(t *testing.T) {
 	}
 }
 
+func TestEvaluateProtection(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	emailCase := ScanCase{Text: "mail a@example.com", Expected: []PiiKind{PiiEmail}}
+	phoneCase := ScanCase{Text: "call 2125550147 now", Expected: []PiiKind{PiiPhone}}
+
+	got, err := EvaluateProtection([]ScanCase{emailCase}, DefaultPromptPolicy(), key, "conversation-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != (ProtectionEvaluation{Cases: 1, Expected: 1, Missed: 0, LeftExposed: 0, Recall: 1.0}) {
+		t.Fatalf("email: %+v", got)
+	}
+
+	got, err = EvaluateProtection([]ScanCase{phoneCase}, DefaultPromptPolicy(), key, "conversation-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Expected != 1 || got.Missed != 1 || got.Recall != 0 {
+		t.Fatalf("unformatted phone must be missed: %+v", got)
+	}
+
+	leaveAll := PromptPolicy{Email: PromptLeave, CreditCard: PromptLeave, SSN: PromptLeave, Phone: PromptLeave}
+	got, err = EvaluateProtection([]ScanCase{emailCase}, leaveAll, nil, "conversation-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Expected != 1 || got.Missed != 0 || got.LeftExposed != 1 || got.Recall != 1.0 {
+		t.Fatalf("leave-all: %+v", got)
+	}
+
+	combined, err := EvaluateProtection([]ScanCase{
+		emailCase,
+		phoneCase,
+		{Text: "Card 4111 1111 1111 1111", Expected: []PiiKind{PiiCreditCard}},
+	}, DefaultPromptPolicy(), key, "conversation-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if combined.Cases != 3 || combined.Expected != 3 || combined.Missed != 1 || combined.LeftExposed != 0 {
+		t.Fatalf("combined: %+v", combined)
+	}
+	if diff := combined.Recall - 2.0/3.0; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("combined recall: got %v want %v", combined.Recall, 2.0/3.0)
+	}
+
+	empty, err := EvaluateProtection(nil, DefaultPromptPolicy(), key, "conversation-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty != (ProtectionEvaluation{Cases: 0, Expected: 0, Missed: 0, LeftExposed: 0, Recall: 1.0}) {
+		t.Fatalf("empty: %+v", empty)
+	}
+
+	if _, err := EvaluateProtection([]ScanCase{emailCase}, DefaultPromptPolicy(), nil, "conversation-42"); err == nil {
+		t.Fatal("pseudonymize without key must fail")
+	}
+}
+
 func TestProtectJSONDatasetTrainingRecords(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {

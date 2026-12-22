@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -257,6 +257,53 @@ test("evaluate scan shared corpus", () => {
   assert.equal(empty.cases, 0);
   assert.equal(empty.precision, 1);
   assert.equal(empty.recall, 1);
+});
+
+test("evaluateProtection AI-007 missed-entity evaluation", async () => {
+  const key = new Uint8Array(32).fill(3);
+  // Email case under the default policy is detected and protected.
+  const email = await evaluateProtection(
+    [{ text: "Contact ada@example.com", expected: ["email"] }],
+    defaultPromptPolicy(), key, "eval",
+  );
+  assert.deepEqual(email, { cases: 1, expected: 1, missed: 0, leftExposed: 0, recall: 1 });
+  // Unformatted phone is a known recognizer miss.
+  const phone = await evaluateProtection(
+    [{ text: "call 2125550147", expected: ["phone"] }],
+    defaultPromptPolicy(), key, "eval",
+  );
+  assert.deepEqual(phone, { cases: 1, expected: 1, missed: 1, leftExposed: 0, recall: 0 });
+  // All-leave policy detects but leaves the finding exposed.
+  const left = await evaluateProtection(
+    [{ text: "Contact ada@example.com", expected: ["email"] }],
+    { email: "leave", creditCard: "leave", ssn: "leave", phone: "leave" }, key, "eval",
+  );
+  assert.deepEqual(left, { cases: 1, expected: 1, missed: 0, leftExposed: 1, recall: 1 });
+  // Combined: two of three labeled entities detected, recall 2/3.
+  const combined = await evaluateProtection(
+    [
+      { text: "Contact ada@example.com", expected: ["email"] },
+      { text: "call (415) 555-0132", expected: ["phone"] },
+      { text: "call 2125550147", expected: ["phone"] },
+    ],
+    defaultPromptPolicy(), key, "eval",
+  );
+  assert.equal(combined.cases, 3);
+  assert.equal(combined.expected, 3);
+  assert.equal(combined.missed, 1);
+  assert.equal(combined.leftExposed, 0);
+  assert.ok(Math.abs(combined.recall - 2 / 3) < 1e-9);
+  // No labeled entities: recall is vacuously 1.
+  const empty = await evaluateProtection([], defaultPromptPolicy(), key, "eval");
+  assert.deepEqual(empty, { cases: 0, expected: 0, missed: 0, leftExposed: 0, recall: 1 });
+  // protectText errors propagate (pseudonymize without a key).
+  await assert.rejects(
+    () => evaluateProtection(
+      [{ text: "Contact ada@example.com", expected: ["email"] }],
+      defaultPromptPolicy(), undefined, "eval",
+    ),
+    /pseudonym key/,
+  );
 });
 
 test("blind index shared vector and scoping", async () => {

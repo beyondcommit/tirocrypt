@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added protection evaluation (`evaluate_protection`) to all SDKs: aggregates missed entities and policy-left-exposed findings with recall over caller-labeled synthetic fixtures.
+
 - Added training-dataset protection (`protect_json_dataset`) to all SDKs: applies the prompt-protection policy to every string in structured records with dataset-consistent pseudonyms and per-field findings, without mutating the input.
 
 - Added expiry-aware token inspection (`inspect_token`/`inspect_tokens`) to all SDKs: reports key version and expiry without returning token values, reporting expired tokens instead of rejecting them.
