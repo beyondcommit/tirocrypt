@@ -111,6 +111,21 @@ func TestTransformJSONProtectsFieldAndRejectsUnsafeSelectors(t *testing.T) {
 	}
 }
 
+func TestSyntheticDataSharedRecord(t *testing.T) {
+	got := NewSyntheticData(42).Record()
+	want := map[string]string{
+		"name":  "Edsger Hopper",
+		"email": "user255764@example.invalid",
+		"card":  "4111110258547681",
+		"token": "851f977347ed6db7aa47e31c02e78edc",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("%s: got %q want %q (record %v)", k, got[k], v, got)
+		}
+	}
+}
+
 func TestCacheExpiryAndEviction(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1", DEKCacheMaxItems: 1})
 	c.cachePut("a", cachedDEK{plaintext: make([]byte, 32), wrapped: "w-a", expiresAt: time.Now().Add(time.Minute)})

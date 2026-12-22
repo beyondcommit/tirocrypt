@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, TransformKind, TransformMethod, _CachedDek, mask_last, open_local, pseudonymize, redact, seal_local  # noqa: E402
+from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, mask_last, open_local, pseudonymize, redact, seal_local  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -74,6 +74,14 @@ class EnvelopeTests(unittest.TestCase):
             with self.assertRaises((ValueError, UnicodeDecodeError)):
                 c.transform_json(document, path, "ns", "k",
                                  method=TransformMethod(TransformKind.REDACT))
+
+    def test_synthetic_data_shared_record(self):
+        self.assertEqual(SyntheticData(42).record(), {
+            "name": "Edsger Hopper",
+            "email": "user255764@example.invalid",
+            "card": "4111110258547681",
+            "token": "851f977347ed6db7aa47e31c02e78edc",
+        })
 
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)

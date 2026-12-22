@@ -248,6 +248,69 @@ func (c *Client) TransformJSON(ns, key string, document map[string]any, path str
 	return output, nil
 }
 
+// SyntheticData is a deterministic fixture generator for non-production
+// tests. It uses reserved example ranges only.
+type SyntheticData struct{ state uint64 }
+
+var syntheticFirst = []string{"Ada", "Alan", "Grace", "Edsger", "Radia", "Donald", "Barbara", "Linus"}
+var syntheticLast = []string{"Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth", "Liskov", "Torvalds"}
+
+func NewSyntheticData(seed uint64) *SyntheticData {
+	return &SyntheticData{state: seed ^ 0x9e3779b97f4a7c15}
+}
+
+func (g *SyntheticData) next() uint64 {
+	g.state += 0x9e3779b97f4a7c15
+	z := g.state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+func (g *SyntheticData) Email() string { return fmt.Sprintf("user%d@example.invalid", g.next()%1_000_000) }
+
+func (g *SyntheticData) PersonName() string {
+	return syntheticFirst[g.next()%8] + " " + syntheticLast[g.next()%8]
+}
+
+func (g *SyntheticData) TestCard() string {
+	digits := []byte("411111")
+	for i := 0; i < 9; i++ {
+		digits = append(digits, byte('0'+g.next()%10))
+	}
+	sum := 0
+	for i, d := range reverseBytes(digits) {
+		v := int(d - '0')
+		if i%2 == 0 {
+			v *= 2
+			if v > 9 {
+				v -= 9
+			}
+		}
+		sum += v
+	}
+	return string(append(digits, byte('0'+(10-sum%10)%10)))
+}
+
+func reverseBytes(in []byte) []byte {
+	out := append([]byte(nil), in...)
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+func (g *SyntheticData) Token() string { return fmt.Sprintf("%016x%016x", g.next(), g.next()) }
+
+func (g *SyntheticData) Record() map[string]string {
+	return map[string]string{
+		"name":  g.PersonName(),
+		"email": g.Email(),
+		"card":  g.TestCard(),
+		"token": g.Token(),
+	}
+}
+
 // Encrypt performs a remote encrypt; ciphertext is the opaque tc:v1: text.
 func (c *Client) Encrypt(ns, key string, plaintext, aad []byte) (string, uint32, error) {
 	var out struct {

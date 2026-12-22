@@ -786,6 +786,16 @@ mod tests {
         let mut a = SyntheticData::new(42);
         let mut b = SyntheticData::new(42);
         let first = a.record();
+        assert_eq!(
+            first,
+            serde_json::json!({
+                "name": "Edsger Hopper",
+                "email": "user255764@example.invalid",
+                "card": "4111110258547681",
+                "token": "851f977347ed6db7aa47e31c02e78edc"
+            }),
+            "shared cross-SDK synthetic record"
+        );
         assert_eq!(first, b.record(), "same seed must be deterministic");
         assert!(first["email"].as_str().unwrap().ends_with("@example.invalid"));
         let card = first["card"].as_str().unwrap();

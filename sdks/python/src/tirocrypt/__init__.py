@@ -75,6 +75,47 @@ def open_local(dek: bytes, namespace: str, key: str, sealed: bytes, aad: bytes) 
     return AESGCM(dek).decrypt(sealed[:12], sealed[12:], _local_aad(namespace, key, aad))
 
 
+_SYNTHETIC_FIRST = ["Ada", "Alan", "Grace", "Edsger", "Radia", "Donald", "Barbara", "Linus"]
+_SYNTHETIC_LAST = ["Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth", "Liskov", "Torvalds"]
+_MASK64 = (1 << 64) - 1
+
+
+class SyntheticData:
+    """Deterministic synthetic fixture generator for non-production tests."""
+
+    def __init__(self, seed: int):
+        self._state = (seed ^ 0x9E3779B97F4A7C15) & _MASK64
+
+    def _next(self) -> int:
+        self._state = (self._state + 0x9E3779B97F4A7C15) & _MASK64
+        z = self._state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+        return (z ^ (z >> 31)) & _MASK64
+
+    def email(self) -> str:
+        return f"user{self._next() % 1_000_000}@example.invalid"
+
+    def person_name(self) -> str:
+        return f"{_SYNTHETIC_FIRST[self._next() % 8]} {_SYNTHETIC_LAST[self._next() % 8]}"
+
+    def test_card(self) -> str:
+        digits = [int(ch) for ch in "411111"] + [self._next() % 10 for _ in range(9)]
+        total = 0
+        for i, d in enumerate(reversed(digits)):
+            v = d * 2 if i % 2 == 0 else d
+            total += v - 9 if v > 9 else v
+        digits.append((10 - total % 10) % 10)
+        return "".join(str(d) for d in digits)
+
+    def token(self) -> str:
+        return f"{self._next():016x}{self._next():016x}"
+
+    def record(self) -> dict:
+        return {"name": self.person_name(), "email": self.email(),
+                "card": self.test_card(), "token": self.token()}
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"

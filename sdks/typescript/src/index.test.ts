@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, maskLast, openLocal, pseudonymize, redact, sealLocal, transformReversible } from "./index.ts";
+import { Client, LOCAL_ENVELOPE_PREFIX, SyntheticData, maskLast, openLocal, pseudonymize, redact, sealLocal, transformReversible } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -59,6 +59,15 @@ test("transformJson protects selected field and rejects unsafe selectors", async
   for (const path of ["customer.*.email", "customer..email", "customer.contact[0]", "customer.missing.email", "amount", ""]) {
     await assert.rejects(() => c.transformJson(document, path, "ns", "k", new Uint8Array(), { type: "redact" }));
   }
+});
+
+test("synthetic data shared record", () => {
+  assert.deepEqual(new SyntheticData(42).record(), {
+    name: "Edsger Hopper",
+    email: "user255764@example.invalid",
+    card: "4111110258547681",
+    token: "851f977347ed6db7aa47e31c02e78edc",
+  });
 });
 
 test("cache expiry and eviction", () => {

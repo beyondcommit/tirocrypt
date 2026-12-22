@@ -84,6 +84,59 @@ export async function openLocal(dek: Uint8Array, ns: string, key: string, sealed
   return new Uint8Array(pt);
 }
 
+const SYNTHETIC_FIRST = ["Ada", "Alan", "Grace", "Edsger", "Radia", "Donald", "Barbara", "Linus"];
+const SYNTHETIC_LAST = ["Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth", "Liskov", "Torvalds"];
+const MASK64 = (1n << 64n) - 1n;
+
+/** Deterministic synthetic fixture generator for non-production tests. */
+export class SyntheticData {
+  private state: bigint;
+
+  constructor(seed: bigint | number) {
+    this.state = (BigInt(seed) ^ 0x9e3779b97f4a7c15n) & MASK64;
+  }
+
+  private next(): bigint {
+    this.state = (this.state + 0x9e3779b97f4a7c15n) & MASK64;
+    let z = this.state;
+    z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK64;
+    z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & MASK64;
+    return (z ^ (z >> 31n)) & MASK64;
+  }
+
+  email(): string {
+    return `user${this.next() % 1_000_000n}@example.invalid`;
+  }
+
+  personName(): string {
+    return `${SYNTHETIC_FIRST[Number(this.next() % 8n)]} ${SYNTHETIC_LAST[Number(this.next() % 8n)]}`;
+  }
+
+  testCard(): string {
+    const digits = Array.from("411111", Number);
+    for (let i = 0; i < 9; i++) digits.push(Number(this.next() % 10n));
+    let sum = 0;
+    for (const [i, d] of [...digits].reverse().entries()) {
+      let v = d;
+      if (i % 2 === 0) {
+        v *= 2;
+        if (v > 9) v -= 9;
+      }
+      sum += v;
+    }
+    digits.push((10 - (sum % 10)) % 10);
+    return digits.join("");
+  }
+
+  token(): string {
+    return this.next().toString(16).padStart(16, "0") + this.next().toString(16).padStart(16, "0");
+  }
+
+  record(): Record<string, string> {
+    return { name: this.personName(), email: this.email(), card: this.testCard(), token: this.token() };
+  }
+}
+
 export type TransformMethod =
   | { type: "encrypt" }
   | { type: "redact" }
