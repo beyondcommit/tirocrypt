@@ -270,6 +270,12 @@ pub struct TransformCsvArgs {
     /// Decrypt the selected column instead of encrypting it.
     #[arg(long)]
     pub decrypt: bool,
+    /// Validate and count rows without transform calls or output.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Retries per record for transient (429/5xx) server errors.
+    #[arg(long, default_value_t = 2)]
+    pub max_retries: u32,
     /// Input CSV file.
     #[arg(long)]
     pub input: PathBuf,
@@ -301,6 +307,12 @@ pub struct TransformJsonArgs {
     /// Decrypt the selected field instead of encrypting it.
     #[arg(long)]
     pub decrypt: bool,
+    /// Validate and count records without transform calls or output.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Retries per record for transient (429/5xx) server errors.
+    #[arg(long, default_value_t = 2)]
+    pub max_retries: u32,
     /// Input JSON file.
     #[arg(long)]
     pub input: PathBuf,
@@ -1695,9 +1707,37 @@ pub async fn run_audit_anchor_s3(
     }))
 }
 
+/// Whether a transform error is transient and worth retrying:
+/// rate limiting (429) and server-side 5xx only. Client errors,
+/// auth failures, and malformed responses are never retried.
+fn is_retryable_transform_error(error: &str) -> bool {
+    error.contains("server error (429") || error.contains("server error (5")
+}
+
+/// Reconcile a transformed JSON document before it is written: the
+/// record count and every selected value must match the outputs the
+/// server returned, in order.
+fn reconcile_json_targets(
+    document: &Value,
+    selector: &[String],
+    outputs: &[String],
+    max_records: usize,
+) -> Result<(), String> {
+    let actual = collect_json_targets(document, selector, max_records)?;
+    if actual != outputs {
+        return Err(format!(
+            "reconciliation failed: transformed document holds {} selected values, expected {}",
+            actual.len(),
+            outputs.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Encrypt or decrypt each target value via the data-plane API, in
-/// order. Used by the file transform connectors; errors name the
-/// record index and never include a value.
+/// order, with bounded retries on transient errors. Used by the file
+/// transform connectors; errors name the record index and never
+/// include a value.
 async fn transform_values(
     client: &VaultClient,
     namespace: &str,
@@ -1705,9 +1745,13 @@ async fn transform_values(
     decrypt: bool,
     aad: Option<&str>,
     targets: &[String],
+    max_retries: u32,
 ) -> Result<Vec<String>, String> {
     let mut outputs = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
+        let mut attempt = 0u32;
+        let output = loop {
+            let result: Result<String, String> = async {
         let output = if decrypt {
             let mut body = json!({ "ciphertext": target });
             if let Some(a) = aad {
@@ -1746,6 +1790,21 @@ async fn transform_values(
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("record {index}: missing ciphertext in encrypt response"))?
                 .to_string()
+        };
+            Ok(output)
+            }
+            .await;
+            match result {
+                Ok(output) => break output,
+                Err(e) if attempt < max_retries && is_retryable_transform_error(&e) => {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        100 * u64::from(attempt),
+                    ))
+                    .await;
+                }
+                Err(e) => return Err(e),
+            }
         };
         outputs.push(output);
     }
@@ -2616,6 +2675,15 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 })?;
                 // Validate every record before any transform call.
                 let targets = collect_json_targets(&document, &selector, args.max_records)?;
+                if args.dry_run {
+                    return print_json(&json!({
+                        "input": args.input.display().to_string(),
+                        "selector": args.selector,
+                        "mode": if args.decrypt { "decrypt" } else { "encrypt" },
+                        "dry_run": true,
+                        "records": targets.len(),
+                    }));
+                }
                 let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
                 let outputs = transform_values(
                     client,
@@ -2624,9 +2692,11 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     args.decrypt,
                     aad.as_deref(),
                     &targets,
+                    args.max_retries,
                 )
                 .await?;
                 apply_json_targets(&mut document, &selector, &outputs, args.max_records)?;
+                reconcile_json_targets(&document, &selector, &outputs, args.max_records)?;
                 let mut serialized = serde_json::to_string(&document)
                     .map_err(|e| format!("failed to serialize transformed document: {e}"))?;
                 serialized.push('\n');
@@ -2653,6 +2723,15 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 }
                 let targets: Vec<String> =
                     rows[1..].iter().map(|row| row[column].clone()).collect();
+                if args.dry_run {
+                    return print_json(&json!({
+                        "input": args.input.display().to_string(),
+                        "column": args.column,
+                        "mode": if args.decrypt { "decrypt" } else { "encrypt" },
+                        "dry_run": true,
+                        "records": targets.len(),
+                    }));
+                }
                 let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
                 let outputs = transform_values(
                     client,
@@ -2661,12 +2740,28 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     args.decrypt,
                     aad.as_deref(),
                     &targets,
+                    args.max_retries,
                 )
                 .await?;
                 for (row, output) in rows[1..].iter_mut().zip(outputs.iter()) {
                     row[column] = output.clone();
                 }
-                write_file_atomic(&args.output, serialize_csv(&rows).as_bytes())?;
+                // Reconcile before writing: re-parse the serialized
+                // output and confirm row count and transformed values.
+                let serialized = serialize_csv(&rows);
+                let reparsed = parse_csv(&serialized)?;
+                if reparsed.len() != rows.len()
+                    || reparsed[1..]
+                        .iter()
+                        .map(|row| row[column].as_str())
+                        .ne(outputs.iter().map(String::as_str))
+                {
+                    return Err(
+                        "reconciliation failed: serialized CSV does not match server outputs"
+                            .into(),
+                    );
+                }
+                write_file_atomic(&args.output, serialized.as_bytes())?;
                 print_json(&json!({
                     "input": args.input.display().to_string(),
                     "output": args.output.display().to_string(),
@@ -2953,6 +3048,25 @@ mod tests {
             .unwrap_err()
             .contains("max-records"));
         assert!(collect_json_targets(&json!(42), &selector, 10).is_err());
+    }
+
+    #[test]
+    fn retryable_transform_errors_are_transient_only() {
+        assert!(is_retryable_transform_error("record 0 encrypt failed: server error (503 Service Unavailable)"));
+        assert!(is_retryable_transform_error("record 1 decrypt failed: server error (429 Too Many Requests)"));
+        assert!(!is_retryable_transform_error("record 0 encrypt failed: server error (400 Bad Request)"));
+        assert!(!is_retryable_transform_error("record 0 encrypt failed: server error (405 Method Not Allowed)"));
+        assert!(!is_retryable_transform_error("record 0: missing ciphertext in encrypt response"));
+    }
+
+    #[test]
+    fn reconcile_json_targets_detects_mismatch() {
+        let selector = parse_json_selector("user.email").unwrap();
+        let doc = json!([{"user": {"email": "tc:v1:x"}}]);
+        assert!(reconcile_json_targets(&doc, &selector, &["tc:v1:x".into()], 10).is_ok());
+        assert!(reconcile_json_targets(&doc, &selector, &["tc:v1:y".into()], 10)
+            .unwrap_err()
+            .contains("reconciliation failed"));
     }
 
     #[test]

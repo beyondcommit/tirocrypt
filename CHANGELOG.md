@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added batch properties to the file transform connectors: `--dry-run` (validate and count, no transform calls, no output), `--max-retries` for transient 429/5xx errors, and reconciliation of transformed values against server outputs before writing.
+
 - Closed an SDK parity gap: recognizer-subset scans (`scan_json_kinds`, plus public `ScanJSONKinds`) now exist in the Go, TypeScript, and Python SDKs as they already did in Rust, with shared conformance vectors covering them.
 
 - Added a shared cross-SDK conformance suite (`sdks/conformance/fixtures.json`) asserted by the Rust, Go, TypeScript, and Python SDK test suites.
