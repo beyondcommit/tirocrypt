@@ -253,10 +253,11 @@ pub enum TransformCommand {
     /// output is written atomically (temp file + rename) only on
     /// full success, so a failed pass leaves no partial output.
     Json(TransformJsonArgs),
-    /// Encrypt (default) or decrypt (--decrypt) one named column
+    /// Encrypt (default) or decrypt (--decrypt) named columns
     /// across every row of a CSV file (RFC 4180 subset: quoted fields
-    /// with doubled-quote escapes and embedded newlines). Header is
-    /// required; the column must appear exactly once. Output quoting
+    /// with doubled-quote escapes and embedded newlines). `--column`
+    /// is repeatable for a coordinated multi-column pass. Header is
+    /// required; each column must appear exactly once. Output quoting
     /// is normalized. Same bounds and atomic output as `json`.
     Csv(TransformCsvArgs),
 }
@@ -266,9 +267,18 @@ pub struct TransformCsvArgs {
     /// Key specification name used for every row.
     #[arg(long)]
     pub key: String,
-    /// Header name of the column to transform.
+    /// Header name of the column to transform. Repeatable: several
+    /// columns are transformed together in one coordinated pass.
+    #[arg(long, required = true)]
+    pub column: Vec<String>,
+    /// Fail before any transform call when a selected column's input
+    /// values are not unique across rows. The check is on the values
+    /// read from the input file, so under `--decrypt` two distinct
+    /// ciphertexts for one plaintext are not duplicates. Empty cells
+    /// count as values: two blank cells in a selected column are a
+    /// duplicate.
     #[arg(long)]
-    pub column: String,
+    pub require_unique: bool,
     /// Decrypt the selected column instead of encrypting it.
     #[arg(long)]
     pub decrypt: bool,
@@ -1344,6 +1354,53 @@ fn serialize_csv(rows: &[Vec<String>]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Resolve the repeatable `--column` set for a coordinated
+/// multi-column CSV transform (MIG-006). Duplicate requested names
+/// are rejected; each name must appear exactly once in the header.
+fn csv_column_indices(header: &[String], columns: &[String]) -> Result<Vec<usize>, String> {
+    if columns.is_empty() {
+        return Err("at least one --column is required".into());
+    }
+    let mut indices = Vec::with_capacity(columns.len());
+    for column in columns {
+        if columns.iter().filter(|c| *c == column).count() > 1 {
+            return Err(format!("duplicate column '{column}'"));
+        }
+        indices.push(csv_column_index(header, column)?);
+    }
+    Ok(indices)
+}
+
+/// Serialize the rows and reconcile before writing: re-parse the
+/// serialized output and confirm the row count and every selected
+/// column's values match the server outputs. Returns the serialized
+/// document on success.
+fn reconcile_csv_rows(
+    rows: &[Vec<String>],
+    columns: &[usize],
+    all_outputs: &[Vec<String>],
+) -> Result<String, String> {
+    let serialized = serialize_csv(rows);
+    let reparsed = parse_csv(&serialized)?;
+    if reparsed.len() != rows.len() {
+        return Err(
+            "reconciliation failed: serialized CSV does not match server outputs".into(),
+        );
+    }
+    for (column, outputs) in columns.iter().zip(all_outputs) {
+        if reparsed[1..]
+            .iter()
+            .map(|row| row[*column].as_str())
+            .ne(outputs.iter().map(String::as_str))
+        {
+            return Err(
+                "reconciliation failed: serialized CSV does not match server outputs".into(),
+            );
+        }
+    }
+    Ok(serialized)
 }
 
 /// Resolve the index of `column` in the CSV header; it must appear
@@ -2908,7 +2965,7 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 let raw = read_bounded_input(&args.input, args.max_bytes)?;
                 let mut rows = parse_csv(&raw)
                     .map_err(|e| format!("invalid CSV in '{}': {e}", args.input.display()))?;
-                let column = csv_column_index(&rows[0], &args.column)?;
+                let columns = csv_column_indices(&rows[0], &args.column)?;
                 if rows.len() - 1 > args.max_records {
                     return Err(format!(
                         "document has {} rows, exceeding --max-records {}",
@@ -2916,54 +2973,68 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                         args.max_records
                     ));
                 }
-                let targets: Vec<String> =
-                    rows[1..].iter().map(|row| row[column].clone()).collect();
+                // Collect every selected column before any transform
+                // call (MIG-006 coordinated pass).
+                let mut groups = Vec::with_capacity(columns.len());
+                for (column, name) in columns.iter().zip(&args.column) {
+                    let targets: Vec<String> =
+                        rows[1..].iter().map(|row| row[*column].clone()).collect();
+                    if args.require_unique {
+                        check_unique_targets(name, &targets)?;
+                    }
+                    groups.push(targets);
+                }
+                let records = groups.first().map_or(0, Vec::len);
                 if args.dry_run {
-                    return print_json(&json!({
+                    let mut summary = json!({
                         "input": args.input.display().to_string(),
-                        "column": args.column,
+                        "columns": args.column,
                         "mode": if args.decrypt { "decrypt" } else { "encrypt" },
                         "dry_run": true,
-                        "records": targets.len(),
-                    }));
+                        "records": records,
+                        "total_values": groups.iter().map(Vec::len).sum::<usize>(),
+                    });
+                    // Keep the pre-multi-column summary key for the
+                    // common single-column invocation.
+                    if args.column.len() == 1 {
+                        summary["column"] = json!(args.column[0]);
+                    }
+                    return print_json(&summary);
                 }
                 let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
-                let outputs = transform_values(
-                    client,
-                    namespace,
-                    &args.key,
-                    args.decrypt,
-                    aad.as_deref(),
-                    &targets,
-                    args.max_retries,
-                )
-                .await?;
-                for (row, output) in rows[1..].iter_mut().zip(outputs.iter()) {
-                    row[column] = output.clone();
+                let mut all_outputs = Vec::with_capacity(columns.len());
+                for (column, targets) in columns.iter().zip(&groups) {
+                    let outputs = transform_values(
+                        client,
+                        namespace,
+                        &args.key,
+                        args.decrypt,
+                        aad.as_deref(),
+                        targets,
+                        args.max_retries,
+                    )
+                    .await?;
+                    for (row, output) in rows[1..].iter_mut().zip(outputs.iter()) {
+                        row[*column] = output.clone();
+                    }
+                    all_outputs.push(outputs);
                 }
-                // Reconcile before writing: re-parse the serialized
-                // output and confirm row count and transformed values.
-                let serialized = serialize_csv(&rows);
-                let reparsed = parse_csv(&serialized)?;
-                if reparsed.len() != rows.len()
-                    || reparsed[1..]
-                        .iter()
-                        .map(|row| row[column].as_str())
-                        .ne(outputs.iter().map(String::as_str))
-                {
-                    return Err(
-                        "reconciliation failed: serialized CSV does not match server outputs"
-                            .into(),
-                    );
-                }
+                let serialized = reconcile_csv_rows(&rows, &columns, &all_outputs)?;
                 write_file_atomic(&args.output, serialized.as_bytes())?;
-                print_json(&json!({
+                let mut summary = json!({
                     "input": args.input.display().to_string(),
                     "output": args.output.display().to_string(),
-                    "column": args.column,
+                    "columns": args.column,
                     "mode": if args.decrypt { "decrypt" } else { "encrypt" },
-                    "records": outputs.len(),
-                }))
+                    "records": records,
+                    "total_values": all_outputs.iter().map(Vec::len).sum::<usize>(),
+                });
+                // Keep the pre-multi-column summary key for the
+                // common single-column invocation.
+                if args.column.len() == 1 {
+                    summary["column"] = json!(args.column[0]);
+                }
+                print_json(&summary)
             }
         },
         Command::Datakey { cmd } => match cmd {
@@ -3357,6 +3428,52 @@ mod tests {
         let doc = json!([{"user": {"email": "tc:v1:x"}}]);
         assert!(reconcile_json_targets(&doc, &selector, &["tc:v1:x".into()], 10).is_ok());
         assert!(reconcile_json_targets(&doc, &selector, &["tc:v1:y".into()], 10)
+            .unwrap_err()
+            .contains("reconciliation failed"));
+    }
+
+    #[test]
+    fn csv_column_indices_reject_duplicates_missing_and_ambiguous() {
+        let header: Vec<String> = ["id", "email", "name"].iter().map(ToString::to_string).collect();
+        assert_eq!(
+            csv_column_indices(&header, &["email".into(), "name".into()]).unwrap(),
+            [1, 2]
+        );
+        assert!(csv_column_indices(&header, &["email".into(), "email".into()])
+            .unwrap_err()
+            .contains("duplicate column"));
+        assert!(csv_column_indices(&header, &["missing".into()])
+            .unwrap_err()
+            .contains("no column"));
+        let ambiguous: Vec<String> = ["id", "id"].iter().map(ToString::to_string).collect();
+        assert!(csv_column_indices(&ambiguous, &["id".into()])
+            .unwrap_err()
+            .contains("more than once"));
+        assert!(csv_column_indices(&header, &[]).is_err());
+    }
+
+    #[test]
+    fn csv_multi_column_apply_and_reconcile() {
+        let mut rows = parse_csv("id,email,name\n1,a@example.com,Ada\n2,b@example.com,Bob\n").unwrap();
+        let header: Vec<String> = rows[0].clone();
+        let columns = csv_column_indices(&header, &["email".into(), "name".into()]).unwrap();
+        let all_outputs: Vec<Vec<String>> = vec![
+            vec!["enc:a".into(), "enc:b".into()],
+            vec!["enc:Ada".into(), "enc:Bob".into()],
+        ];
+        for (column, outputs) in columns.iter().zip(&all_outputs) {
+            for (row, output) in rows[1..].iter_mut().zip(outputs.iter()) {
+                row[*column] = output.clone();
+            }
+        }
+        let serialized = reconcile_csv_rows(&rows, &columns, &all_outputs).unwrap();
+        assert!(serialized.contains("enc:a") && serialized.contains("enc:Bob"));
+        // A tampered output set is rejected.
+        let bad: Vec<Vec<String>> = vec![
+            vec!["enc:a".into(), "enc:b".into()],
+            vec!["enc:Ada".into(), "enc:Eve".into()],
+        ];
+        assert!(reconcile_csv_rows(&rows, &columns, &bad)
             .unwrap_err()
             .contains("reconciliation failed"));
     }
