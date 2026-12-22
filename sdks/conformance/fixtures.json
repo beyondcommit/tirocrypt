@@ -1,0 +1,91 @@
+{
+  "comment": "Cross-SDK conformance fixtures (INT-001). Every SDK test suite loads this file and asserts the same vectors. Keys are hex-encoded 32-byte test keys (all bytes 0x03); values are synthetic only.",
+  "key_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+  "pseudonymize": [
+    {
+      "context": "customer.email",
+      "value": "a@example.com",
+      "expected": "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU"
+    }
+  ],
+  "blind_index": [
+    {
+      "context": "tenant-a:customer.email",
+      "value": "a@example.com",
+      "expected": "tcidx:v1:hb-ptRcgyMTQCEbYnIQA061P83XXqEyDBsK-JqSfr34"
+    }
+  ],
+  "mask_last": [
+    { "value": "4111111111111111", "visible": 4, "expected": "************1111" },
+    { "value": "abc", "visible": 4, "expected": "***" }
+  ],
+  "synthetic_record": {
+    "seed": 42,
+    "expected": {
+      "name": "Edsger Hopper",
+      "email": "user255764@example.invalid",
+      "card": "4111110258547681",
+      "token": "851f977347ed6db7aa47e31c02e78edc"
+    }
+  },
+  "scan_text": [
+    { "text": "contact ada@example.com now", "kinds": ["email"] },
+    { "text": "card 4111 1111 1111 1111 charged", "kinds": ["credit_card"] },
+    { "text": "call (212) 555-0147 today", "kinds": ["phone"] },
+    { "text": "meeting on 2026-01-15 at noon", "kinds": [] }
+  ],
+  "classify_field_name": [
+    { "name": "email_address", "kind": "email" },
+    { "name": "customerEmail", "kind": "email" },
+    { "name": "card_number", "kind": "credit_card" },
+    { "name": "social_security_number", "kind": "ssn" },
+    { "name": "mobilePhone", "kind": "phone" },
+    { "name": "mailing_address", "kind": null },
+    { "name": "address", "kind": null }
+  ],
+  "validate_schema": [
+    {
+      "value": 5,
+      "schema": { "allOf": [{ "type": "integer" }, { "minimum": 1 }] },
+      "valid": true
+    },
+    {
+      "value": 0,
+      "schema": { "allOf": [{ "type": "integer" }, { "minimum": 1 }] },
+      "valid": false
+    },
+    {
+      "value": "x",
+      "schema": { "anyOf": [{ "type": "integer" }, { "type": "string" }] },
+      "valid": true
+    },
+    {
+      "value": true,
+      "schema": { "oneOf": [{ "type": "integer" }, { "type": "boolean" }] },
+      "valid": true
+    },
+    {
+      "value": { "count": 2 },
+      "schema": {
+        "definitions": { "positive": { "type": "integer", "minimum": 1 } },
+        "type": "object",
+        "properties": { "count": { "$ref": "#/definitions/positive" } }
+      },
+      "valid": true
+    },
+    {
+      "value": "x",
+      "schema": { "$ref": "https://example.com/schema.json" },
+      "valid": false
+    }
+  ],
+  "parse_token": [
+    { "token": "tctok:v1:1:dGVzdA:c2VhbGVk", "key_version": 1, "expiring": false },
+    { "token": "tctokexp:v1:7:dGVzdA:c2VhbGVk", "key_version": 7, "expiring": true }
+  ],
+  "parse_token_invalid": [
+    "tcsdk:v1:1:dGVzdA:c2VhbGVk",
+    "tctok:v1:x:dGVzdA:c2VhbGVk",
+    "tctok:v1:1::c2VhbGVk"
+  ]
+}

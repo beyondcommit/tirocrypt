@@ -2,6 +2,12 @@ package tirocrypt
 
 import (
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1203,4 +1209,197 @@ func TestReviewScanFindings(t *testing.T) {
 	if len(empty.Confirmed) != 0 || empty.Rejected != 0 || empty.Pending != 0 {
 		t.Fatalf("empty: %+v", empty)
 	}
+}
+
+// TestConformanceFixtures asserts every section of the cross-SDK
+// conformance vectors in sdks/conformance/fixtures.json (INT-001)
+// against the Go SDK.
+func TestConformanceFixtures(t *testing.T) {
+	type pseudonymCase struct {
+		Context  string `json:"context"`
+		Value    string `json:"value"`
+		Expected string `json:"expected"`
+	}
+	type maskCase struct {
+		Value    string `json:"value"`
+		Visible  int    `json:"visible"`
+		Expected string `json:"expected"`
+	}
+	type scanCase struct {
+		Text  string   `json:"text"`
+		Kinds []string `json:"kinds"`
+	}
+	type classifyCase struct {
+		Name string  `json:"name"`
+		Kind *string `json:"kind"`
+	}
+	type schemaCase struct {
+		Value  any `json:"value"`
+		Schema any `json:"schema"`
+		Valid  bool `json:"valid"`
+	}
+	type tokenCase struct {
+		Token      string `json:"token"`
+		KeyVersion uint32 `json:"key_version"`
+		Expiring   bool   `json:"expiring"`
+	}
+	var fixtures struct {
+		KeyHex       string `json:"key_hex"`
+		Pseudonymize []pseudonymCase `json:"pseudonymize"`
+		BlindIndex   []pseudonymCase `json:"blind_index"`
+		MaskLast     []maskCase      `json:"mask_last"`
+		SyntheticRecord struct {
+			Seed     uint64            `json:"seed"`
+			Expected map[string]string `json:"expected"`
+		} `json:"synthetic_record"`
+		ScanText          []scanCase     `json:"scan_text"`
+		ClassifyFieldName []classifyCase `json:"classify_field_name"`
+		ValidateSchema    []schemaCase   `json:"validate_schema"`
+		ParseToken        []tokenCase    `json:"parse_token"`
+		ParseTokenInvalid []string       `json:"parse_token_invalid"`
+	}
+
+	// Resolve fixtures relative to this source file (sdks/go/) so the
+	// test passes regardless of the working directory: the file lives
+	// at sdks/conformance/fixtures.json, i.e. ../conformance from here.
+	// Also try ../../conformance (the path relative to the repo root
+	// layout used by the other SDKs) and cwd-relative fallbacks.
+	_, thisFile, _, _ := runtime.Caller(0)
+	srcDir := filepath.Dir(thisFile)
+	candidates := []string{
+		filepath.Join(srcDir, "..", "conformance", "fixtures.json"),
+		filepath.Join(srcDir, "..", "..", "conformance", "fixtures.json"),
+		filepath.Join("..", "conformance", "fixtures.json"),
+		filepath.Join("..", "..", "conformance", "fixtures.json"),
+	}
+	var raw []byte
+	var readErr error
+	for _, candidate := range candidates {
+		raw, readErr = os.ReadFile(candidate)
+		if readErr == nil {
+			break
+		}
+	}
+	if readErr != nil {
+		t.Fatalf("load conformance fixtures: %v", readErr)
+	}
+	if err := json.Unmarshal(raw, &fixtures); err != nil {
+		t.Fatalf("parse conformance fixtures: %v", err)
+	}
+
+	key, err := hex.DecodeString(fixtures.KeyHex)
+	if err != nil {
+		t.Fatalf("decode key_hex: %v", err)
+	}
+	if len(key) != 32 {
+		t.Fatalf("key_hex: got %d bytes, want 32", len(key))
+	}
+
+	t.Run("pseudonymize", func(t *testing.T) {
+		for _, c := range fixtures.Pseudonymize {
+			got, err := Pseudonymize(key, c.Context, c.Value)
+			if err != nil {
+				t.Fatalf("Pseudonymize(%q, %q): %v", c.Context, c.Value, err)
+			}
+			if got != c.Expected {
+				t.Errorf("Pseudonymize(%q, %q): got %q, want %q", c.Context, c.Value, got, c.Expected)
+			}
+		}
+	})
+
+	t.Run("blind_index", func(t *testing.T) {
+		for _, c := range fixtures.BlindIndex {
+			got, err := BlindIndex(key, c.Context, c.Value)
+			if err != nil {
+				t.Fatalf("BlindIndex(%q, %q): %v", c.Context, c.Value, err)
+			}
+			if got != c.Expected {
+				t.Errorf("BlindIndex(%q, %q): got %q, want %q", c.Context, c.Value, got, c.Expected)
+			}
+		}
+	})
+
+	t.Run("mask_last", func(t *testing.T) {
+		for _, c := range fixtures.MaskLast {
+			if got := MaskLast(c.Value, c.Visible); got != c.Expected {
+				t.Errorf("MaskLast(%q, %d): got %q, want %q", c.Value, c.Visible, got, c.Expected)
+			}
+		}
+	})
+
+	t.Run("synthetic_record", func(t *testing.T) {
+		got := NewSyntheticData(fixtures.SyntheticRecord.Seed).Record()
+		if !reflect.DeepEqual(got, fixtures.SyntheticRecord.Expected) {
+			t.Errorf("SyntheticData(%d).Record(): got %v, want %v", fixtures.SyntheticRecord.Seed, got, fixtures.SyntheticRecord.Expected)
+		}
+	})
+
+	t.Run("scan_text", func(t *testing.T) {
+		for _, c := range fixtures.ScanText {
+			findings := ScanText(c.Text)
+			got := make([]string, len(findings))
+			for i, f := range findings {
+				got[i] = string(f.Kind)
+			}
+			want := c.Kinds
+			if want == nil {
+				want = []string{}
+			}
+			if got == nil {
+				got = []string{}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("ScanText(%q): got kinds %v, want %v", c.Text, got, want)
+			}
+		}
+	})
+
+	t.Run("classify_field_name", func(t *testing.T) {
+		for _, c := range fixtures.ClassifyFieldName {
+			kind, ok := ClassifyFieldName(c.Name)
+			if c.Kind == nil {
+				if ok {
+					t.Errorf("ClassifyFieldName(%q): got (%q, true), want not ok", c.Name, kind)
+				}
+				continue
+			}
+			if !ok {
+				t.Errorf("ClassifyFieldName(%q): got not ok, want %q", c.Name, *c.Kind)
+			} else if string(kind) != *c.Kind {
+				t.Errorf("ClassifyFieldName(%q): got %q, want %q", c.Name, kind, *c.Kind)
+			}
+		}
+	})
+
+	t.Run("validate_schema", func(t *testing.T) {
+		for _, c := range fixtures.ValidateSchema {
+			err := ValidateJSONSchema(c.Value, c.Schema, "$")
+			if c.Valid && err != nil {
+				t.Errorf("ValidateJSONSchema(%v): got error %v, want valid", c.Value, err)
+			}
+			if !c.Valid && err == nil {
+				t.Errorf("ValidateJSONSchema(%v): got valid, want error", c.Value)
+			}
+		}
+	})
+
+	t.Run("parse_token", func(t *testing.T) {
+		for _, c := range fixtures.ParseToken {
+			info, err := ParseToken(c.Token)
+			if err != nil {
+				t.Fatalf("ParseToken(%q): %v", c.Token, err)
+			}
+			if info.KeyVersion != c.KeyVersion || info.Expiring != c.Expiring {
+				t.Errorf("ParseToken(%q): got %+v, want key_version=%d expiring=%v", c.Token, info, c.KeyVersion, c.Expiring)
+			}
+		}
+	})
+
+	t.Run("parse_token_invalid", func(t *testing.T) {
+		for _, token := range fixtures.ParseTokenInvalid {
+			if _, err := ParseToken(token); err == nil {
+				t.Errorf("ParseToken(%q): got no error, want error", token)
+			}
+		}
+	})
 }

@@ -1,4 +1,5 @@
 import base64
+import json
 import sys
 import time
 import unittest
@@ -687,6 +688,87 @@ class EnvelopeTests(unittest.TestCase):
             c.decrypt_local("ns", "k", "tc:v1:nope")
         with self.assertRaisesRegex(ValueError, "malformed"):
             c.decrypt_local("ns", "k", "tcsdk:v1:only-one")
+
+
+class ConformanceTests(unittest.TestCase):
+    """Cross-SDK conformance vectors from sdks/conformance/fixtures.json."""
+
+    @classmethod
+    def setUpClass(cls):
+        fixtures_path = Path(__file__).resolve().parents[2] / "conformance" / "fixtures.json"
+        cls.fixtures = json.loads(fixtures_path.read_text(encoding="utf-8"))
+        cls.key = bytes.fromhex(cls.fixtures["key_hex"])
+
+    @staticmethod
+    def _kind_name(kind):
+        # PiiKind members are plain strings in this module; support enum-style kinds too.
+        return getattr(kind, "value", kind)
+
+    def test_conformance_pseudonymize(self):
+        for case in self.fixtures["pseudonymize"]:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    pseudonymize(self.key, case["context"], case["value"]),
+                    case["expected"],
+                )
+
+    def test_conformance_blind_index(self):
+        for case in self.fixtures["blind_index"]:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    blind_index(self.key, case["context"], case["value"]),
+                    case["expected"],
+                )
+
+    def test_conformance_mask_last(self):
+        for case in self.fixtures["mask_last"]:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    mask_last(case["value"], case["visible"]),
+                    case["expected"],
+                )
+
+    def test_conformance_synthetic_record(self):
+        section = self.fixtures["synthetic_record"]
+        self.assertEqual(SyntheticData(section["seed"]).record(), section["expected"])
+
+    def test_conformance_scan_text(self):
+        for case in self.fixtures["scan_text"]:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    [self._kind_name(f.kind) for f in scan_text(case["text"])],
+                    case["kinds"],
+                )
+
+    def test_conformance_classify_field_name(self):
+        for case in self.fixtures["classify_field_name"]:
+            with self.subTest(case=case):
+                result = classify_field_name(case["name"])
+                actual = None if result is None else self._kind_name(result)
+                self.assertEqual(actual, case["kind"])
+
+    def test_conformance_validate_schema(self):
+        for case in self.fixtures["validate_schema"]:
+            with self.subTest(case=case):
+                if case["valid"]:
+                    validate_json_schema(case["value"], case["schema"])
+                else:
+                    with self.assertRaises(ValueError):
+                        validate_json_schema(case["value"], case["schema"])
+
+    def test_conformance_parse_token(self):
+        for case in self.fixtures["parse_token"]:
+            with self.subTest(case=case):
+                info = parse_token(case["token"])
+                self.assertEqual(info, TokenInfo(case["key_version"], case["expiring"]))
+                self.assertEqual(info.key_version, case["key_version"])
+                self.assertEqual(info.expiring, case["expiring"])
+
+    def test_conformance_parse_token_invalid(self):
+        for token in self.fixtures["parse_token_invalid"]:
+            with self.subTest(token=token):
+                with self.assertRaises(ValueError):
+                    parse_token(token)
 
 
 if __name__ == "__main__":

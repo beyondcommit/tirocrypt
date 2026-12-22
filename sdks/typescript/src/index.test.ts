@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, dataLineage, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
@@ -678,4 +679,57 @@ test("reviewScanFindings DISC-003 human review", () => {
   assert.throws(() => reviewScanFindings(findings, ["confirm"]));
   assert.throws(() => reviewScanFindings(findings, ["confirm", "reject", "bogus" as any]));
   assert.deepEqual(reviewScanFindings([], []), { confirmed: [], rejected: 0, pending: 0 });
+});
+
+test("cross-SDK conformance fixtures (INT-001)", async () => {
+  // Path is relative to this test file (sdks/typescript/src/), not cwd:
+  // `npm test` runs `node --test src/*.test.ts` from sdks/typescript, so
+  // process.cwd()-relative ../../conformance would miss. import.meta.url
+  // resolves ../../conformance/fixtures.json to sdks/conformance/fixtures.json.
+  const fixtures = JSON.parse(
+    readFileSync(new URL("../../conformance/fixtures.json", import.meta.url), "utf8"),
+  ) as {
+    key_hex: string;
+    pseudonymize: { context: string; value: string; expected: string }[];
+    blind_index: { context: string; value: string; expected: string }[];
+    mask_last: { value: string; visible: number; expected: string }[];
+    synthetic_record: { seed: number; expected: Record<string, string> };
+    scan_text: { text: string; kinds: string[] }[];
+    classify_field_name: { name: string; kind: string | null }[];
+    validate_schema: { value: unknown; schema: unknown; valid: boolean }[];
+    parse_token: { token: string; key_version: number; expiring: boolean }[];
+    parse_token_invalid: string[];
+  };
+  const key = new Uint8Array(Buffer.from(fixtures.key_hex, "hex"));
+  assert.equal(key.length, 32);
+
+  for (const c of fixtures.pseudonymize) {
+    assert.equal(await pseudonymize(key, c.context, c.value), c.expected, `pseudonymize ${c.context}`);
+  }
+  for (const c of fixtures.blind_index) {
+    assert.equal(await blindIndex(key, c.context, c.value), c.expected, `blindIndex ${c.context}`);
+  }
+  for (const c of fixtures.mask_last) {
+    assert.equal(maskLast(c.value, c.visible), c.expected, `maskLast ${c.value}`);
+  }
+  assert.deepEqual(new SyntheticData(fixtures.synthetic_record.seed).record(), fixtures.synthetic_record.expected);
+  for (const c of fixtures.scan_text) {
+    assert.deepEqual(scanText(c.text).map((f) => f.kind), c.kinds, `scanText ${c.text}`);
+  }
+  for (const c of fixtures.classify_field_name) {
+    assert.equal(classifyFieldName(c.name), c.kind, `classifyFieldName ${c.name}`);
+  }
+  for (const c of fixtures.validate_schema) {
+    if (c.valid) {
+      validateJsonSchema(c.value, c.schema);
+    } else {
+      assert.throws(() => validateJsonSchema(c.value, c.schema), undefined, `validateJsonSchema ${JSON.stringify(c.value)}`);
+    }
+  }
+  for (const c of fixtures.parse_token) {
+    assert.deepEqual(parseToken(c.token), { keyVersion: c.key_version, expiring: c.expiring }, `parseToken ${c.token}`);
+  }
+  for (const bad of fixtures.parse_token_invalid) {
+    assert.throws(() => parseToken(bad), undefined, `parseToken invalid ${bad}`);
+  }
 });
