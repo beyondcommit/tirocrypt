@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -40,6 +40,29 @@ class EnvelopeTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             pseudonymize(bytes([3]) * 31, "ctx", "value")
+
+    def test_reidentify_text_controlled(self):
+        vector = "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU"
+        self.assertEqual(
+            pseudonymize(bytes([3]) * 32, "customer.email", "a@example.com"), vector)
+        self.assertEqual(
+            reidentify_text(
+                "reply to tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU "
+                "or tcpseudo:v1:unknown",
+                [(vector, "a@example.com")]),
+            "reply to a@example.com or tcpseudo:v1:unknown",
+        )
+        self.assertEqual(
+            reidentify_text(f"{vector} and {vector}", [(vector, "a@example.com")]),
+            "a@example.com and a@example.com",
+        )
+        self.assertEqual(reidentify_text("unchanged", [("", "X")]), "unchanged")
+        self.assertEqual(
+            reidentify_text(
+                "tcpseudo:v1:abc",
+                [("tcpseudo:v1:ab", "X"), ("tcpseudo:v1:abc", "Y")]),
+            "Y",
+        )
 
     def test_transform_local_methods_and_reversibility(self):
         self.assertTrue(TransformMethod(TransformKind.ENCRYPT).reversible)

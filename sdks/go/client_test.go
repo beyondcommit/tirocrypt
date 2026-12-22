@@ -67,6 +67,42 @@ func TestMaskingAndPseudonymVector(t *testing.T) {
 	}
 }
 
+func TestReidentifyTextSharedVector(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	pseudo, err := Pseudonymize(key, "customer.email", "a@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pseudo != "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU" {
+		t.Fatalf("vector mismatch: %s", pseudo)
+	}
+	mapping := [][2]string{{pseudo, "a@example.com"}}
+	got := ReidentifyText("reply to tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU or tcpseudo:v1:unknown", mapping)
+	if got != "reply to a@example.com or tcpseudo:v1:unknown" {
+		t.Fatalf("reidentify: %q", got)
+	}
+	repeated := ReidentifyText(pseudo+" and "+pseudo, mapping)
+	if repeated != "a@example.com and a@example.com" {
+		t.Fatalf("repeated: %q", repeated)
+	}
+	if got := ReidentifyText("unchanged", [][2]string{{"", "should-not-appear"}}); got != "unchanged" {
+		t.Fatalf("empty pseudonym must be ignored: %q", got)
+	}
+	if got := ReidentifyText("unchanged", nil); got != "unchanged" {
+		t.Fatalf("nil mapping: %q", got)
+	}
+	overlap := ReidentifyText("tcpseudo:v1:abc", [][2]string{
+		{"tcpseudo:v1:ab", "X"},
+		{"tcpseudo:v1:abc", "Y"},
+	})
+	if overlap != "Y" {
+		t.Fatalf("prefix overlap must prefer longest pseudonym: %q", overlap)
+	}
+}
+
 func TestTransformLocalMethodsAndReversibility(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1"})
 	if !(TransformMethod{Kind: TransformEncrypt}).Reversible() || (TransformMethod{Kind: TransformRedact}).Reversible() {

@@ -959,6 +959,30 @@ export async function protectText(
   return { text: output, findings };
 }
 
+/** Controlled re-identification for model output: restore only the
+ * caller-supplied [pseudonym, original] pairs in `text`. The caller
+ * holds the mapping only where re-identification is authorized.
+ * Pseudonyms are one-way HMAC outputs, so this is pure text
+ * substitution; it does not decrypt or derive originals. Pseudonyms
+ * absent from the mapping are left unchanged, so unknown pseudonyms
+ * stay pseudonymous. Pairs with an empty pseudonym are ignored, and
+ * longer pseudonyms are applied first so a pseudonym that prefixes
+ * another cannot partially replace it. */
+export function reidentifyText(
+  text: string,
+  mapping: ReadonlyArray<readonly [string, string]>,
+): string {
+  const pairs = mapping
+    .filter(([pseudonym]) => pseudonym.length > 0)
+    .slice()
+    .sort((a, b) => b[0].length - a[0].length);
+  let result = text;
+  for (const [pseudonym, original] of pairs) {
+    result = result.split(pseudonym).join(original);
+  }
+  return result;
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;

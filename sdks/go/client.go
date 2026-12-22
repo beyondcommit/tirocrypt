@@ -66,6 +66,35 @@ func Pseudonymize(key []byte, context, value string) (string, error) {
 	return PseudonymPrefix + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
+// ReidentifyText restores caller-supplied originals in model output by
+// replacing every occurrence of each pseudonym with its original. Pairs
+// are [pseudonym, original] entries, mirroring the pair slices used by
+// the other SDKs; they are applied longest-pseudonym-first so a
+// pseudonym that is a prefix of another cannot partially replace it,
+// and pairs with an empty pseudonym are ignored. This is pure text
+// substitution: it does not decrypt or derive anything, because
+// pseudonyms are one-way HMAC outputs. The caller is responsible for
+// holding the mapping only where re-identification is authorized, and
+// pseudonyms absent from the mapping are left unchanged, so unknown
+// pseudonyms stay pseudonymous.
+func ReidentifyText(text string, mapping [][2]string) string {
+	pairs := make([][2]string, 0, len(mapping))
+	for _, pair := range mapping {
+		if pair[0] == "" {
+			continue
+		}
+		pairs = append(pairs, pair)
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		return len(pairs[i][0]) > len(pairs[j][0])
+	})
+	result := text
+	for _, pair := range pairs {
+		result = strings.ReplaceAll(result, pair[0], pair[1])
+	}
+	return result
+}
+
 // BlindIndex returns a scoped HMAC-SHA256 blind index for exact-match
 // lookup over encrypted values. Determinism leaks equality and
 // frequency, and low-entropy values can be dictionary-attacked by key

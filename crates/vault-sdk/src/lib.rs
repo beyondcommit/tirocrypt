@@ -796,6 +796,30 @@ pub fn protect_text(
     })
 }
 
+/// Controlled re-identification of protected text, e.g. model output
+/// that quotes pseudonyms from a protected prompt (AI-002/AI-004).
+/// Replaces every occurrence of each mapped pseudonym with its
+/// original. This is pure text substitution: pseudonyms are one-way
+/// HMAC outputs, so only pairs the caller explicitly supplies are
+/// restored, and pseudonyms absent from `mapping` stay pseudonymous.
+/// Pairs are applied longest-pseudonym-first so a pseudonym that is a
+/// prefix of another cannot partially replace it, and pairs with an
+/// empty pseudonym are ignored. Hold the mapping only where
+/// re-identification is authorized; this helper cannot check that.
+pub fn reidentify_text(text: &str, mapping: &[(&str, &str)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = mapping
+        .iter()
+        .copied()
+        .filter(|(pseudonym, _)| !pseudonym.is_empty())
+        .collect();
+    pairs.sort_by_key(|(pseudonym, _)| std::cmp::Reverse(pseudonym.len()));
+    let mut output = text.to_string();
+    for (pseudonym, original) in pairs {
+        output = output.replace(pseudonym, original);
+    }
+    output
+}
+
 #[derive(Debug)]
 pub enum SdkError {
     Http(String),
@@ -2189,6 +2213,26 @@ mod tests {
             .unwrap();
         let err = client.detokenize("ns", "k", &expired, b"ctx").await.unwrap_err();
         assert!(err.to_string().contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn reidentify_text_restores_only_mapped_pseudonyms() {
+        let known = "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU";
+        let text = format!("reply to {known} or tcpseudo:v1:unknown; cc {known}");
+        assert_eq!(
+            reidentify_text(&text, &[(known, "a@example.com")]),
+            "reply to a@example.com or tcpseudo:v1:unknown; cc a@example.com"
+        );
+        assert_eq!(reidentify_text("unchanged", &[]), "unchanged");
+        assert_eq!(reidentify_text("unchanged", &[("", "x")]), "unchanged");
+        // Longest pseudonym wins over a prefix pair.
+        assert_eq!(
+            reidentify_text(
+                "tcpseudo:v1:abc",
+                &[("tcpseudo:v1:ab", "X"), ("tcpseudo:v1:abc", "Y")]
+            ),
+            "Y"
+        );
     }
 
     #[test]

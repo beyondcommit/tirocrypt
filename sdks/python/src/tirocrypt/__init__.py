@@ -11,6 +11,7 @@ import os
 import re
 import time
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -67,6 +68,21 @@ def blind_index(key: bytes, context: str, value: str) -> str:
         raise ValueError("blind index context must not be empty")
     msg = _BLIND_INDEX_DOMAIN + b"\x00" + context.encode() + b"\x00" + value.encode()
     return BLIND_INDEX_PREFIX + _b64url(hmac.new(key, msg, hashlib.sha256).digest())
+
+
+def reidentify_text(text: str, mapping: Iterable[tuple[str, str]]) -> str:
+    """Restore caller-supplied pseudonyms in model output to their
+    originals. This is pure text substitution: it does not decrypt or
+    derive anything, since pseudonyms are one-way HMAC outputs. The
+    caller holds the mapping only where re-identification is
+    authorized; pseudonyms absent from the mapping are left unchanged,
+    so unknown pseudonyms stay pseudonymous."""
+    pairs = [(pseudonym, original) for pseudonym, original in mapping if pseudonym]
+    pairs.sort(key=lambda pair: len(pair[0]), reverse=True)
+    result = text
+    for pseudonym, original in pairs:
+        result = result.replace(pseudonym, original)
+    return result
 
 
 def _b64(b: bytes) -> str:

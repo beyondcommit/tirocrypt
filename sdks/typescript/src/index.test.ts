@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectText, pseudonymize, redact, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -28,6 +28,33 @@ test("masking and shared pseudonym vector", async () => {
     "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU",
   );
   await assert.rejects(() => pseudonymize(new Uint8Array(31), "ctx", "value"), /32 bytes/);
+});
+
+test("reidentifyText restores only caller-supplied pseudonyms", () => {
+  const pseudo = "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU";
+  assert.equal(
+    reidentifyText(`reply to ${pseudo} or tcpseudo:v1:unknown`, [[pseudo, "a@example.com"]]),
+    "reply to a@example.com or tcpseudo:v1:unknown",
+  );
+  // Repeated occurrence is replaced twice.
+  assert.equal(
+    reidentifyText(`${pseudo} and ${pseudo}`, [[pseudo, "a@example.com"]]),
+    "a@example.com and a@example.com",
+  );
+  // Empty pseudonym is ignored.
+  assert.equal(
+    reidentifyText("reply to someone", [["", "a@example.com"]]),
+    "reply to someone",
+  );
+  assert.equal(
+    reidentifyText(`${pseudo}`, [["", "ignored"], [pseudo, "a@example.com"]]),
+    "a@example.com",
+  );
+  // Longest pseudonym first: a prefixing pseudonym must not partially replace a longer one.
+  assert.equal(
+    reidentifyText("tcpseudo:v1:abc", [["tcpseudo:v1:ab", "X"], ["tcpseudo:v1:abc", "Y"]]),
+    "Y",
+  );
 });
 
 test("transform local methods and reversibility", async () => {

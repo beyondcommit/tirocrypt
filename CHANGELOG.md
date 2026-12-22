@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added controlled re-identification (`reidentify_text`) to all SDKs: restores only caller-supplied pseudonym pairs in protected output text; unknown pseudonyms stay pseudonymous.
+
 - Added schema-based PII classification (`classify_field_name` and `classify_schema`) to all SDKs: advisory field-name and `format` hints for discovery, at lower confidence than content recognizers.
 
 - Made `tirocrypt-cli policy apply` atomic from the caller's view: full-plan pre-validation, and on any failure a verified compensating rollback (created policies deleted, updated policies restored to their pre-apply rules) that names any policy it could not restore.
