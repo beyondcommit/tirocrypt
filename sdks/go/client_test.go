@@ -67,6 +67,28 @@ func TestMaskingAndPseudonymVector(t *testing.T) {
 	}
 }
 
+func TestTransformLocalMethodsAndReversibility(t *testing.T) {
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	if !(TransformMethod{Kind: TransformEncrypt}).Reversible() || (TransformMethod{Kind: TransformRedact}).Reversible() {
+		t.Fatal("reversibility mismatch")
+	}
+	out, err := c.Transform("ns", "k", []byte("4111111111111111"), nil, TransformMethod{Kind: TransformMaskLast, Visible: 4}, nil)
+	if err != nil || out.Value != "************1111" || out.Reversible() {
+		t.Fatalf("mask: %+v %v", out, err)
+	}
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	out, err = c.Transform("ns", "k", []byte("a@example.com"), nil, TransformMethod{Kind: TransformPseudonymize, Context: "customer.email"}, key)
+	if err != nil || out.Value != "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU" {
+		t.Fatalf("pseudonym: %+v %v", out, err)
+	}
+	if _, err := c.Transform("ns", "k", []byte("a@example.com"), nil, TransformMethod{Kind: TransformPseudonymize, Context: "customer.email"}, nil); err == nil {
+		t.Fatal("missing pseudonym key must fail")
+	}
+}
+
 func TestCacheExpiryAndEviction(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1", DEKCacheMaxItems: 1})
 	c.cachePut("a", cachedDEK{plaintext: make([]byte, 32), wrapped: "w-a", expiresAt: time.Now().Add(time.Minute)})

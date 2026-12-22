@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Mirrored the unified transform interface across the Go, TypeScript, and Python SDKs.
+
 - Added a unified Rust SDK transform interface with explicit reversible and irreversible output types.
 
 - Added masking and scoped HMAC pseudonymization helpers to the Go, TypeScript, and Python SDKs, matching the Rust SDK test vector.

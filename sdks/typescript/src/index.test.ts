@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, maskLast, openLocal, pseudonymize, redact, sealLocal } from "./index.ts";
+import { Client, LOCAL_ENVELOPE_PREFIX, maskLast, openLocal, pseudonymize, redact, sealLocal, transformReversible } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -28,6 +28,21 @@ test("masking and shared pseudonym vector", async () => {
     "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU",
   );
   await assert.rejects(() => pseudonymize(new Uint8Array(31), "ctx", "value"), /32 bytes/);
+});
+
+test("transform local methods and reversibility", async () => {
+  assert.equal(transformReversible({ type: "encrypt" }), true);
+  assert.equal(transformReversible({ type: "redact" }), false);
+  const c = new Client({ baseUrl: "http://127.0.0.1:1" });
+  const masked = await c.transform("ns", "k", new TextEncoder().encode("4111111111111111"), new Uint8Array(), { type: "maskLast", visible: 4 });
+  assert.deepEqual(masked, { type: "masked", value: "************1111", reversible: false });
+  const pseudo = await c.transform("ns", "k", new TextEncoder().encode("a@example.com"), new Uint8Array(), { type: "pseudonymize", context: "customer.email" }, new Uint8Array(32).fill(3));
+  assert.equal(pseudo.type, "pseudonym");
+  assert.equal(pseudo.value, "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU");
+  await assert.rejects(
+    () => c.transform("ns", "k", new TextEncoder().encode("a@example.com"), new Uint8Array(), { type: "pseudonymize", context: "customer.email" }),
+    /pseudonym key/,
+  );
 });
 
 test("cache expiry and eviction", () => {

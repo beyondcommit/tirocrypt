@@ -75,6 +75,35 @@ def open_local(dek: bytes, namespace: str, key: str, sealed: bytes, aad: bytes) 
     return AESGCM(dek).decrypt(sealed[:12], sealed[12:], _local_aad(namespace, key, aad))
 
 
+class TransformKind:
+    ENCRYPT = "encrypt"
+    REDACT = "redact"
+    MASK_LAST = "mask_last"
+    PSEUDONYMIZE = "pseudonymize"
+
+
+@dataclass(frozen=True)
+class TransformMethod:
+    kind: str
+    visible: int = 0
+    context: str = ""
+
+    @property
+    def reversible(self) -> bool:
+        return self.kind == TransformKind.ENCRYPT
+
+
+@dataclass(frozen=True)
+class TransformOutput:
+    kind: str
+    value: str
+    key_version: int | None = None
+
+    @property
+    def reversible(self) -> bool:
+        return self.kind == TransformKind.ENCRYPT
+
+
 @dataclass
 class _CachedDek:
     plaintext: bytearray
@@ -127,6 +156,24 @@ class Client:
                        {"ciphertext": ciphertext, "aad": _b64(aad) if aad else None,
                         "key_version": key_version})
         return base64.b64decode(r["plaintext"])
+
+    def transform(self, ns: str, key: str, plaintext: bytes, aad: bytes = b"",
+                  method: TransformMethod | None = None,
+                  pseudonym_key: bytes | None = None) -> TransformOutput:
+        method = method or TransformMethod(TransformKind.ENCRYPT)
+        if method.kind == TransformKind.ENCRYPT:
+            value, version = self.encrypt(ns, key, plaintext, aad)
+            return TransformOutput(method.kind, value, version)
+        text = plaintext.decode("utf-8")
+        if method.kind == TransformKind.REDACT:
+            return TransformOutput(method.kind, redact(text))
+        if method.kind == TransformKind.MASK_LAST:
+            return TransformOutput(method.kind, mask_last(text, method.visible))
+        if method.kind == TransformKind.PSEUDONYMIZE:
+            if pseudonym_key is None:
+                raise ValueError("pseudonymize transform requires a dedicated pseudonym key")
+            return TransformOutput(method.kind, pseudonymize(pseudonym_key, method.context, text))
+        raise ValueError(f"unknown transform kind {method.kind!r}")
 
     def _cache_get(self, cid: str) -> _CachedDek | None:
         e = self._cache.get(cid)

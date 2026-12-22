@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, _CachedDek, mask_last, open_local, pseudonymize, redact, seal_local  # noqa: E402
+from tirocrypt import Client, TransformKind, TransformMethod, _CachedDek, mask_last, open_local, pseudonymize, redact, seal_local  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -40,6 +40,22 @@ class EnvelopeTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             pseudonymize(bytes([3]) * 31, "ctx", "value")
+
+    def test_transform_local_methods_and_reversibility(self):
+        self.assertTrue(TransformMethod(TransformKind.ENCRYPT).reversible)
+        self.assertFalse(TransformMethod(TransformKind.REDACT).reversible)
+        c = Client(base_url="http://127.0.0.1:1")
+        masked = c.transform("ns", "k", b"4111111111111111",
+                             method=TransformMethod(TransformKind.MASK_LAST, visible=4))
+        self.assertEqual(masked.value, "************1111")
+        self.assertFalse(masked.reversible)
+        pseudo = c.transform("ns", "k", b"a@example.com",
+                             method=TransformMethod(TransformKind.PSEUDONYMIZE, context="customer.email"),
+                             pseudonym_key=bytes([3]) * 32)
+        self.assertEqual(pseudo.value, "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU")
+        with self.assertRaises(ValueError):
+            c.transform("ns", "k", b"a@example.com",
+                        method=TransformMethod(TransformKind.PSEUDONYMIZE, context="customer.email"))
 
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)

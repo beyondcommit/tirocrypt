@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const LocalEnvelopePrefix = "tcsdk:v1:"
@@ -151,6 +152,62 @@ func optB64(b []byte) any {
 		return nil
 	}
 	return b64(b)
+}
+
+type TransformKind string
+
+const (
+	TransformEncrypt      TransformKind = "encrypt"
+	TransformRedact       TransformKind = "redact"
+	TransformMaskLast     TransformKind = "mask_last"
+	TransformPseudonymize TransformKind = "pseudonymize"
+)
+
+type TransformMethod struct {
+	Kind    TransformKind
+	Visible int
+	Context string
+}
+
+func (m TransformMethod) Reversible() bool { return m.Kind == TransformEncrypt }
+
+type TransformOutput struct {
+	Kind       TransformKind
+	Value      string
+	KeyVersion uint32
+}
+
+func (o TransformOutput) Reversible() bool { return o.Kind == TransformEncrypt }
+
+// Transform applies one method through the unified interface. Encryption is
+// remote and reversible; the other methods are local and irreversible.
+func (c *Client) Transform(ns, key string, plaintext, aad []byte, method TransformMethod, pseudonymKey []byte) (TransformOutput, error) {
+	switch method.Kind {
+	case TransformEncrypt:
+		value, version, err := c.Encrypt(ns, key, plaintext, aad)
+		return TransformOutput{Kind: method.Kind, Value: value, KeyVersion: version}, err
+	case TransformRedact:
+		if !utf8.Valid(plaintext) {
+			return TransformOutput{}, fmt.Errorf("masking transforms require UTF-8 plaintext")
+		}
+		return TransformOutput{Kind: method.Kind, Value: Redact(string(plaintext))}, nil
+	case TransformMaskLast:
+		if !utf8.Valid(plaintext) {
+			return TransformOutput{}, fmt.Errorf("masking transforms require UTF-8 plaintext")
+		}
+		return TransformOutput{Kind: method.Kind, Value: MaskLast(string(plaintext), method.Visible)}, nil
+	case TransformPseudonymize:
+		if pseudonymKey == nil {
+			return TransformOutput{}, fmt.Errorf("pseudonymize transform requires a dedicated pseudonym key")
+		}
+		if !utf8.Valid(plaintext) {
+			return TransformOutput{}, fmt.Errorf("masking transforms require UTF-8 plaintext")
+		}
+		value, err := Pseudonymize(pseudonymKey, method.Context, string(plaintext))
+		return TransformOutput{Kind: method.Kind, Value: value}, err
+	default:
+		return TransformOutput{}, fmt.Errorf("unknown transform kind %q", method.Kind)
+	}
 }
 
 // Encrypt performs a remote encrypt; ciphertext is the opaque tc:v1: text.

@@ -84,6 +84,21 @@ export async function openLocal(dek: Uint8Array, ns: string, key: string, sealed
   return new Uint8Array(pt);
 }
 
+export type TransformMethod =
+  | { type: "encrypt" }
+  | { type: "redact" }
+  | { type: "maskLast"; visible: number }
+  | { type: "pseudonymize"; context: string };
+
+export type TransformOutput =
+  | { type: "ciphertext"; value: string; keyVersion: number; reversible: true }
+  | { type: "masked"; value: string; reversible: false }
+  | { type: "pseudonym"; value: string; reversible: false };
+
+export function transformReversible(method: TransformMethod): boolean {
+  return method.type === "encrypt";
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;
@@ -128,6 +143,24 @@ export class Client {
       this.nsKey(ns, key, "/decrypt"),
       { ciphertext, aad: aad.length ? b64(aad) : null, key_version: keyVersion ?? null });
     return unb64(r.plaintext);
+  }
+
+  async transform(ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array, method: TransformMethod, pseudonymKey?: Uint8Array): Promise<TransformOutput> {
+    switch (method.type) {
+      case "encrypt": {
+        const r = await this.encrypt(ns, key, plaintext, aad);
+        return { type: "ciphertext", value: r.ciphertext, keyVersion: r.keyVersion, reversible: true };
+      }
+      case "redact":
+        return { type: "masked", value: redact(new TextDecoder("utf-8", { fatal: true }).decode(plaintext)), reversible: false };
+      case "maskLast":
+        return { type: "masked", value: maskLast(new TextDecoder("utf-8", { fatal: true }).decode(plaintext), method.visible), reversible: false };
+      case "pseudonymize": {
+        if (!pseudonymKey) throw new Error("pseudonymize transform requires a dedicated pseudonym key");
+        const value = await pseudonymize(pseudonymKey, method.context, new TextDecoder("utf-8", { fatal: true }).decode(plaintext));
+        return { type: "pseudonym", value, reversible: false };
+      }
+    }
   }
 
   private cacheGet(id: string): CachedDek | undefined {
