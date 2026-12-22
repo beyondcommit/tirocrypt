@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added prompt protection (`protect_text`) with per-kind policy actions and conversation-scoped pseudonyms to all SDKs.
+
 - Added data-posture reports and remediation plans over JSON documents to all SDKs.
 
 - Added a scanner evaluation helper (`evaluate_scan`) with precision/recall against labeled synthetic corpora to all SDKs.

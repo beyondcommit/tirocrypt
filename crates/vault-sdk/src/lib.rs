@@ -559,6 +559,109 @@ pub fn remediation_plan(value: &serde_json::Value) -> Vec<RemediationAction> {
         .collect()
 }
 
+/// Policy action for one PII kind in prompt text (AI-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAction {
+    /// Report the finding but leave the value unchanged.
+    Leave,
+    /// Replace the value with `***`.
+    Redact,
+    /// Replace all but the last 4 characters with `*`.
+    Mask,
+    /// Replace with a scoped `tcpseudo:v1:` pseudonym. Requires a
+    /// pseudonym key at protect time.
+    Pseudonymize,
+}
+
+/// Per-kind prompt protection policy. The default pseudonymizes
+/// emails (so a conversation stays linkable without exposing the
+/// address), redacts cards and SSNs, and masks phones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptPolicy {
+    pub email: PromptAction,
+    pub credit_card: PromptAction,
+    pub ssn: PromptAction,
+    pub phone: PromptAction,
+}
+
+impl PromptPolicy {
+    pub fn action_for(&self, kind: PiiKind) -> PromptAction {
+        match kind {
+            PiiKind::Email => self.email,
+            PiiKind::CreditCard => self.credit_card,
+            PiiKind::Ssn => self.ssn,
+            PiiKind::Phone => self.phone,
+        }
+    }
+}
+
+impl Default for PromptPolicy {
+    fn default() -> Self {
+        Self {
+            email: PromptAction::Pseudonymize,
+            credit_card: PromptAction::Redact,
+            ssn: PromptAction::Redact,
+            phone: PromptAction::Mask,
+        }
+    }
+}
+
+/// Result of `protect_text`: the transformed text plus the findings
+/// (spans refer to the original text).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtectedText {
+    pub text: String,
+    pub findings: Vec<PiiFinding>,
+}
+
+/// Inspect prompt text and apply the policy's transformations
+/// (AI-001). Pseudonyms are scoped as `{context}:{kind}`, so passing
+/// a conversation ID as `context` yields conversation-scoped
+/// pseudonyms (AI-002): the same value in the same conversation maps
+/// to the same pseudonym, and other conversations differ.
+///
+/// This reduces exposure; it cannot guarantee that a prompt contains
+/// no sensitive information, because recognizers miss values —
+/// unformatted phone numbers are a known miss, and free-form secrets
+/// (names, free-text identifiers) are not recognized at all.
+pub fn protect_text(
+    text: &str,
+    policy: &PromptPolicy,
+    pseudonym_key: Option<&[u8]>,
+    context: &str,
+) -> Result<ProtectedText> {
+    let findings = scan_text(text);
+    let mut output = text.to_string();
+    // Apply from the end so earlier spans stay valid; skip findings
+    // that overlap an already-applied later span.
+    let mut applied_from = usize::MAX;
+    for finding in findings.iter().rev() {
+        if finding.end > applied_from {
+            continue;
+        }
+        let span = &text[finding.start..finding.end];
+        let replacement = match policy.action_for(finding.kind) {
+            PromptAction::Leave => continue,
+            PromptAction::Redact => redact(span).to_string(),
+            PromptAction::Mask => mask_last(span, 4),
+            PromptAction::Pseudonymize => {
+                let key = pseudonym_key.ok_or_else(|| {
+                    SdkError::InvalidInput(
+                        "pseudonymize prompt action requires a dedicated pseudonym key".into(),
+                    )
+                })?;
+                pseudonymize(key, &format!("{context}:{}", finding.kind.as_str()), span)?
+            }
+        };
+        output.replace_range(finding.start..finding.end, &replacement);
+        applied_from = finding.start;
+    }
+    Ok(ProtectedText {
+        text: output,
+        findings,
+    })
+}
+
 #[derive(Debug)]
 pub enum SdkError {
     Http(String),

@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, ScanCase, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, pseudonymize, redact, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -137,6 +137,33 @@ class EnvelopeTests(unittest.TestCase):
                           ("cards[0]", PiiKind.CREDIT_CARD)])
         self.assertEqual([f.path for f in scan_json(document, [PiiKind.CREDIT_CARD])],
                          ["cards[0]"])
+
+    def test_protect_text_prompt_policy(self):
+        text = ("Email ada@example.com, card 4111 1111 1111 1111, "
+                "SSN 078-05-1120, call (415) 555-0132.")
+        key = bytes([3]) * 32
+        protected = protect_text(text, pseudonym_key=key, context="conversation-42")
+        self.assertEqual(len(protected.findings), 4)
+        for leaked in ["ada@example.com", "4111", "078-05-1120", "555-0132"]:
+            self.assertNotIn(leaked, protected.text)
+        self.assertIn("0132", protected.text)
+        self.assertIn("card ***, SSN ***", protected.text)
+        expected = pseudonymize(key, "conversation-42:email", "ada@example.com")
+        self.assertIn(expected, protected.text)
+        again = protect_text(text, pseudonym_key=key, context="conversation-42")
+        self.assertEqual(again.text, protected.text)
+        other = protect_text(text, pseudonym_key=key, context="conversation-43")
+        self.assertNotEqual(other.text, protected.text)
+        with self.assertRaisesRegex(ValueError, "pseudonym key"):
+            protect_text(text, context="conversation-42")
+        leave_all = PromptPolicy(email=PromptAction.LEAVE, credit_card=PromptAction.LEAVE,
+                                 ssn=PromptAction.LEAVE, phone=PromptAction.LEAVE)
+        left = protect_text(text, leave_all, context="conversation-42")
+        self.assertEqual(left.text, text)
+        self.assertEqual(len(left.findings), 4)
+        clean = protect_text("nothing sensitive", context="c")
+        self.assertEqual(clean.text, "nothing sensitive")
+        self.assertEqual(clean.findings, [])
 
     def test_posture_and_remediation_plan(self):
         document = {

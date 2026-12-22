@@ -288,10 +288,10 @@ Each connector must declare supported modes, metadata storage, consistency guara
 
 ## 12. G8: AI and LLM protection
 
-**Status (2026-12-21):** Not implemented.
+**Status (2026-12-21):** All four SDKs ship prompt-text inspection with policy-driven transforms and conversation-scoped pseudonyms (AI-001/AI-002 partial). The prompt gateway, model-output/response handling, RAG and training-data items (AI-003 through AI-007) do not ship yet.
 
-- [ ] AI-001: Prompt and attachment inspection, configurable recognizers and explicit policy-driven transformations.
-- [ ] AI-002: Conversation/scoped pseudonyms with controlled re-identification, retention and isolation.
+- [ ] AI-001 (partial — all SDKs ship `protect_text` prompt inspection with configurable recognizers and explicit per-kind policy actions (leave/redact/mask/pseudonymize; default: emails pseudonymized, cards and SSNs redacted, phones masked) over prompt text and, via the JSON scanner, structured attachments; free-form attachment parsing and gateway enforcement do not): Prompt and attachment inspection, configurable recognizers and explicit policy-driven transformations.
+- [ ] AI-002 (partial — prompt pseudonyms are scoped `{conversation}:{kind}`, so the same value repeats within a conversation and differs across conversations, in every SDK; controlled re-identification, retention, and server-side isolation do not): Conversation/scoped pseudonyms with controlled re-identification, retention and isolation.
 - [ ] AI-003: Open-source prompt gateway with workload/agent identities, narrowly scoped reveal permissions and provider-independent routing.
 - [ ] AI-004: Model-output inspection, response re-identification and protected tool-call inputs/outputs.
 - [ ] AI-005: RAG ingestion and retrieval policy enforcement, vector database authorization and sensitive embedding risk assessment.

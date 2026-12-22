@@ -693,6 +693,90 @@ export function remediationPlan(value: unknown): RemediationAction[] {
   }));
 }
 
+export type PromptAction = "leave" | "redact" | "mask" | "pseudonymize";
+
+export interface PromptPolicy {
+  email: PromptAction;
+  creditCard: PromptAction;
+  ssn: PromptAction;
+  phone: PromptAction;
+}
+
+/** Default policy: pseudonymize emails, redact cards and SSNs, mask phones. */
+export function defaultPromptPolicy(): PromptPolicy {
+  return { email: "pseudonymize", creditCard: "redact", ssn: "redact", phone: "mask" };
+}
+
+function promptActionFor(policy: PromptPolicy, kind: PiiKind): PromptAction {
+  switch (kind) {
+    case "email": return policy.email;
+    case "credit_card": return policy.creditCard;
+    case "ssn": return policy.ssn;
+    case "phone": return policy.phone;
+  }
+}
+
+export interface ProtectedText {
+  text: string;
+  findings: PiiFinding[];
+}
+
+/** Inspect prompt text and apply policy transformations. Pseudonyms
+ * are scoped `{context}:{kind}`, so a conversation ID as context
+ * yields conversation-scoped pseudonyms. This reduces exposure but
+ * cannot guarantee a prompt is free of sensitive data: recognizers
+ * miss unformatted values and free-form secrets. */
+export async function protectText(
+  text: string,
+  policy: PromptPolicy,
+  pseudonymKey?: Uint8Array,
+  context = "",
+): Promise<ProtectedText> {
+  const findings = scanText(text);
+  const bytes = new TextEncoder().encode(text);
+  let output = text;
+  // Findings carry byte offsets; rebuild via byte slices converted
+  // back per segment to keep splicing correct on multibyte text.
+  const segments: { start: number; end: number; replacement?: string }[] = [];
+  let appliedFrom = Number.POSITIVE_INFINITY;
+  for (const finding of [...findings].reverse()) {
+    if (finding.end > appliedFrom) continue;
+    const span = new TextDecoder().decode(bytes.slice(finding.start, finding.end));
+    let replacement: string;
+    switch (promptActionFor(policy, finding.kind)) {
+      case "leave":
+        continue;
+      case "redact":
+        replacement = redact(span);
+        break;
+      case "mask":
+        replacement = maskLast(span, 4);
+        break;
+      case "pseudonymize":
+        if (!pseudonymKey) {
+          throw new Error("pseudonymize prompt action requires a dedicated pseudonym key");
+        }
+        replacement = await pseudonymize(pseudonymKey, `${context}:${finding.kind}`, span);
+        break;
+    }
+    segments.push({ start: finding.start, end: finding.end, replacement });
+    appliedFrom = finding.start;
+  }
+  if (segments.length) {
+    const decoder = new TextDecoder();
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const segment of [...segments].reverse()) {
+      parts.push(decoder.decode(bytes.slice(cursor, segment.start)));
+      parts.push(segment.replacement!);
+      cursor = segment.end;
+    }
+    parts.push(decoder.decode(bytes.slice(cursor)));
+    output = parts.join("");
+  }
+  return { text: output, findings };
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;

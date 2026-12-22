@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, pseudonymize, redact, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectText, pseudonymize, redact, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -127,6 +127,31 @@ test("PII scan text and JSON with synthetic fixtures", () => {
     ["cards[0]", "credit_card"],
   ]);
   assert.deepEqual(scanJson(document, ["credit_card"]).map((f) => f.path), ["cards[0]"]);
+});
+
+test("protect text applies prompt policy", async () => {
+  const text = "Email ada@example.com, card 4111 1111 1111 1111, SSN 078-05-1120, call (415) 555-0132.";
+  const key = new Uint8Array(32).fill(3);
+  const protectedText = await protectText(text, defaultPromptPolicy(), key, "conversation-42");
+  assert.equal(protectedText.findings.length, 4);
+  for (const leaked of ["ada@example.com", "4111", "078-05-1120", "555-0132"]) {
+    assert.ok(!protectedText.text.includes(leaked), `leaked ${leaked}`);
+  }
+  assert.ok(protectedText.text.includes("0132"));
+  assert.ok(protectedText.text.includes("card ***, SSN ***"));
+  const expected = await pseudonymize(key, "conversation-42:email", "ada@example.com");
+  assert.ok(protectedText.text.includes(expected));
+  const again = await protectText(text, defaultPromptPolicy(), key, "conversation-42");
+  assert.equal(again.text, protectedText.text);
+  const other = await protectText(text, defaultPromptPolicy(), key, "conversation-43");
+  assert.notEqual(other.text, protectedText.text);
+  await assert.rejects(() => protectText(text, defaultPromptPolicy(), undefined, "conversation-42"), /pseudonym key/);
+  const left = await protectText(text, { email: "leave", creditCard: "leave", ssn: "leave", phone: "leave" }, undefined, "conversation-42");
+  assert.equal(left.text, text);
+  assert.equal(left.findings.length, 4);
+  const clean = await protectText("nothing sensitive", defaultPromptPolicy(), undefined, "c");
+  assert.equal(clean.text, "nothing sensitive");
+  assert.deepEqual(clean.findings, []);
 });
 
 test("posture and remediation plan shared fixture", () => {

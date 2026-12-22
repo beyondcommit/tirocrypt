@@ -214,6 +214,54 @@ func TestPiiScanTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestProtectTextPromptPolicy(t *testing.T) {
+	text := "Email ada@example.com, card 4111 1111 1111 1111, SSN 078-05-1120, call (415) 555-0132."
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	protected, err := ProtectText(text, DefaultPromptPolicy(), key, "conversation-42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(protected.Findings) != 4 {
+		t.Fatalf("findings: %+v", protected.Findings)
+	}
+	for _, leaked := range []string{"ada@example.com", "4111", "078-05-1120", "555-0132"} {
+		if strings.Contains(protected.Text, leaked) {
+			t.Fatalf("leaked %q in %q", leaked, protected.Text)
+		}
+	}
+	if !strings.Contains(protected.Text, "0132") || !strings.Contains(protected.Text, "tcpseudo:v1:") ||
+		!strings.Contains(protected.Text, "card ***, SSN ***") {
+		t.Fatalf("protected: %q", protected.Text)
+	}
+	expected, _ := Pseudonymize(key, "conversation-42:email", "ada@example.com")
+	if !strings.Contains(protected.Text, expected) {
+		t.Fatalf("scoped pseudonym missing: %q", protected.Text)
+	}
+	again, _ := ProtectText(text, DefaultPromptPolicy(), key, "conversation-42")
+	if again.Text != protected.Text {
+		t.Fatal("same conversation must repeat pseudonyms")
+	}
+	other, _ := ProtectText(text, DefaultPromptPolicy(), key, "conversation-43")
+	if other.Text == protected.Text {
+		t.Fatal("different conversation must differ")
+	}
+	if _, err := ProtectText(text, DefaultPromptPolicy(), nil, "conversation-42"); err == nil {
+		t.Fatal("missing pseudonym key must fail")
+	}
+	leaveAll := PromptPolicy{Email: PromptLeave, CreditCard: PromptLeave, SSN: PromptLeave, Phone: PromptLeave}
+	left, err := ProtectText(text, leaveAll, nil, "conversation-42")
+	if err != nil || left.Text != text || len(left.Findings) != 4 {
+		t.Fatalf("leave: %q %+v %v", left.Text, left.Findings, err)
+	}
+	clean, _ := ProtectText("nothing sensitive", DefaultPromptPolicy(), nil, "c")
+	if clean.Text != "nothing sensitive" || len(clean.Findings) != 0 {
+		t.Fatalf("clean: %+v", clean)
+	}
+}
+
 func TestPostureAndRemediationPlan(t *testing.T) {
 	doc := map[string]any{
 		"amount":   42,

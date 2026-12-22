@@ -999,6 +999,94 @@ func RemediationPlan(value any) []RemediationAction {
 	return plan
 }
 
+type PromptAction string
+
+const (
+	PromptLeave        PromptAction = "leave"
+	PromptRedact       PromptAction = "redact"
+	PromptMask         PromptAction = "mask"
+	PromptPseudonymize PromptAction = "pseudonymize"
+)
+
+// PromptPolicy is the per-kind prompt protection policy.
+type PromptPolicy struct {
+	Email      PromptAction
+	CreditCard PromptAction
+	SSN        PromptAction
+	Phone      PromptAction
+}
+
+// DefaultPromptPolicy pseudonymizes emails, redacts cards and SSNs,
+// and masks phones.
+func DefaultPromptPolicy() PromptPolicy {
+	return PromptPolicy{
+		Email: PromptPseudonymize, CreditCard: PromptRedact,
+		SSN: PromptRedact, Phone: PromptMask,
+	}
+}
+
+func (p PromptPolicy) actionFor(kind PiiKind) PromptAction {
+	switch kind {
+	case PiiEmail:
+		return p.Email
+	case PiiCreditCard:
+		return p.CreditCard
+	case PiiSSN:
+		return p.SSN
+	case PiiPhone:
+		return p.Phone
+	}
+	return PromptLeave
+}
+
+// ProtectedText is the result of ProtectText: transformed text plus
+// findings whose spans refer to the original text.
+type ProtectedText struct {
+	Text     string
+	Findings []PiiFinding
+}
+
+// ProtectText inspects prompt text and applies policy transformations.
+// Pseudonyms are scoped "{context}:{kind}", so a conversation ID as
+// context yields conversation-scoped pseudonyms. This reduces
+// exposure but cannot guarantee a prompt is free of sensitive data:
+// recognizers miss unformatted values and free-form secrets.
+func ProtectText(text string, policy PromptPolicy, pseudonymKey []byte, context string) (ProtectedText, error) {
+	findings := ScanText(text)
+	output := text
+	appliedFrom := len(text) + 1
+	for i := len(findings) - 1; i >= 0; i-- {
+		finding := findings[i]
+		if finding.End > appliedFrom {
+			continue
+		}
+		span := text[finding.Start:finding.End]
+		var replacement string
+		switch policy.actionFor(finding.Kind) {
+		case PromptLeave:
+			continue
+		case PromptRedact:
+			replacement = Redact(span)
+		case PromptMask:
+			replacement = MaskLast(span, 4)
+		case PromptPseudonymize:
+			if pseudonymKey == nil {
+				return ProtectedText{}, fmt.Errorf("pseudonymize prompt action requires a dedicated pseudonym key")
+			}
+			value, err := Pseudonymize(pseudonymKey, context+":"+string(finding.Kind), span)
+			if err != nil {
+				return ProtectedText{}, err
+			}
+			replacement = value
+		default:
+			return ProtectedText{}, fmt.Errorf("unknown prompt action %q", policy.actionFor(finding.Kind))
+		}
+		output = output[:finding.Start] + replacement + output[finding.End:]
+		appliedFrom = finding.Start
+	}
+	return ProtectedText{Text: output, Findings: findings}, nil
+}
+
 // TransformJSON protects one selected string field in a JSON document.
 // The dotted selector traverses objects only and rejects wildcards,
 // indexes, empty segments, and control characters.

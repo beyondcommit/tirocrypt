@@ -648,6 +648,74 @@ def remediation_plan(value) -> list:
     ]
 
 
+class PromptAction:
+    LEAVE = "leave"
+    REDACT = "redact"
+    MASK = "mask"
+    PSEUDONYMIZE = "pseudonymize"
+
+
+@dataclass(frozen=True)
+class PromptPolicy:
+    email: str = PromptAction.PSEUDONYMIZE
+    credit_card: str = PromptAction.REDACT
+    ssn: str = PromptAction.REDACT
+    phone: str = PromptAction.MASK
+
+    def action_for(self, kind: str) -> str:
+        return {
+            PiiKind.EMAIL: self.email,
+            PiiKind.CREDIT_CARD: self.credit_card,
+            PiiKind.SSN: self.ssn,
+            PiiKind.PHONE: self.phone,
+        }[kind]
+
+
+@dataclass(frozen=True)
+class ProtectedText:
+    text: str
+    findings: list
+
+
+def protect_text(text: str, policy: PromptPolicy | None = None,
+                 pseudonym_key: bytes | None = None, context: str = "") -> ProtectedText:
+    """Inspect prompt text and apply policy transformations.
+    Pseudonyms are scoped ``{context}:{kind}``, so a conversation ID
+    as context yields conversation-scoped pseudonyms. This reduces
+    exposure but cannot guarantee a prompt is free of sensitive data:
+    recognizers miss unformatted values and free-form secrets."""
+    policy = policy or PromptPolicy()
+    findings = scan_text(text)
+    raw = text.encode()
+    output = text
+    applied_from = float("inf")
+    for finding in reversed(findings):
+        if finding.end > applied_from:
+            continue
+        span = raw[finding.start:finding.end].decode()
+        action = policy.action_for(finding.kind)
+        if action == PromptAction.LEAVE:
+            continue
+        if action == PromptAction.REDACT:
+            replacement = redact(span)
+        elif action == PromptAction.MASK:
+            replacement = mask_last(span, 4)
+        elif action == PromptAction.PSEUDONYMIZE:
+            if pseudonym_key is None:
+                raise ValueError(
+                    "pseudonymize prompt action requires a dedicated pseudonym key")
+            replacement = pseudonymize(
+                pseudonym_key, f"{context}:{finding.kind}", span)
+        else:
+            raise ValueError(f"unknown prompt action {action!r}")
+        # finding spans are byte offsets; splice on the encoded form.
+        encoded = output.encode()
+        output = (encoded[:finding.start] + replacement.encode()
+                  + encoded[finding.end:]).decode()
+        applied_from = finding.start
+    return ProtectedText(output, findings)
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"

@@ -5,10 +5,10 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    blind_index, evaluate_scan, posture_json, pseudonymize, remediation_plan, scan_json,
-    scan_json_kinds, scan_text, scan_text_kinds, validate_json_schema, Client, ClientConfig,
-    PiiKind, ScanCase, SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput,
-    LOCAL_ENVELOPE_PREFIX,
+    blind_index, evaluate_scan, posture_json, protect_text, pseudonymize, remediation_plan,
+    scan_json, scan_json_kinds, scan_text, scan_text_kinds, validate_json_schema, Client,
+    ClientConfig, PiiKind, PromptAction, PromptPolicy, ScanCase, SyntheticData,
+    TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -257,6 +257,51 @@ fn pii_scan_json_inventories_fields_without_mutation() {
     let cards_only = scan_json_kinds(&document, &[PiiKind::CreditCard]);
     assert_eq!(cards_only.len(), 1);
     assert_eq!(cards_only[0].path, "cards[0]");
+}
+
+#[test]
+fn protect_text_applies_prompt_policy() {
+    let text = "Email ada@example.com, card 4111 1111 1111 1111, \
+                SSN 078-05-1120, call (415) 555-0132.";
+    let key = [3u8; 32];
+    let protected = protect_text(text, &PromptPolicy::default(), Some(&key), "conversation-42")
+        .unwrap();
+    assert_eq!(protected.findings.len(), 4);
+    assert!(!protected.text.contains("ada@example.com"));
+    assert!(!protected.text.contains("4111"));
+    assert!(!protected.text.contains("078-05-1120"));
+    assert!(!protected.text.contains("555-0132"));
+    assert!(protected.text.contains("0132"), "phone keeps last 4: {}", protected.text);
+    assert!(protected.text.contains("tcpseudo:v1:"), "email pseudonymized: {}", protected.text);
+    assert!(protected.text.contains("card ***, SSN ***"), "card and SSN redacted: {}", protected.text);
+
+    // Pseudonym value matches the scoped pseudonym primitive exactly.
+    let expected = pseudonymize(&key, "conversation-42:email", "ada@example.com").unwrap();
+    assert!(protected.text.contains(&expected));
+
+    // Conversation scoping: same conversation repeats, others differ.
+    let again = protect_text(text, &PromptPolicy::default(), Some(&key), "conversation-42")
+        .unwrap();
+    assert_eq!(protected.text, again.text);
+    let other = protect_text(text, &PromptPolicy::default(), Some(&key), "conversation-43")
+        .unwrap();
+    assert_ne!(protected.text, other.text);
+
+    // Missing pseudonym key fails closed; Leave changes nothing.
+    assert!(protect_text(text, &PromptPolicy::default(), None, "conversation-42").is_err());
+    let leave_all = PromptPolicy {
+        email: PromptAction::Leave,
+        credit_card: PromptAction::Leave,
+        ssn: PromptAction::Leave,
+        phone: PromptAction::Leave,
+    };
+    let left = protect_text(text, &leave_all, None, "conversation-42").unwrap();
+    assert_eq!(left.text, text);
+    assert_eq!(left.findings.len(), 4);
+
+    let clean = protect_text("nothing sensitive", &PromptPolicy::default(), None, "c").unwrap();
+    assert_eq!(clean.text, "nothing sensitive");
+    assert!(clean.findings.is_empty());
 }
 
 #[test]
