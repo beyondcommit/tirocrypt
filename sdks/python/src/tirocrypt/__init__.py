@@ -306,6 +306,174 @@ def validate_json_schema(value, schema, path: str = "$") -> None:
                     validate_json_schema(sub_value, additional, f"{path}.{name}")
 
 
+class PiiKind:
+    EMAIL = "email"
+    CREDIT_CARD = "credit_card"
+    SSN = "ssn"
+    PHONE = "phone"
+
+
+_ALL_PII_KINDS = (PiiKind.EMAIL, PiiKind.CREDIT_CARD, PiiKind.SSN, PiiKind.PHONE)
+
+
+@dataclass(frozen=True)
+class PiiFinding:
+    kind: str
+    start: int
+    end: int
+    confidence: float
+
+
+@dataclass(frozen=True)
+class PiiFieldFinding:
+    path: str
+    kind: str
+    start: int
+    end: int
+    confidence: float
+
+
+def _luhn_valid(digits: list[int]) -> bool:
+    if not digits:
+        return False
+    total = 0
+    for i, d in enumerate(reversed(digits)):
+        v = d * 2 if i % 2 == 1 else d
+        total += v - 9 if v > 9 else v
+    return total % 10 == 0
+
+
+def _scan_chars(text: str) -> list[tuple[str, int]]:
+    chars = []
+    byte = 0
+    for ch in text:
+        chars.append((ch, byte))
+        byte += len(ch.encode())
+    return chars
+
+
+def _is_digit(c: str) -> bool:
+    return "0" <= c <= "9"
+
+
+def _is_alpha(c: str) -> bool:
+    return "a" <= c <= "z" or "A" <= c <= "Z"
+
+
+def _is_alnum(c: str) -> bool:
+    return _is_digit(c) or _is_alpha(c)
+
+
+def _scan_emails(chars: list[tuple[str, int]]) -> list[PiiFinding]:
+    out = []
+    for at, (ch, _) in enumerate(chars):
+        if ch != "@":
+            continue
+        start = at
+        while start > 0 and (_is_alnum(chars[start - 1][0]) or chars[start - 1][0] in ".%_+-"):
+            start -= 1
+        end = at + 1
+        while end < len(chars) and (_is_alnum(chars[end][0]) or chars[end][0] in ".-"):
+            end += 1
+        while end > at + 1 and chars[end - 1][0] == ".":
+            end -= 1
+        local = "".join(c for c, _ in chars[start:at])
+        domain = "".join(c for c, _ in chars[at + 1:end])
+        labels = domain.split(".")
+        valid = (
+            bool(local) and not local.startswith(".") and not local.endswith(".")
+            and ".." not in local and len(labels) >= 2
+            and all(label and not label.startswith("-") and not label.endswith("-")
+                    and all(_is_alnum(c) or c == "-" for c in label) for label in labels)
+            and len(labels[-1]) >= 2 and all(_is_alpha(c) for c in labels[-1])
+        )
+        if valid:
+            end_byte = chars[end][1] if end < len(chars) else chars[-1][1] + len(chars[-1][0].encode())
+            out.append(PiiFinding(PiiKind.EMAIL, chars[start][1], end_byte, 0.95))
+    return out
+
+
+def _classify_digit_run(run: str, digits: list[int]):
+    if len(run) == 11 and run[3] == "-" and run[6] == "-" and len(digits) == 9:
+        area = digits[0] * 100 + digits[1] * 10 + digits[2]
+        group = "".join(str(d) for d in digits[3:5])
+        serial = "".join(str(d) for d in digits[5:9])
+        if area != 0 and area != 666 and area < 900 and group != "00" and serial != "0000":
+            return PiiKind.SSN, 0.85
+        return None
+    if 13 <= len(digits) <= 19 and all(_is_digit(c) or c in " -" for c in run) \
+            and _luhn_valid(digits):
+        return PiiKind.CREDIT_CARD, 0.95
+    formatted = any(c in " -()." for c in run)
+    if formatted and (len(digits) == 10 or (len(digits) == 11 and digits[0] == 1)):
+        return PiiKind.PHONE, 0.6
+    return None
+
+
+def _scan_digit_runs(chars: list[tuple[str, int]]) -> list[PiiFinding]:
+    out = []
+    i = 0
+    while i < len(chars):
+        if not _is_digit(chars[i][0]) and chars[i][0] != "(":
+            i += 1
+            continue
+        j = i
+        last_digit = -1
+        while j < len(chars) and (_is_digit(chars[j][0]) or chars[j][0] in " -()."):
+            if _is_digit(chars[j][0]):
+                last_digit = j
+            j += 1
+        if last_digit >= 0:
+            first = i
+            while first <= last_digit and not _is_digit(chars[first][0]):
+                first += 1
+            if first <= last_digit:
+                run = "".join(c for c, _ in chars[first:last_digit + 1])
+                digits = [int(c) for c in run if _is_digit(c)]
+                if len(digits) >= 7:
+                    hit = _classify_digit_run(run, digits)
+                    if hit is not None:
+                        kind, confidence = hit
+                        out.append(PiiFinding(kind, chars[first][1], chars[last_digit][1] + 1,
+                                              confidence))
+        i = max(j, i + 1)
+    return out
+
+
+def scan_text(text: str, kinds=None) -> list[PiiFinding]:
+    """Scan free text. Dry-run only: findings never include matched
+    values and nothing is transformed. Defaults to every recognizer."""
+    kinds = _ALL_PII_KINDS if kinds is None else kinds
+    chars = _scan_chars(text)
+    out = []
+    if PiiKind.EMAIL in kinds:
+        out.extend(_scan_emails(chars))
+    if any(k in kinds for k in (PiiKind.CREDIT_CARD, PiiKind.SSN, PiiKind.PHONE)):
+        out.extend(f for f in _scan_digit_runs(chars) if f.kind in kinds)
+    return sorted(out, key=lambda f: (f.start, f.end))
+
+
+def scan_json(value, kinds=None) -> list[PiiFieldFinding]:
+    """Inventory PII-bearing string fields in a JSON document. The
+    document is never modified. Defaults to every recognizer."""
+    kinds = _ALL_PII_KINDS if kinds is None else kinds
+    out = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for key, sub in node.items():
+                walk(sub, f"{path}.{key}" if path else key)
+        elif isinstance(node, list):
+            for index, sub in enumerate(node):
+                walk(sub, f"{path}[{index}]")
+        elif isinstance(node, str):
+            for f in scan_text(node, kinds):
+                out.append(PiiFieldFinding(path, f.kind, f.start, f.end, f.confidence))
+
+    walk(value, "")
+    return out
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"

@@ -361,6 +361,164 @@ export function validateJsonSchema(value: unknown, schema: unknown, path = "$"):
   }
 }
 
+export type PiiKind = "email" | "credit_card" | "ssn" | "phone";
+
+export interface PiiFinding {
+  kind: PiiKind;
+  start: number;
+  end: number;
+  confidence: number;
+}
+
+export interface PiiFieldFinding extends PiiFinding {
+  path: string;
+}
+
+const ALL_PII_KINDS: PiiKind[] = ["email", "credit_card", "ssn", "phone"];
+
+interface ScanChar { ch: string; byte: number }
+
+function scanChars(text: string): ScanChar[] {
+  const encoder = new TextEncoder();
+  const chars: ScanChar[] = [];
+  let byte = 0;
+  for (const ch of text) {
+    chars.push({ ch, byte });
+    byte += encoder.encode(ch).length;
+  }
+  return chars;
+}
+
+function luhnValid(digits: number[]): boolean {
+  if (!digits.length) return false;
+  let sum = 0;
+  [...digits].reverse().forEach((d, i) => {
+    let v = d;
+    if (i % 2 === 1) {
+      v *= 2;
+      if (v > 9) v -= 9;
+    }
+    sum += v;
+  });
+  return sum % 10 === 0;
+}
+
+const isDigit = (c: string) => c >= "0" && c <= "9";
+const isAlpha = (c: string) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
+const isAlnum = (c: string) => isDigit(c) || isAlpha(c);
+
+function scanEmails(chars: ScanChar[], out: PiiFinding[]): void {
+  const isLocal = (c: string) => isAlnum(c) || ".%_+-".includes(c);
+  const isDomain = (c: string) => isAlnum(c) || c === "." || c === "-";
+  chars.forEach(({ ch }, at) => {
+    if (ch !== "@") return;
+    let start = at;
+    while (start > 0 && isLocal(chars[start - 1].ch)) start--;
+    let end = at + 1;
+    while (end < chars.length && isDomain(chars[end].ch)) end++;
+    while (end > at + 1 && chars[end - 1].ch === ".") end--;
+    const local = chars.slice(start, at).map((c) => c.ch).join("");
+    const domain = chars.slice(at + 1, end).map((c) => c.ch).join("");
+    const labels = domain.split(".");
+    const valid = local.length > 0 && !local.startsWith(".") && !local.endsWith(".")
+      && !local.includes("..") && labels.length >= 2
+      && labels.every((label) => label.length > 0 && !label.startsWith("-") && !label.endsWith("-")
+        && [...label].every((c) => isAlnum(c) || c === "-"))
+      && labels[labels.length - 1].length >= 2
+      && [...labels[labels.length - 1]].every(isAlpha);
+    if (valid) {
+      const endByte = end < chars.length
+        ? chars[end].byte
+        : chars[chars.length - 1].byte + new TextEncoder().encode(chars[chars.length - 1].ch).length;
+      out.push({ kind: "email", start: chars[start].byte, end: endByte, confidence: 0.95 });
+    }
+  });
+}
+
+function classifyDigitRun(run: string, digits: number[]): { kind: PiiKind; confidence: number } | undefined {
+  if (run.length === 11 && run[3] === "-" && run[6] === "-" && digits.length === 9) {
+    const area = digits[0] * 100 + digits[1] * 10 + digits[2];
+    const group = digits.slice(3, 5).join("");
+    const serial = digits.slice(5, 9).join("");
+    if (area !== 0 && area !== 666 && area < 900 && group !== "00" && serial !== "0000") {
+      return { kind: "ssn", confidence: 0.85 };
+    }
+    return undefined;
+  }
+  if (digits.length >= 13 && digits.length <= 19
+      && [...run].every((c) => isDigit(c) || c === " " || c === "-") && luhnValid(digits)) {
+    return { kind: "credit_card", confidence: 0.95 };
+  }
+  const formatted = [...run].some((c) => " -().".includes(c));
+  if (formatted && (digits.length === 10 || (digits.length === 11 && digits[0] === 1))) {
+    return { kind: "phone", confidence: 0.6 };
+  }
+  return undefined;
+}
+
+function scanDigitRuns(chars: ScanChar[]): PiiFinding[] {
+  const isRunChar = (c: string) => isDigit(c) || " -().".includes(c);
+  const out: PiiFinding[] = [];
+  let i = 0;
+  while (i < chars.length) {
+    if (!isDigit(chars[i].ch) && chars[i].ch !== "(") { i++; continue; }
+    let j = i;
+    let lastDigit = -1;
+    while (j < chars.length && isRunChar(chars[j].ch)) {
+      if (isDigit(chars[j].ch)) lastDigit = j;
+      j++;
+    }
+    if (lastDigit >= 0) {
+      let first = i;
+      while (first <= lastDigit && !isDigit(chars[first].ch)) first++;
+      if (first <= lastDigit) {
+        const slice = chars.slice(first, lastDigit + 1);
+        const run = slice.map((c) => c.ch).join("");
+        const digits = [...run].filter(isDigit).map(Number);
+        if (digits.length >= 7) {
+          const hit = classifyDigitRun(run, digits);
+          if (hit) {
+            out.push({ kind: hit.kind, start: chars[first].byte, end: chars[lastDigit].byte + 1, confidence: hit.confidence });
+          }
+        }
+      }
+    }
+    i = Math.max(j, i + 1);
+  }
+  return out;
+}
+
+/** Scan free text. Dry-run only: findings never include matched values
+ * and nothing is transformed. Defaults to every recognizer. */
+export function scanText(text: string, kinds: PiiKind[] = ALL_PII_KINDS): PiiFinding[] {
+  const chars = scanChars(text);
+  const out: PiiFinding[] = [];
+  if (kinds.includes("email")) scanEmails(chars, out);
+  if (kinds.some((k) => k === "credit_card" || k === "ssn" || k === "phone")) {
+    out.push(...scanDigitRuns(chars).filter((f) => kinds.includes(f.kind)));
+  }
+  return out.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+/** Inventory PII-bearing string fields in a JSON document. The document
+ * is never modified. Defaults to every recognizer. */
+export function scanJson(value: unknown, kinds: PiiKind[] = ALL_PII_KINDS): PiiFieldFinding[] {
+  const out: PiiFieldFinding[] = [];
+  const walk = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => walk(item, `${path}[${i}]`));
+    } else if (node && typeof node === "object") {
+      for (const [key, sub] of Object.entries(node as Record<string, unknown>)) {
+        walk(sub, path ? `${path}.${key}` : key);
+      }
+    } else if (typeof node === "string") {
+      for (const f of scanText(node, kinds)) out.push({ path, ...f });
+    }
+  };
+  walk(value, "");
+  return out;
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;

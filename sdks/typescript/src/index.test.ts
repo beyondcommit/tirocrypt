@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, envelopeToToken, maskLast, openLocal, pseudonymize, redact, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, envelopeToToken, maskLast, openLocal, pseudonymize, redact, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -95,6 +95,38 @@ test("transformJsonWithSchema validates before transform", async () => {
     () => c.transformJsonWithSchema(document, { type: "date-time" }, "customer.email", "ns", "k", new Uint8Array(), { type: "redact" }),
     /unsupported/,
   );
+});
+
+test("PII scan text and JSON with synthetic fixtures", () => {
+  const text = "Contact Ada at ada@example.com or call (415) 555-0132. "
+    + "Card 4111 1111 1111 1111, backup 4111-1111-1111-1112, "
+    + "SSN 078-05-1120, noted 2026-12-20.";
+  const findings = scanText(text);
+  assert.deepEqual(findings.map((f) => f.kind), ["email", "phone", "credit_card", "ssn"]);
+  const bytes = new TextEncoder().encode(text);
+  const slice = (f: { start: number; end: number }) => new TextDecoder().decode(bytes.slice(f.start, f.end));
+  assert.equal(slice(findings[0]), "ada@example.com");
+  assert.equal(slice(findings[2]), "4111 1111 1111 1111");
+  assert.equal(slice(findings[3]), "078-05-1120");
+  assert.ok(findings.every((f) => f.confidence > 0 && f.confidence <= 1));
+  assert.equal(findings.filter((f) => f.kind === "credit_card").length, 1);
+  assert.deepEqual(scanText(text, ["email"]).map((f) => f.kind), ["email"]);
+  assert.deepEqual(scanText(text, []), []);
+  assert.deepEqual(scanText("bad@x, a@b.c, plain"), []);
+
+  const document = {
+    customer: { contact: { email: "ada@example.com", name: "Ada" } },
+    cards: ["4111111111111111"],
+    amount: 42,
+  };
+  const before = JSON.stringify(document);
+  const fields = scanJson(document);
+  assert.equal(JSON.stringify(document), before);
+  assert.deepEqual(fields.map((f) => [f.path, f.kind]), [
+    ["customer.contact.email", "email"],
+    ["cards[0]", "credit_card"],
+  ]);
+  assert.deepEqual(scanJson(document, ["credit_card"]).map((f) => f.path), ["cards[0]"]);
 });
 
 test("blind index shared vector and scoping", async () => {

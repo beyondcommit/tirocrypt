@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -551,6 +552,278 @@ func (c *Client) TransformJSONWithSchema(ns, key string, document map[string]any
 		return TransformOutput{}, err
 	}
 	return c.TransformJSON(ns, key, document, path, aad, method, pseudonymKey)
+}
+
+type PiiKind string
+
+const (
+	PiiEmail      PiiKind = "email"
+	PiiCreditCard PiiKind = "credit_card"
+	PiiSSN        PiiKind = "ssn"
+	PiiPhone      PiiKind = "phone"
+)
+
+var allPiiKinds = []PiiKind{PiiEmail, PiiCreditCard, PiiSSN, PiiPhone}
+
+// PiiFinding is one detected span; Start/End are byte offsets.
+type PiiFinding struct {
+	Kind       PiiKind
+	Start      int
+	End        int
+	Confidence float64
+}
+
+// PiiFieldFinding is one detected span in a JSON document.
+type PiiFieldFinding struct {
+	Path       string
+	Kind       PiiKind
+	Start      int
+	End        int
+	Confidence float64
+}
+
+func luhnValid(digits []byte) bool {
+	if len(digits) == 0 {
+		return false
+	}
+	sum := 0
+	for i, d := range reverseBytes(digits) {
+		v := int(d - '0')
+		if i%2 == 1 {
+			v *= 2
+			if v > 9 {
+				v -= 9
+			}
+		}
+		sum += v
+	}
+	return sum%10 == 0
+}
+
+type scanChar struct {
+	r    rune
+	byte int
+}
+
+func scanChars(text string) []scanChar {
+	var chars []scanChar
+	for byteIdx, r := range text {
+		chars = append(chars, scanChar{r: r, byte: byteIdx})
+	}
+	return chars
+}
+
+func scanEmails(chars []scanChar, out *[]PiiFinding) {
+	isLocal := func(c rune) bool {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '%' || c == '+' || c == '-'
+	}
+	isDomain := func(c rune) bool {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-'
+	}
+	for at := range chars {
+		if chars[at].r != '@' {
+			continue
+		}
+		start := at
+		for start > 0 && isLocal(chars[start-1].r) {
+			start--
+		}
+		end := at + 1
+		for end < len(chars) && isDomain(chars[end].r) {
+			end++
+		}
+		for end > at+1 && chars[end-1].r == '.' {
+			end--
+		}
+		var local, domain strings.Builder
+		for _, c := range chars[start:at] {
+			local.WriteRune(c.r)
+		}
+		for _, c := range chars[at+1 : end] {
+			domain.WriteRune(c.r)
+		}
+		labels := strings.Split(domain.String(), ".")
+		valid := local.Len() > 0 && !strings.HasPrefix(local.String(), ".") &&
+			!strings.HasSuffix(local.String(), ".") && !strings.Contains(local.String(), "..") &&
+			len(labels) >= 2
+		if valid {
+			for _, label := range labels {
+				if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+					valid = false
+				}
+				for _, c := range label {
+					if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+						valid = false
+					}
+				}
+			}
+			tld := labels[len(labels)-1]
+			if len(tld) < 2 {
+				valid = false
+			}
+			for _, c := range tld {
+				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+					valid = false
+				}
+			}
+		}
+		if valid {
+			endByte := 0
+			if end < len(chars) {
+				endByte = chars[end].byte
+			} else {
+				last := chars[len(chars)-1]
+				endByte = last.byte + len(string(last.r))
+			}
+			*out = append(*out, PiiFinding{Kind: PiiEmail, Start: chars[start].byte, End: endByte, Confidence: 0.95})
+		}
+	}
+}
+
+func classifyDigitRun(run string, digits []byte) (PiiKind, float64, bool) {
+	if len(run) == 11 && run[3] == '-' && run[6] == '-' && len(digits) == 9 {
+		area := int(digits[0]-'0')*100 + int(digits[1]-'0')*10 + int(digits[2]-'0')
+		if area != 0 && area != 666 && area < 900 && string(digits[3:5]) != "00" && string(digits[5:9]) != "0000" {
+			return PiiSSN, 0.85, true
+		}
+		return "", 0, false
+	}
+	if len(digits) >= 13 && len(digits) <= 19 && luhnValid(digits) {
+		cardChars := true
+		for _, c := range run {
+			if !(c >= '0' && c <= '9' || c == ' ' || c == '-') {
+				cardChars = false
+			}
+		}
+		if cardChars {
+			return PiiCreditCard, 0.95, true
+		}
+	}
+	formatted := strings.ContainsAny(run, " -().")
+	if formatted && (len(digits) == 10 || len(digits) == 11 && digits[0] == '1') {
+		return PiiPhone, 0.6, true
+	}
+	return "", 0, false
+}
+
+func scanDigitRuns(chars []scanChar) []PiiFinding {
+	isRunChar := func(c rune) bool {
+		return c >= '0' && c <= '9' || c == ' ' || c == '-' || c == '(' || c == ')' || c == '.'
+	}
+	var out []PiiFinding
+	for i := 0; i < len(chars); {
+		if !(chars[i].r >= '0' && chars[i].r <= '9' || chars[i].r == '(') {
+			i++
+			continue
+		}
+		j := i
+		lastDigit := -1
+		for j < len(chars) && isRunChar(chars[j].r) {
+			if chars[j].r >= '0' && chars[j].r <= '9' {
+				lastDigit = j
+			}
+			j++
+		}
+		if lastDigit >= 0 {
+			first := i
+			for first <= lastDigit && !(chars[first].r >= '0' && chars[first].r <= '9') {
+				first++
+			}
+			if first <= lastDigit {
+				var run strings.Builder
+				var digits []byte
+				for _, c := range chars[first : lastDigit+1] {
+					run.WriteRune(c.r)
+					if c.r >= '0' && c.r <= '9' {
+						digits = append(digits, byte(c.r))
+					}
+				}
+				if len(digits) >= 7 {
+					if kind, confidence, ok := classifyDigitRun(run.String(), digits); ok {
+						out = append(out, PiiFinding{Kind: kind, Start: chars[first].byte, End: chars[lastDigit].byte + 1, Confidence: confidence})
+					}
+				}
+			}
+		}
+		if j > i {
+			i = j
+		} else {
+			i++
+		}
+	}
+	return out
+}
+
+func kindIn(kind PiiKind, kinds []PiiKind) bool {
+	for _, k := range kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// ScanText scans free text with every recognizer. Dry-run only:
+// findings never include matched values and nothing is transformed.
+func ScanText(text string) []PiiFinding { return ScanTextKinds(text, allPiiKinds) }
+
+// ScanTextKinds scans free text with a configured recognizer subset.
+func ScanTextKinds(text string, kinds []PiiKind) []PiiFinding {
+	chars := scanChars(text)
+	var out []PiiFinding
+	if kindIn(PiiEmail, kinds) {
+		scanEmails(chars, &out)
+	}
+	if kindIn(PiiCreditCard, kinds) || kindIn(PiiSSN, kinds) || kindIn(PiiPhone, kinds) {
+		for _, f := range scanDigitRuns(chars) {
+			if kindIn(f.Kind, kinds) {
+				out = append(out, f)
+			}
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		if out[a].Start != out[b].Start {
+			return out[a].Start < out[b].Start
+		}
+		return out[a].End < out[b].End
+	})
+	return out
+}
+
+// ScanJSON inventories PII-bearing string fields in a JSON document.
+// Object keys are traversed in sorted order for determinism; the
+// document is never modified.
+func ScanJSON(value any, kinds []PiiKind) []PiiFieldFinding {
+	var out []PiiFieldFinding
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch node := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(node))
+			for k := range node {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				child := k
+				if path != "" {
+					child = path + "." + k
+				}
+				walk(node[k], child)
+			}
+		case []any:
+			for i, item := range node {
+				walk(item, fmt.Sprintf("%s[%d]", path, i))
+			}
+		case string:
+			for _, f := range ScanTextKinds(node, kinds) {
+				out = append(out, PiiFieldFinding{Path: path, Kind: f.Kind, Start: f.Start, End: f.End, Confidence: f.Confidence})
+			}
+		}
+	}
+	walk(value, "")
+	return out
 }
 
 // TransformJSON protects one selected string field in a JSON document.

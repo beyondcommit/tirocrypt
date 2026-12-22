@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, blind_index, envelope_to_token, mask_last, open_local, pseudonymize, redact, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, SyntheticData, TransformKind, TransformMethod, _CachedDek, blind_index, envelope_to_token, mask_last, open_local, pseudonymize, redact, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -109,6 +109,34 @@ class EnvelopeTests(unittest.TestCase):
             c.transform_json_with_schema(document, {"type": "date-time"},
                                          "customer.email", "ns", "k",
                                          method=TransformMethod(TransformKind.REDACT))
+
+    def test_pii_scan_text_and_json(self):
+        text = ("Contact Ada at ada@example.com or call (415) 555-0132. "
+                "Card 4111 1111 1111 1111, backup 4111-1111-1111-1112, "
+                "SSN 078-05-1120, noted 2026-12-20.")
+        findings = scan_text(text)
+        self.assertEqual([f.kind for f in findings],
+                         [PiiKind.EMAIL, PiiKind.PHONE, PiiKind.CREDIT_CARD, PiiKind.SSN])
+        raw = text.encode()
+        self.assertEqual(raw[findings[0].start:findings[0].end], b"ada@example.com")
+        self.assertEqual(raw[findings[2].start:findings[2].end], b"4111 1111 1111 1111")
+        self.assertEqual(raw[findings[3].start:findings[3].end], b"078-05-1120")
+        self.assertTrue(all(0 < f.confidence <= 1 for f in findings))
+        self.assertEqual(len([f for f in findings if f.kind == PiiKind.CREDIT_CARD]), 1)
+        self.assertEqual([f.kind for f in scan_text(text, [PiiKind.EMAIL])], [PiiKind.EMAIL])
+        self.assertEqual(scan_text(text, []), [])
+        self.assertEqual(scan_text("bad@x, a@b.c, plain"), [])
+
+        document = {"customer": {"contact": {"email": "ada@example.com", "name": "Ada"}},
+                    "cards": ["4111111111111111"], "amount": 42}
+        before = repr(document)
+        fields = scan_json(document)
+        self.assertEqual(repr(document), before)
+        self.assertEqual([(f.path, f.kind) for f in fields],
+                         [("customer.contact.email", PiiKind.EMAIL),
+                          ("cards[0]", PiiKind.CREDIT_CARD)])
+        self.assertEqual([f.path for f in scan_json(document, [PiiKind.CREDIT_CARD])],
+                         ["cards[0]"])
 
     def test_blind_index_shared_vector_and_scoping(self):
         key = bytes([3]) * 32

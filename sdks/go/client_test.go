@@ -158,6 +158,62 @@ func TestTransformJSONWithSchemaValidatesFirst(t *testing.T) {
 	}
 }
 
+func TestPiiScanTextAndJSON(t *testing.T) {
+	text := "Contact Ada at ada@example.com or call (415) 555-0132. " +
+		"Card 4111 1111 1111 1111, backup 4111-1111-1111-1112, " +
+		"SSN 078-05-1120, noted 2026-12-20."
+	findings := ScanText(text)
+	wantKinds := []PiiKind{PiiEmail, PiiPhone, PiiCreditCard, PiiSSN}
+	if len(findings) != len(wantKinds) {
+		t.Fatalf("findings: %+v", findings)
+	}
+	for i, want := range wantKinds {
+		if findings[i].Kind != want {
+			t.Fatalf("finding %d: got %s want %s (%+v)", i, findings[i].Kind, want, findings)
+		}
+		if findings[i].Confidence <= 0 || findings[i].Confidence > 1 {
+			t.Fatalf("confidence out of range: %+v", findings[i])
+		}
+	}
+	if text[findings[0].Start:findings[0].End] != "ada@example.com" ||
+		text[findings[2].Start:findings[2].End] != "4111 1111 1111 1111" ||
+		text[findings[3].Start:findings[3].End] != "078-05-1120" {
+		t.Fatalf("spans: %+v", findings)
+	}
+	cards := 0
+	for _, f := range findings {
+		if f.Kind == PiiCreditCard {
+			cards++
+		}
+	}
+	if cards != 1 {
+		t.Fatalf("Luhn-invalid card must not fire: %+v", findings)
+	}
+	if got := ScanTextKinds(text, []PiiKind{PiiEmail}); len(got) != 1 || got[0].Kind != PiiEmail {
+		t.Fatalf("subset: %+v", got)
+	}
+	if got := ScanTextKinds(text, nil); len(got) != 0 {
+		t.Fatalf("empty subset: %+v", got)
+	}
+	if got := ScanText("bad@x, a@b.c, plain"); len(got) != 0 {
+		t.Fatalf("invalid emails: %+v", got)
+	}
+
+	doc := map[string]any{
+		"customer": map[string]any{"contact": map[string]any{"email": "ada@example.com", "name": "Ada"}},
+		"cards":    []any{"4111111111111111"},
+		"amount":   42,
+	}
+	fields := ScanJSON(doc, allPiiKinds)
+	if len(fields) != 2 || fields[0].Path != "cards[0]" || fields[0].Kind != PiiCreditCard ||
+		fields[1].Path != "customer.contact.email" || fields[1].Kind != PiiEmail {
+		t.Fatalf("json findings: %+v", fields)
+	}
+	if got := ScanJSON(doc, []PiiKind{PiiCreditCard}); len(got) != 1 || got[0].Path != "cards[0]" {
+		t.Fatalf("json subset: %+v", got)
+	}
+}
+
 func TestBlindIndexSharedVectorAndScoping(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {
