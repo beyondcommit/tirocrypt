@@ -244,12 +244,14 @@ pub enum NsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum TransformCommand {
-    /// Encrypt (default) or decrypt (--decrypt) one selected string
-    /// field across every record of a JSON file. The document is a
-    /// record object or an array of record objects; the selector is a
-    /// dotted field path relative to each record. Fails closed when
-    /// any record lacks the field or it is not a string. Output is
-    /// written atomically (temp file + rename) only on full success.
+    /// Encrypt (default) or decrypt (--decrypt) selected string
+    /// fields across every record of a JSON file. `--selector` is
+    /// repeatable for a coordinated multi-field pass. The document is
+    /// a record object or an array of record objects; each selector
+    /// is a dotted field path relative to each record. Every field of
+    /// every record is validated before any transform call, and
+    /// output is written atomically (temp file + rename) only on
+    /// full success, so a failed pass leaves no partial output.
     Json(TransformJsonArgs),
     /// Encrypt (default) or decrypt (--decrypt) one named column
     /// across every row of a CSV file (RFC 4180 subset: quoted fields
@@ -301,9 +303,16 @@ pub struct TransformJsonArgs {
     /// Key specification name used for every record.
     #[arg(long)]
     pub key: String,
-    /// Dotted field selector, e.g. `user.email`.
+    /// Dotted field selector, e.g. `user.email`. Repeatable: several
+    /// fields are transformed together in one coordinated pass.
+    #[arg(long, required = true)]
+    pub selector: Vec<String>,
+    /// Fail before any transform call when a selected field's input
+    /// values are not unique across records. The check is on the
+    /// values read from the input file, so under `--decrypt` two
+    /// distinct ciphertexts for one plaintext are not duplicates.
     #[arg(long)]
-    pub selector: String,
+    pub require_unique: bool,
     /// Decrypt the selected field instead of encrypting it.
     #[arg(long)]
     pub decrypt: bool,
@@ -1081,6 +1090,48 @@ fn parse_json_selector(selector: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(segments)
+}
+
+/// Parse the repeatable `--selector` set for a coordinated
+/// multi-field transform (MIG-006). Duplicate selectors and
+/// overlapping selectors (one a segment-wise prefix of another, so
+/// write-back would interfere) are rejected before any work.
+fn parse_json_selectors(selectors: &[String]) -> Result<Vec<Vec<String>>, String> {
+    if selectors.is_empty() {
+        return Err("at least one --selector is required".into());
+    }
+    let mut parsed: Vec<Vec<String>> = Vec::with_capacity(selectors.len());
+    for selector in selectors {
+        let segments = parse_json_selector(selector)?;
+        for existing in &parsed {
+            if *existing == segments {
+                return Err(format!("duplicate selector '{selector}'"));
+            }
+            let shorter = existing.len().min(segments.len());
+            if existing[..shorter] == segments[..shorter] {
+                return Err(format!(
+                    "selector '{selector}' overlaps an earlier selector"
+                ));
+            }
+        }
+        parsed.push(segments);
+    }
+    Ok(parsed)
+}
+
+/// Enforce a uniqueness constraint over collected targets
+/// (MIG-006): duplicates fail closed, naming the selector and the
+/// record index of the repeat, before any transform call.
+fn check_unique_targets(selector: &str, targets: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashMap::new();
+    for (index, target) in targets.iter().enumerate() {
+        if let Some(first) = seen.insert(target.as_str(), index) {
+            return Err(format!(
+                "selector '{selector}' value at record {index} duplicates record {first}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn json_records(document: &Value, max_records: usize) -> Result<Vec<&Value>, String> {
@@ -2789,46 +2840,69 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
         }
         Command::Transform { cmd } => match cmd {
             TransformCommand::Json(args) => {
-                let selector = parse_json_selector(&args.selector)?;
+                let selectors = parse_json_selectors(&args.selector)?;
                 let raw = read_bounded_input(&args.input, args.max_bytes)?;
                 let mut document: Value = serde_json::from_str(&raw).map_err(|e| {
                     format!("invalid JSON in '{}': {e}", args.input.display())
                 })?;
-                // Validate every record before any transform call.
-                let targets = collect_json_targets(&document, &selector, args.max_records)?;
+                // Validate every record of every selected field before
+                // any transform call (MIG-006 coordinated pass).
+                let mut groups = Vec::with_capacity(selectors.len());
+                for (selector, raw_selector) in selectors.iter().zip(&args.selector) {
+                    let targets = collect_json_targets(&document, selector, args.max_records)?;
+                    if args.require_unique {
+                        check_unique_targets(raw_selector, &targets)?;
+                    }
+                    groups.push(targets);
+                }
+                let records = groups.first().map_or(0, Vec::len);
                 if args.dry_run {
-                    return print_json(&json!({
+                    let mut summary = json!({
                         "input": args.input.display().to_string(),
-                        "selector": args.selector,
+                        "selectors": args.selector,
                         "mode": if args.decrypt { "decrypt" } else { "encrypt" },
                         "dry_run": true,
-                        "records": targets.len(),
-                    }));
+                        "records": records,
+                        "total_values": groups.iter().map(Vec::len).sum::<usize>(),
+                    });
+                    // Keep the pre-multi-field summary key for the
+                    // common single-selector invocation.
+                    if args.selector.len() == 1 {
+                        summary["selector"] = json!(args.selector[0]);
+                    }
+                    return print_json(&summary);
                 }
                 let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
-                let outputs = transform_values(
-                    client,
-                    namespace,
-                    &args.key,
-                    args.decrypt,
-                    aad.as_deref(),
-                    &targets,
-                    args.max_retries,
-                )
-                .await?;
-                apply_json_targets(&mut document, &selector, &outputs, args.max_records)?;
-                reconcile_json_targets(&document, &selector, &outputs, args.max_records)?;
+                for (selector, targets) in selectors.iter().zip(&groups) {
+                    let outputs = transform_values(
+                        client,
+                        namespace,
+                        &args.key,
+                        args.decrypt,
+                        aad.as_deref(),
+                        targets,
+                        args.max_retries,
+                    )
+                    .await?;
+                    apply_json_targets(&mut document, selector, &outputs, args.max_records)?;
+                    reconcile_json_targets(&document, selector, &outputs, args.max_records)?;
+                }
                 let mut serialized = serde_json::to_string(&document)
                     .map_err(|e| format!("failed to serialize transformed document: {e}"))?;
                 serialized.push('\n');
                 write_file_atomic(&args.output, serialized.as_bytes())?;
-                print_json(&json!({
+                let mut summary = json!({
                     "input": args.input.display().to_string(),
                     "output": args.output.display().to_string(),
-                    "selector": args.selector,
+                    "selectors": args.selector,
                     "mode": if args.decrypt { "decrypt" } else { "encrypt" },
-                    "records": outputs.len(),
-                }))
+                    "records": records,
+                    "total_values": groups.iter().map(Vec::len).sum::<usize>(),
+                });
+                if args.selector.len() == 1 {
+                    summary["selector"] = json!(args.selector[0]);
+                }
+                print_json(&summary)
             }
             TransformCommand::Csv(args) => {
                 let raw = read_bounded_input(&args.input, args.max_bytes)?;
@@ -3212,6 +3286,60 @@ mod tests {
             .unwrap_err()
             .contains("max-records"));
         assert!(collect_json_targets(&json!(42), &selector, 10).is_err());
+    }
+
+    #[test]
+    fn json_selectors_reject_duplicates_and_overlaps() {
+        let parsed = parse_json_selectors(&["user.email".into(), "user.name".into()]).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parse_json_selectors(&["user.email".into(), "user.email".into()])
+            .unwrap_err()
+            .contains("duplicate selector"));
+        assert!(parse_json_selectors(&["user".into(), "user.email".into()])
+            .unwrap_err()
+            .contains("overlaps"));
+        assert!(parse_json_selectors(&["user.email".into(), "user".into()])
+            .unwrap_err()
+            .contains("overlaps"));
+        // Siblings sharing a prefix segment do not overlap.
+        assert!(parse_json_selectors(&["a.b".into(), "a.c".into()]).is_ok());
+        assert!(parse_json_selectors(&["".into()]).is_err());
+        // Deeper prefix pairs overlap; string-prefix segments do not.
+        assert!(parse_json_selectors(&["a.b".into(), "a.b.c.d".into()]).is_err());
+        assert!(parse_json_selectors(&["a.b".into(), "a.bc".into()]).is_ok());
+        assert!(parse_json_selectors(&[]).is_err());
+    }
+
+    #[test]
+    fn unique_targets_reject_duplicate_values() {
+        assert!(check_unique_targets("user.email", &["a".into(), "b".into()]).is_ok());
+        let err = check_unique_targets("user.email", &["a".into(), "b".into(), "a".into()])
+            .unwrap_err();
+        assert!(err.contains("user.email") && err.contains("record 2"));
+    }
+
+    #[test]
+    fn multi_selector_collect_apply_reconciles() {
+        let selectors = parse_json_selectors(&["user.email".into(), "user.name".into()]).unwrap();
+        let mut doc = json!([
+            {"user": {"email": "a@example.com", "name": "Ada"}},
+            {"user": {"email": "b@example.com", "name": "Bob"}},
+        ]);
+        let mut groups = Vec::new();
+        for selector in &selectors {
+            groups.push(collect_json_targets(&doc, selector, 10).unwrap());
+        }
+        assert_eq!(groups[0], ["a@example.com", "b@example.com"]);
+        assert_eq!(groups[1], ["Ada", "Bob"]);
+        for (selector, targets) in selectors.iter().zip(&groups) {
+            let outputs: Vec<String> = targets.iter().map(|t| format!("enc:{t}")).collect();
+            apply_json_targets(&mut doc, selector, &outputs, 10).unwrap();
+            reconcile_json_targets(&doc, selector, &outputs, 10).unwrap();
+        }
+        assert_eq!(doc[0]["user"]["email"], "enc:a@example.com");
+        assert_eq!(doc[0]["user"]["name"], "enc:Ada");
+        assert_eq!(doc[1]["user"]["email"], "enc:b@example.com");
+        assert_eq!(doc[1]["user"]["name"], "enc:Bob");
     }
 
     #[test]

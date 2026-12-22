@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added coordinated multi-field migration to `tirocrypt-cli transform json` (MIG-006, partial): `--selector` is now repeatable (duplicate and overlapping selectors are rejected), every selected field of every record is validated before any transform call, and all fields are written in one atomic pass. New `--require-unique` fails closed on duplicate input values per field. Summary output now reports `selectors` and `total_values`; single-selector invocations also keep the previous `selector` key.
+
 - Extended `tirocrypt-cli audit inventory` with `--plan <file>` (POST-001): the unified encryption inventory now also carries policy drift findings, computed exactly as `policy drift` (server-validated plan; nameless server policies fail closed). Without `--plan` the report is unchanged.
 
 - Completed DIST-004: `docs/releases.md` now documents an air-gapped configuration profile (Shamir seal, single-node SQLite, loopback listeners, no outbound telemetry) and offline dependency mirroring for source builds (`cargo vendor` plus `--offline --locked`, verified against this workspace).
