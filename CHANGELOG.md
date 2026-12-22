@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Marked SEARCH-001 complete: the scoped HMAC blind-index research helper and its documented leakage ship in all four SDKs with a shared conformance vector; server-side deployment remains SEARCH-002.
+
 - Marked DISC-003 complete: dry-run detection, `evaluate_scan` false-positive/negative evaluation, `review_scan_findings` human review, and `remediation_plan` recommended actions ship in all four SDKs with a published detection-quality benchmark; no automatic destructive transformation exists.
 
 - Extended the coordinated migration pass to `tirocrypt-cli transform csv` (MIG-006, partial): `--column` is now repeatable with the same guarantees as the JSON connector (all columns collected and validated before any transform call, duplicate columns rejected, one atomic write, per-column reconciliation), plus `--require-unique` on input values (empty cells count as values). Summary output reports `columns` and `total_values`; single-column invocations also keep the previous `column` key.
