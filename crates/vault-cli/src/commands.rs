@@ -612,6 +612,13 @@ pub enum AuditCommand {
         #[arg(long)]
         limit: Option<u64>,
     },
+    /// Encryption inventory for the namespace (GOV-004): key posture,
+    /// policy names, and service-token status counts. Metadata only.
+    Inventory {
+        /// Flag active keys not updated within this many days as stale.
+        #[arg(long)]
+        stale_after_days: Option<u64>,
+    },
     /// Build a formal access-review report from online audit events (requires a queryable audit sink).
     Report {
         #[arg(long)]
@@ -1355,6 +1362,83 @@ fn write_file_atomic(path: &std::path::Path, contents: &[u8]) -> Result<(), Stri
     })
 }
 
+/// Aggregate a namespace encryption inventory (GOV-004) from key,
+/// policy, and service-token metadata. Token status is derived from
+/// `revoked_at`/`expires_at` only; no token values or hashes are
+/// read. Residency is not reported: the data model carries no region
+/// information, so this report makes no residency claim.
+fn build_encryption_inventory(
+    namespace: &str,
+    keys: &[Value],
+    policies: &[Value],
+    tokens: &[Value],
+    now: time::OffsetDateTime,
+    stale_after_days: Option<u64>,
+) -> Value {
+    let mut policy_names: Vec<String> = policies
+        .iter()
+        .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    policy_names.sort();
+    let (mut active, mut revoked, mut expired) = (0u64, 0u64, 0u64);
+    for token in tokens {
+        if token.get("revoked_at").is_some_and(|v| !v.is_null()) {
+            revoked += 1;
+        } else if parse_rfc3339(token.get("expires_at")).is_some_and(|exp| exp <= now) {
+            expired += 1;
+        } else {
+            active += 1;
+        }
+    }
+    json!({
+        "namespace": namespace,
+        "keys": build_key_posture(namespace, keys, now, stale_after_days),
+        "policies": {
+            "total": policies.len(),
+            "names": policy_names,
+        },
+        "tokens": {
+            "total": tokens.len(),
+            "active": active,
+            "revoked": revoked,
+            "expired": expired,
+        },
+    })
+}
+
+/// Fetch every page of a list endpoint shaped `{items, total}`.
+async fn list_all_items(client: &VaultClient, path: &str) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = client
+            .get_with_query(
+                path,
+                &[
+                    ("offset".to_string(), offset.to_string()),
+                    ("limit".to_string(), "500".to_string()),
+                ],
+                true,
+            )
+            .await?;
+        let page_items = page
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or("list response missing items")?;
+        let total = page
+            .get("total")
+            .and_then(Value::as_u64)
+            .ok_or("list response missing total")?;
+        let remaining = (total as usize).saturating_sub(items.len());
+        items.extend(page_items.iter().take(remaining).cloned());
+        offset += page_items.len() as u64;
+        if items.len() as u64 >= total || page_items.is_empty() {
+            break;
+        }
+    }
+    Ok(items)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct PolicyDriftEntry {
     name: String,
@@ -2006,35 +2090,8 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 print_json(&res)
             }
             KeyCommand::Posture { stale_after_days } => {
-                let mut keys = Vec::new();
-                let mut offset = 0u64;
-                loop {
-                    let page = client
-                        .get_with_query(
-                            &format!("/v1/namespaces/{namespace}/keys"),
-                            &[
-                                ("offset".into(), offset.to_string()),
-                                ("limit".into(), "500".into()),
-                            ],
-                            true,
-                        )
-                        .await?;
-                    let items = page
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .ok_or("key list response missing items")?;
-                    let total = page
-                        .get("total")
-                        .and_then(Value::as_u64)
-                        .ok_or("key list response missing total")?;
-                    // Never accumulate more than the reported total.
-                    let remaining = (total as usize).saturating_sub(keys.len());
-                    keys.extend(items.iter().take(remaining).cloned());
-                    offset += items.len() as u64;
-                    if keys.len() as u64 >= total || items.is_empty() {
-                        break;
-                    }
-                }
+                let keys =
+                    list_all_items(client, &format!("/v1/namespaces/{namespace}/keys")).await?;
                 print_json(&build_key_posture(
                     namespace,
                     &keys,
@@ -2888,6 +2945,23 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
+            AuditCommand::Inventory { stale_after_days } => {
+                let keys =
+                    list_all_items(client, &format!("/v1/namespaces/{namespace}/keys")).await?;
+                let policies =
+                    list_all_items(client, &format!("/v1/namespaces/{namespace}/policies"))
+                        .await?;
+                let tokens =
+                    list_all_items(client, &format!("/v1/namespaces/{namespace}/tokens")).await?;
+                print_json(&build_encryption_inventory(
+                    namespace,
+                    &keys,
+                    &policies,
+                    &tokens,
+                    time::OffsetDateTime::now_utc(),
+                    stale_after_days,
+                ))
+            }
             AuditCommand::Report {
                 from,
                 to,
@@ -3207,6 +3281,34 @@ mod tests {
             build_key_posture("default", &[], now, Some(90))["total_keys"],
             0
         );
+    }
+
+    #[test]
+    fn encryption_inventory_counts_tokens_by_status() {
+        let now = time::OffsetDateTime::parse(
+            "2026-06-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let keys = vec![json!({"name": "k1", "algorithm": "HkdfAes256Gcm", "state": "Active",
+                                "updated_at": "2026-05-01T00:00:00Z", "rotation_policy": {}})];
+        let policies = vec![json!({"name": "zeta"}), json!({"name": "alpha"})];
+        let tokens = vec![
+            json!({"name": "live", "expires_at": "2027-01-01T00:00:00Z", "revoked_at": null}),
+            json!({"name": "gone", "expires_at": "2027-01-01T00:00:00Z", "revoked_at": "2026-02-01T00:00:00Z"}),
+            json!({"name": "old", "expires_at": "2026-01-01T00:00:00Z", "revoked_at": null}),
+        ];
+        let report = build_encryption_inventory("default", &keys, &policies, &tokens, now, None);
+        assert_eq!(report["keys"]["total_keys"], 1);
+        assert_eq!(report["policies"]["total"], 2);
+        assert_eq!(
+            report["policies"]["names"],
+            json!(["alpha", "zeta"])
+        );
+        assert_eq!(report["tokens"]["total"], 3);
+        assert_eq!(report["tokens"]["active"], 1);
+        assert_eq!(report["tokens"]["revoked"], 1);
+        assert_eq!(report["tokens"]["expired"], 1);
     }
 
     #[test]

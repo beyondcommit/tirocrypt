@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `tirocrypt-cli audit inventory`: namespace encryption inventory combining key posture, policy names, and service-token status counts (metadata only, no residency claim).
+
 - Added hash-bound plan approval to the CLI: `policy plan` prints a canonical `plan_hash`, and `policy apply --approved-hash <hash>` refuses to apply a plan that changed after review, before any server call.
 
 - Extended the cross-SDK conformance suite with a fixed local-envelope vector that all four SDKs must open to the same plaintext, proving envelope-format compatibility across SDKs.
