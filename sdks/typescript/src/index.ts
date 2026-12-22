@@ -4,6 +4,7 @@
 export const LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:";
 export const PSEUDONYM_PREFIX = "tcpseudo:v1:";
 export const TOKEN_PREFIX = "tctok:v1:";
+export const EXPIRING_TOKEN_PREFIX = "tctokexp:v1:";
 export const BLIND_INDEX_PREFIX = "tcidx:v1:";
 const DOMAIN = new TextEncoder().encode("tirocrypt-sdk:v1");
 const PSEUDONYM_DOMAIN = new TextEncoder().encode("tirocrypt-pseudonym:v1");
@@ -197,9 +198,63 @@ export function envelopeToToken(envelope: string): string {
   return `${TOKEN_PREFIX}${envelope.slice(LOCAL_ENVELOPE_PREFIX.length)}`;
 }
 
+export function envelopeToExpiringToken(envelope: string): string {
+  if (!envelope.startsWith(LOCAL_ENVELOPE_PREFIX)) throw new Error("not a tcsdk:v1 envelope");
+  return `${EXPIRING_TOKEN_PREFIX}${envelope.slice(LOCAL_ENVELOPE_PREFIX.length)}`;
+}
+
 export function tokenToEnvelope(token: string): string {
-  if (!token.startsWith(TOKEN_PREFIX)) throw new Error("not a tctok:v1 token");
-  return `${LOCAL_ENVELOPE_PREFIX}${token.slice(TOKEN_PREFIX.length)}`;
+  if (token.startsWith(TOKEN_PREFIX)) return `${LOCAL_ENVELOPE_PREFIX}${token.slice(TOKEN_PREFIX.length)}`;
+  if (token.startsWith(EXPIRING_TOKEN_PREFIX)) {
+    return `${LOCAL_ENVELOPE_PREFIX}${token.slice(EXPIRING_TOKEN_PREFIX.length)}`;
+  }
+  throw new Error("not a tctok:v1 token");
+}
+
+export interface TokenInfo {
+  keyVersion: number;
+  expiring: boolean;
+}
+
+/** Parse and validate a tctok:v1: or tctokexp:v1: token. The expiry
+ * instant is inside the authenticated payload, so this only reports
+ * whether the token carries one. */
+export function parseToken(token: string): TokenInfo {
+  let rest: string;
+  let expiring = false;
+  if (token.startsWith(EXPIRING_TOKEN_PREFIX)) {
+    rest = token.slice(EXPIRING_TOKEN_PREFIX.length);
+    expiring = true;
+  } else if (token.startsWith(TOKEN_PREFIX)) {
+    rest = token.slice(TOKEN_PREFIX.length);
+  } else {
+    throw new Error("not a tctok:v1 token");
+  }
+  const parts = rest.split(":");
+  if (parts.length !== 3) throw new Error("malformed tctok:v1 token");
+  const keyVersion = Number(parts[0]);
+  if (!Number.isInteger(keyVersion) || keyVersion < 0) throw new Error("bad key_version in token");
+  for (const segment of parts.slice(1)) {
+    if (!/^[A-Za-z0-9_-]+$/.test(segment) || unb64url(segment).length === 0) {
+      throw new Error("malformed segment in token");
+    }
+  }
+  return { keyVersion, expiring };
+}
+
+export function expiryPayload(expiresAtUnix: number, value: string): string {
+  return `exp:${Math.trunc(expiresAtUnix)}\n${value}`;
+}
+
+export function checkExpiryPayload(payload: string, nowUnix: number): string {
+  const cut = payload.indexOf("\n");
+  if (cut < 0) throw new Error("malformed expiring token");
+  const header = payload.slice(0, cut);
+  if (!header.startsWith("exp:") || !/^\d+$/.test(header.slice(4))) {
+    throw new Error("malformed expiring token");
+  }
+  if (nowUnix > Number(header.slice(4))) throw new Error("token has expired");
+  return payload.slice(cut + 1);
 }
 
 function schemaNonNegInt(obj: Record<string, unknown>, key: string, path: string): number | undefined {
@@ -664,10 +719,20 @@ export class Client {
     return envelopeToToken(await this.encryptLocal(ns, key, new TextEncoder().encode(value), aad));
   }
 
-  /** Reverse tokenize. Gate it like decrypt; tokens are not anonymous. */
+  /** Tokenize with an authenticated expiry (Unix seconds) inside the
+   * encrypted payload; it cannot be extended by tampering. */
+  async tokenizeWithExpiry(ns: string, key: string, value: string, aad: Uint8Array, expiresAtUnix: number): Promise<string> {
+    const envelope = await this.encryptLocal(ns, key, new TextEncoder().encode(expiryPayload(expiresAtUnix, value)), aad);
+    return envelopeToExpiringToken(envelope);
+  }
+
+  /** Reverse tokenize/tokenizeWithExpiry. Gate it like decrypt;
+   * tokens are not anonymous. */
   async detokenize(ns: string, key: string, token: string, aad: Uint8Array): Promise<string> {
+    const info = parseToken(token);
     const plaintext = await this.decryptLocal(ns, key, tokenToEnvelope(token), aad);
-    return new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
+    return info.expiring ? checkExpiryPayload(text, Math.floor(Date.now() / 1000)) : text;
   }
 
   async encryptLocal(ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array): Promise<string> {

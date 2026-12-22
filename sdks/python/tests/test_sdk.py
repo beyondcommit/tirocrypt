@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, SyntheticData, TransformKind, TransformMethod, _CachedDek, blind_index, envelope_to_token, mask_last, open_local, pseudonymize, redact, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, expiry_payload, mask_last, open_local, parse_token, pseudonymize, redact, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -243,6 +243,32 @@ class EnvelopeTests(unittest.TestCase):
         self.assertTrue(out.value.startswith("tctok:v1:"))
         with self.assertRaisesRegex(ValueError, "tctok:v1"):
             c.detokenize("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk")
+
+    def test_parse_token_and_expiring_round_trip(self):
+        self.assertEqual(parse_token("tctok:v1:1:dGVzdA:c2VhbGVk"), TokenInfo(1, False))
+        self.assertEqual(parse_token("tctokexp:v1:7:dGVzdA:c2VhbGVk"), TokenInfo(7, True))
+        for bad in ["tcsdk:v1:1:dGVzdA:c2VhbGVk", "tctok:v1:only-one",
+                    "tctok:v1:x:dGVzdA:c2VhbGVk", "tctok:v1:1::c2VhbGVk",
+                    "tctok:v1:1:dGVzdA:not base64!!"]:
+            with self.assertRaises(ValueError, msg=f"must reject {bad}"):
+                parse_token(bad)
+        payload = expiry_payload(2_000_000_000, "line1\nline2")
+        self.assertEqual(check_expiry_payload(payload, 1_999_999_999), "line1\nline2")
+        with self.assertRaisesRegex(ValueError, "expired"):
+            check_expiry_payload(payload, 2_000_000_001)
+
+        c = Client(base_url="http://127.0.0.1:1")
+        c._cache_put(c._cache_id("ns", "k", b"ctx"),
+                     _CachedDek(bytearray([7]) * 32, "tc:v1:fake", 3, time.time() + 60))
+        token = c.tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx",
+                                       expires_at_unix=4_102_444_800)
+        self.assertTrue(token.startswith("tctokexp:v1:"))
+        self.assertEqual(parse_token(token).key_version, 3)
+        self.assertEqual(c.detokenize("ns", "k", token, b"ctx"), "4111111111111111")
+        expired = c.tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx",
+                                         expires_at_unix=1)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            c.detokenize("ns", "k", expired, b"ctx")
 
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)

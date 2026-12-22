@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:"
 PSEUDONYM_PREFIX = "tcpseudo:v1:"
 TOKEN_PREFIX = "tctok:v1:"
+EXPIRING_TOKEN_PREFIX = "tctokexp:v1:"
 BLIND_INDEX_PREFIX = "tcidx:v1:"
 _DOMAIN = b"tirocrypt-sdk:v1"
 _PSEUDONYM_DOMAIN = b"tirocrypt-pseudonym:v1"
@@ -98,10 +99,61 @@ def envelope_to_token(envelope: str) -> str:
     return TOKEN_PREFIX + envelope[len(LOCAL_ENVELOPE_PREFIX):]
 
 
+def envelope_to_expiring_token(envelope: str) -> str:
+    if not envelope.startswith(LOCAL_ENVELOPE_PREFIX):
+        raise ValueError("not a tcsdk:v1 envelope")
+    return EXPIRING_TOKEN_PREFIX + envelope[len(LOCAL_ENVELOPE_PREFIX):]
+
+
 def token_to_envelope(token: str) -> str:
-    if not token.startswith(TOKEN_PREFIX):
+    if token.startswith(TOKEN_PREFIX):
+        return LOCAL_ENVELOPE_PREFIX + token[len(TOKEN_PREFIX):]
+    if token.startswith(EXPIRING_TOKEN_PREFIX):
+        return LOCAL_ENVELOPE_PREFIX + token[len(EXPIRING_TOKEN_PREFIX):]
+    raise ValueError("not a tctok:v1 token")
+
+
+@dataclass(frozen=True)
+class TokenInfo:
+    key_version: int
+    expiring: bool
+
+
+def parse_token(token: str) -> TokenInfo:
+    """Parse and validate a tctok:v1: or tctokexp:v1: token. The
+    expiry instant is inside the authenticated payload, so this only
+    reports whether the token carries one."""
+    if token.startswith(EXPIRING_TOKEN_PREFIX):
+        rest, expiring = token[len(EXPIRING_TOKEN_PREFIX):], True
+    elif token.startswith(TOKEN_PREFIX):
+        rest, expiring = token[len(TOKEN_PREFIX):], False
+    else:
         raise ValueError("not a tctok:v1 token")
-    return LOCAL_ENVELOPE_PREFIX + token[len(TOKEN_PREFIX):]
+    parts = rest.split(":")
+    if len(parts) != 3:
+        raise ValueError("malformed tctok:v1 token")
+    if not parts[0].isdigit():
+        raise ValueError("bad key_version in token")
+    key_version = int(parts[0])
+    for segment in parts[1:]:
+        if not segment or not re.fullmatch(r"[A-Za-z0-9_-]+", segment) \
+                or not _unb64url(segment):
+            raise ValueError("malformed segment in token")
+    return TokenInfo(key_version, expiring)
+
+
+def expiry_payload(expires_at_unix: int, value: str) -> str:
+    return f"exp:{int(expires_at_unix)}\n{value}"
+
+
+def check_expiry_payload(payload: str, now_unix: int) -> str:
+    header, sep, value = payload.partition("\n")
+    digits = header[4:] if header.startswith("exp:") else ""
+    if not sep or not digits.isdigit():
+        raise ValueError("malformed expiring token")
+    if now_unix > int(digits):
+        raise ValueError("token has expired")
+    return value
 
 
 def open_local(dek: bytes, namespace: str, key: str, sealed: bytes, aad: bytes) -> bytes:
@@ -658,13 +710,26 @@ class Client:
         """Tokenize into a tctok:v1: token backed by local envelope encryption."""
         return envelope_to_token(self.encrypt_local(ns, key, value.encode(), aad))
 
+    def tokenize_with_expiry(self, ns: str, key: str, value: str, aad: bytes = b"",
+                             expires_at_unix: int = 0) -> str:
+        """Tokenize with an authenticated expiry (Unix seconds) inside
+        the encrypted payload; it cannot be extended by tampering."""
+        payload = expiry_payload(expires_at_unix, value)
+        return envelope_to_expiring_token(
+            self.encrypt_local(ns, key, payload.encode(), aad))
+
     def detokenize(self, ns: str, key: str, token: str, aad: bytes = b"") -> str:
-        """Reverse tokenize. Gate it like decrypt; tokens are not anonymous."""
+        """Reverse tokenize/tokenize_with_expiry. Gate it like decrypt;
+        tokens are not anonymous."""
+        info = parse_token(token)
         plaintext = self.decrypt_local(ns, key, token_to_envelope(token), aad)
         try:
-            return plaintext.decode("utf-8")
+            text = plaintext.decode("utf-8")
         except UnicodeDecodeError as e:
             raise ValueError("detokenized value is not valid UTF-8") from e
+        if info.expiring:
+            return check_expiry_payload(text, int(time.time()))
+        return text
 
     def encrypt_local(self, ns: str, key: str, plaintext: bytes, aad: bytes = b"") -> str:
         dek = self._data_key(ns, key, aad)

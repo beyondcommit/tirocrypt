@@ -392,6 +392,60 @@ func TestTokenizeDetokenizeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestParseTokenAndExpiringRoundTrip(t *testing.T) {
+	info, err := ParseToken("tctok:v1:1:dGVzdA:c2VhbGVk")
+	if err != nil || info != (TokenInfo{KeyVersion: 1, Expiring: false}) {
+		t.Fatalf("parse: %+v %v", info, err)
+	}
+	info, err = ParseToken("tctokexp:v1:7:dGVzdA:c2VhbGVk")
+	if err != nil || info != (TokenInfo{KeyVersion: 7, Expiring: true}) {
+		t.Fatalf("parse expiring: %+v %v", info, err)
+	}
+	for _, bad := range []string{
+		"tcsdk:v1:1:dGVzdA:c2VhbGVk", "tctok:v1:only-one", "tctok:v1:x:dGVzdA:c2VhbGVk",
+		"tctok:v1:1::c2VhbGVk", "tctok:v1:1:dGVzdA:not base64!!",
+	} {
+		if _, err := ParseToken(bad); err == nil {
+			t.Fatalf("must reject %q", bad)
+		}
+	}
+	payload := expiryPayload(2000000000, "line1\nline2")
+	if got, err := checkExpiryPayload(payload, 1999999999); err != nil || got != "line1\nline2" {
+		t.Fatalf("expiry payload: %q %v", got, err)
+	}
+	if _, err := checkExpiryPayload(payload, 2000000001); err == nil {
+		t.Fatal("expired payload must fail")
+	}
+
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = 7
+	}
+	c.cachePut(cacheID("ns", "k", []byte("ctx")), cachedDEK{plaintext: dek, wrapped: "tc:v1:fake", version: 3, expiresAt: time.Now().Add(time.Minute)})
+	token, err := c.TokenizeWithExpiry("ns", "k", "4111111111111111", []byte("ctx"), 4102444800)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(token, ExpiringTokenPrefix) {
+		t.Fatalf("bad expiring token: %s", token)
+	}
+	if info, err := ParseToken(token); err != nil || info.KeyVersion != 3 || !info.Expiring {
+		t.Fatalf("parse created token: %+v %v", info, err)
+	}
+	back, err := c.Detokenize("ns", "k", token, []byte("ctx"))
+	if err != nil || back != "4111111111111111" {
+		t.Fatalf("detokenize: %q %v", back, err)
+	}
+	expired, err := c.TokenizeWithExpiry("ns", "k", "4111111111111111", []byte("ctx"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Detokenize("ns", "k", expired, []byte("ctx")); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired must fail: %v", err)
+	}
+}
+
 func TestDetokenizeRejectsForeignWithoutNetwork(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1"})
 	if _, err := c.Detokenize("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk", nil); err == nil || !strings.Contains(err.Error(), "tctok:v1") {

@@ -26,6 +26,7 @@ import (
 const LocalEnvelopePrefix = "tcsdk:v1:"
 const PseudonymPrefix = "tcpseudo:v1:"
 const TokenPrefix = "tctok:v1:"
+const ExpiringTokenPrefix = "tctokexp:v1:"
 const BlindIndexPrefix = "tcidx:v1:"
 
 var pseudonymDomain = []byte("tirocrypt-pseudonym:v1")
@@ -1117,12 +1118,81 @@ func envelopeToToken(envelope string) (string, error) {
 	return TokenPrefix + rest, nil
 }
 
+func envelopeToExpiringToken(envelope string) (string, error) {
+	rest, ok := strings.CutPrefix(envelope, LocalEnvelopePrefix)
+	if !ok {
+		return "", fmt.Errorf("not a tcsdk:v1 envelope")
+	}
+	return ExpiringTokenPrefix + rest, nil
+}
+
 func tokenToEnvelope(token string) (string, error) {
 	rest, ok := strings.CutPrefix(token, TokenPrefix)
+	if !ok {
+		rest, ok = strings.CutPrefix(token, ExpiringTokenPrefix)
+	}
 	if !ok {
 		return "", fmt.Errorf("not a tctok:v1 token")
 	}
 	return LocalEnvelopePrefix + rest, nil
+}
+
+// TokenInfo is metadata parsed from a token without decrypting it.
+type TokenInfo struct {
+	KeyVersion uint32
+	Expiring   bool
+}
+
+// ParseToken validates a tctok:v1: or tctokexp:v1: token's structure.
+// The expiry instant is inside the authenticated payload, so this
+// only reports whether the token carries one.
+func ParseToken(token string) (TokenInfo, error) {
+	rest, expiring := "", false
+	if r, ok := strings.CutPrefix(token, ExpiringTokenPrefix); ok {
+		rest, expiring = r, true
+	} else if r, ok := strings.CutPrefix(token, TokenPrefix); ok {
+		rest = r
+	} else {
+		return TokenInfo{}, fmt.Errorf("not a tctok:v1 token")
+	}
+	parts := strings.Split(rest, ":")
+	if len(parts) != 3 {
+		return TokenInfo{}, fmt.Errorf("malformed tctok:v1 token")
+	}
+	version, err := strconv.ParseUint(parts[0], 10, 32)
+	if err != nil {
+		return TokenInfo{}, fmt.Errorf("bad key_version in token")
+	}
+	for _, segment := range parts[1:] {
+		decoded, err := base64.RawURLEncoding.DecodeString(segment)
+		if segment == "" || err != nil || len(decoded) == 0 {
+			return TokenInfo{}, fmt.Errorf("malformed segment in token")
+		}
+	}
+	return TokenInfo{KeyVersion: uint32(version), Expiring: expiring}, nil
+}
+
+func expiryPayload(expiresAtUnix uint64, value string) string {
+	return fmt.Sprintf("exp:%d\n%s", expiresAtUnix, value)
+}
+
+func checkExpiryPayload(payload string, nowUnix uint64) (string, error) {
+	header, value, ok := strings.Cut(payload, "\n")
+	if !ok {
+		return "", fmt.Errorf("malformed expiring token")
+	}
+	digits, ok := strings.CutPrefix(header, "exp:")
+	if !ok {
+		return "", fmt.Errorf("malformed expiring token")
+	}
+	expires, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return "", fmt.Errorf("malformed expiring token")
+	}
+	if nowUnix > expires {
+		return "", fmt.Errorf("token has expired")
+	}
+	return value, nil
 }
 
 // Tokenize returns a tctok:v1: token backed by local envelope encryption.
@@ -1135,9 +1205,25 @@ func (c *Client) Tokenize(ns, key, value string, aad []byte) (string, error) {
 	return envelopeToToken(envelope)
 }
 
-// Detokenize reverses Tokenize. Gate it with the same vault policy
-// discipline as decrypt; tokens are not anonymous.
+// TokenizeWithExpiry tokenizes with an authenticated expiry (Unix
+// seconds) inside the encrypted payload, so it cannot be extended by
+// tampering with the token text.
+func (c *Client) TokenizeWithExpiry(ns, key, value string, aad []byte, expiresAtUnix uint64) (string, error) {
+	envelope, err := c.EncryptLocal(ns, key, []byte(expiryPayload(expiresAtUnix, value)), aad)
+	if err != nil {
+		return "", err
+	}
+	return envelopeToExpiringToken(envelope)
+}
+
+// Detokenize reverses Tokenize and TokenizeWithExpiry; expiring
+// tokens are rejected after their authenticated expiry. Gate it with
+// the same vault policy discipline as decrypt; tokens are not anonymous.
 func (c *Client) Detokenize(ns, key, token string, aad []byte) (string, error) {
+	info, err := ParseToken(token)
+	if err != nil {
+		return "", err
+	}
 	envelope, err := tokenToEnvelope(token)
 	if err != nil {
 		return "", err
@@ -1148,6 +1234,9 @@ func (c *Client) Detokenize(ns, key, token string, aad []byte) (string, error) {
 	}
 	if !utf8.Valid(plaintext) {
 		return "", fmt.Errorf("detokenized value is not valid UTF-8")
+	}
+	if info.Expiring {
+		return checkExpiryPayload(string(plaintext), uint64(time.Now().Unix()))
 	}
 	return string(plaintext), nil
 }

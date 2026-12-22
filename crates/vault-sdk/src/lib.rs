@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 pub const LOCAL_ENVELOPE_PREFIX: &str = "tcsdk:v1:";
 pub const PSEUDONYM_PREFIX: &str = "tcpseudo:v1:";
 pub const TOKEN_PREFIX: &str = "tctok:v1:";
+pub const EXPIRING_TOKEN_PREFIX: &str = "tctokexp:v1:";
 pub const BLIND_INDEX_PREFIX: &str = "tcidx:v1:";
 const LOCAL_AAD_DOMAIN: &[u8] = b"tirocrypt-sdk:v1";
 const PSEUDONYM_DOMAIN: &[u8] = b"tirocrypt-pseudonym:v1";
@@ -551,11 +552,86 @@ fn envelope_to_token(envelope: &str) -> Result<String> {
         .ok_or_else(|| SdkError::InvalidInput("not a tcsdk:v1 envelope".into()))
 }
 
+fn envelope_to_expiring_token(envelope: &str) -> Result<String> {
+    envelope
+        .strip_prefix(LOCAL_ENVELOPE_PREFIX)
+        .map(|rest| format!("{EXPIRING_TOKEN_PREFIX}{rest}"))
+        .ok_or_else(|| SdkError::InvalidInput("not a tcsdk:v1 envelope".into()))
+}
+
 fn token_to_envelope(token: &str) -> Result<String> {
     token
         .strip_prefix(TOKEN_PREFIX)
+        .or_else(|| token.strip_prefix(EXPIRING_TOKEN_PREFIX))
         .map(|rest| format!("{LOCAL_ENVELOPE_PREFIX}{rest}"))
         .ok_or_else(|| SdkError::InvalidInput("not a tctok:v1 token".into()))
+}
+
+/// Metadata parsed from a token without decrypting it. The expiry
+/// instant itself is inside the authenticated payload, so it is only
+/// known after detokenization; `parse_token` reports whether the
+/// token carries one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenInfo {
+    pub key_version: u32,
+    pub expiring: bool,
+}
+
+/// Parse and validate a `tctok:v1:` or `tctokexp:v1:` token's
+/// structure, returning its key version. Rejects foreign prefixes,
+/// wrong segment counts, non-numeric versions, and non-base64url
+/// wrapped or sealed segments.
+pub fn parse_token(token: &str) -> Result<TokenInfo> {
+    let (rest, expiring) = if let Some(rest) = token.strip_prefix(EXPIRING_TOKEN_PREFIX) {
+        (rest, true)
+    } else if let Some(rest) = token.strip_prefix(TOKEN_PREFIX) {
+        (rest, false)
+    } else {
+        return Err(SdkError::InvalidInput("not a tctok:v1 token".into()));
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 3 {
+        return Err(SdkError::InvalidInput("malformed tctok:v1 token".into()));
+    }
+    let key_version: u32 = parts[0]
+        .parse()
+        .map_err(|_| SdkError::InvalidInput("bad key_version in token".into()))?;
+    for segment in [&parts[1], &parts[2]] {
+        if segment.is_empty() || URL_SAFE_NO_PAD.decode(segment.as_bytes()).is_err() {
+            return Err(SdkError::InvalidInput(
+                "malformed segment in token".into(),
+            ));
+        }
+    }
+    Ok(TokenInfo {
+        key_version,
+        expiring,
+    })
+}
+
+fn expiry_payload(expires_at_unix: u64, value: &str) -> String {
+    format!("exp:{expires_at_unix}\n{value}")
+}
+
+fn check_expiry_payload(payload: &str, now_unix: u64) -> Result<&str> {
+    let (header, value) = payload
+        .split_once('\n')
+        .ok_or_else(|| SdkError::InvalidInput("malformed expiring token".into()))?;
+    let expires_at_unix: u64 = header
+        .strip_prefix("exp:")
+        .and_then(|digits| digits.parse().ok())
+        .ok_or_else(|| SdkError::InvalidInput("malformed expiring token".into()))?;
+    if now_unix > expires_at_unix {
+        return Err(SdkError::InvalidInput("token has expired".into()));
+    }
+    Ok(value)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Request for `Client::transform_json`.
@@ -908,8 +984,30 @@ impl Client {
         envelope_to_token(&self.encrypt_local(namespace, key, value.as_bytes(), aad).await?)
     }
 
-    /// Reverse `tokenize`. Callers must gate this with the same vault
-    /// policy discipline as decrypt; tokens are not anonymous.
+    /// Tokenize with an authenticated expiry. The expiry instant
+    /// (Unix seconds) lives inside the encrypted payload, so it
+    /// cannot be extended by tampering with the token text.
+    /// `detokenize` rejects the token after that instant.
+    pub async fn tokenize_with_expiry(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &str,
+        aad: &[u8],
+        expires_at_unix: u64,
+    ) -> Result<String> {
+        let payload = expiry_payload(expires_at_unix, value);
+        envelope_to_expiring_token(
+            &self
+                .encrypt_local(namespace, key, payload.as_bytes(), aad)
+                .await?,
+        )
+    }
+
+    /// Reverse `tokenize` or `tokenize_with_expiry`. Expiring
+    /// (`tctokexp:v1:`) tokens are rejected after their authenticated
+    /// expiry. Callers must gate this with the same vault policy
+    /// discipline as decrypt; tokens are not anonymous.
     pub async fn detokenize(
         &self,
         namespace: &str,
@@ -917,11 +1015,17 @@ impl Client {
         token: &str,
         aad: &[u8],
     ) -> Result<String> {
+        let info = parse_token(token)?;
         let envelope = token_to_envelope(token)?;
         let plaintext = self.decrypt_local(namespace, key, &envelope, aad).await?;
-        String::from_utf8(plaintext).map_err(|_| {
+        let text = String::from_utf8(plaintext).map_err(|_| {
             SdkError::InvalidInput("detokenized value is not valid UTF-8".into())
-        })
+        })?;
+        if info.expiring {
+            Ok(check_expiry_payload(&text, now_unix_secs())?.to_string())
+        } else {
+            Ok(text)
+        }
     }
 
     /// Fetch (or reuse) a data key for local envelope encryption.
@@ -1454,6 +1558,64 @@ mod tests {
         assert!(token_to_envelope("tcsdk:v1:x").is_err());
         assert!(TransformMethod::Tokenize.reversible());
         assert!(TransformOutput::Token(token).reversible());
+    }
+
+    #[test]
+    fn token_parse_and_expiry_payload() {
+        let info = parse_token("tctok:v1:1:dGVzdA:c2VhbGVk").unwrap();
+        assert_eq!(info, TokenInfo { key_version: 1, expiring: false });
+        let info = parse_token("tctokexp:v1:7:dGVzdA:c2VhbGVk").unwrap();
+        assert_eq!(info, TokenInfo { key_version: 7, expiring: true });
+        for bad in [
+            "tcsdk:v1:1:dGVzdA:c2VhbGVk",
+            "tctok:v1:only-one",
+            "tctok:v1:x:dGVzdA:c2VhbGVk",
+            "tctok:v1:1::c2VhbGVk",
+            "tctok:v1:1:dGVzdA:not base64!!",
+        ] {
+            assert!(parse_token(bad).is_err(), "must reject: {bad}");
+        }
+
+        let payload = expiry_payload(2_000_000_000, "line1\nline2");
+        assert_eq!(check_expiry_payload(&payload, 1_999_999_999).unwrap(), "line1\nline2");
+        let err = check_expiry_payload(&payload, 2_000_000_001).unwrap_err();
+        assert!(err.to_string().contains("expired"), "got: {err}");
+        assert!(check_expiry_payload("no-header", 0).is_err());
+        assert!(check_expiry_payload("exp:abc\nvalue", 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn expiring_token_round_trip_via_cached_dek() {
+        let client = Client::new(ClientConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            ..ClientConfig::default()
+        })
+        .unwrap();
+        client.cache.lock().unwrap().put(
+            cache_id("ns", "k", b"ctx"),
+            CachedDek {
+                plaintext: Zeroizing::new([7u8; 32]),
+                wrapped: "tc:v1:fake".into(),
+                key_version: 3,
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let token = client
+            .tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx", 4_102_444_800)
+            .await
+            .unwrap();
+        assert!(token.starts_with(EXPIRING_TOKEN_PREFIX));
+        assert_eq!(parse_token(&token).unwrap().key_version, 3);
+        assert_eq!(
+            client.detokenize("ns", "k", &token, b"ctx").await.unwrap(),
+            "4111111111111111"
+        );
+        let expired = client
+            .tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx", 1)
+            .await
+            .unwrap();
+        let err = client.detokenize("ns", "k", &expired, b"ctx").await.unwrap_err();
+        assert!(err.to_string().contains("expired"), "got: {err}");
     }
 
     #[test]

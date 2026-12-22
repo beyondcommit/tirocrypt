@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, envelopeToToken, maskLast, openLocal, pseudonymize, redact, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, envelopeToToken, expiryPayload, maskLast, openLocal, parseToken, pseudonymize, redact, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -224,6 +224,31 @@ test("tokenize/detokenize round-trip via cached DEK", async () => {
   assert.equal(out.type, "token");
   assert.equal(out.reversible, true);
   await assert.rejects(() => c.detokenize("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk", aad), /tctok:v1/);
+});
+
+test("parse token and expiring round-trip via cached DEK", async () => {
+  assert.deepEqual(parseToken("tctok:v1:1:dGVzdA:c2VhbGVk"), { keyVersion: 1, expiring: false });
+  assert.deepEqual(parseToken("tctokexp:v1:7:dGVzdA:c2VhbGVk"), { keyVersion: 7, expiring: true });
+  for (const bad of [
+    "tcsdk:v1:1:dGVzdA:c2VhbGVk", "tctok:v1:only-one", "tctok:v1:x:dGVzdA:c2VhbGVk",
+    "tctok:v1:1::c2VhbGVk", "tctok:v1:1:dGVzdA:not base64!!",
+  ]) {
+    assert.throws(() => parseToken(bad));
+  }
+  assert.equal(checkExpiryPayload(expiryPayload(2_000_000_000, "line1\nline2"), 1_999_999_999), "line1\nline2");
+  assert.throws(() => checkExpiryPayload(expiryPayload(2_000_000_000, "v"), 2_000_000_001), /expired/);
+
+  const c = new Client({ baseUrl: "http://127.0.0.1:1" });
+  const aad = new TextEncoder().encode("ctx");
+  c._cachePutForTest(Client._cacheId("ns", "k", aad), {
+    plaintext: new Uint8Array(32).fill(7), wrapped: "tc:v1:fake", keyVersion: 3, expiresAt: Date.now() + 60_000,
+  });
+  const token = await c.tokenizeWithExpiry("ns", "k", "4111111111111111", aad, 4_102_444_800);
+  assert.ok(token.startsWith(EXPIRING_TOKEN_PREFIX));
+  assert.equal(parseToken(token).keyVersion, 3);
+  assert.equal(await c.detokenize("ns", "k", token, aad), "4111111111111111");
+  const expired = await c.tokenizeWithExpiry("ns", "k", "4111111111111111", aad, 1);
+  await assert.rejects(() => c.detokenize("ns", "k", expired, aad), /expired/);
 });
 
 test("cache expiry and eviction", () => {
