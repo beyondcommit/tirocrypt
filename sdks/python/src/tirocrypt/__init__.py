@@ -175,6 +175,33 @@ class Client:
             return TransformOutput(method.kind, pseudonymize(pseudonym_key, method.context, text))
         raise ValueError(f"unknown transform kind {method.kind!r}")
 
+    def transform_json(self, document: dict, path: str, ns: str, key: str, aad: bytes = b"",
+                       method: TransformMethod | None = None,
+                       pseudonym_key: bytes | None = None) -> TransformOutput:
+        segments = path.split(".")
+        if not 1 <= len(segments) <= 16:
+            raise ValueError("JSON selector must contain 1 to 16 segments")
+        for segment in segments:
+            if (not segment or any(ch in segment for ch in "*[]$")
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in segment)):
+                raise ValueError(f"unsafe JSON selector segment {segment!r}")
+        current = document
+        for segment in segments[:-1]:
+            if not isinstance(current, dict) or segment not in current:
+                raise ValueError(f"JSON selector segment {segment!r} does not select an object field")
+            current = current[segment]
+        if not isinstance(current, dict):
+            raise ValueError("JSON selector does not select an object field")
+        leaf = segments[-1]
+        if leaf not in current:
+            raise ValueError(f"JSON selector field {leaf!r} not found")
+        plaintext = current[leaf]
+        if not isinstance(plaintext, str):
+            raise ValueError(f"JSON selector field {leaf!r} is not a string")
+        output = self.transform(ns, key, plaintext.encode(), aad, method, pseudonym_key)
+        current[leaf] = output.value
+        return output
+
     def _cache_get(self, cid: str) -> _CachedDek | None:
         e = self._cache.get(cid)
         if e is None:

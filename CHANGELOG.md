@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Mirrored structured JSON selected-field protection across the Go, TypeScript, and Python SDKs.
+
 - Added Rust SDK structured JSON selected-field protection with safe dotted selectors.
 
 - Mirrored the unified transform interface across the Go, TypeScript, and Python SDKs.

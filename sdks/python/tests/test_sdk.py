@@ -57,6 +57,24 @@ class EnvelopeTests(unittest.TestCase):
             c.transform("ns", "k", b"a@example.com",
                         method=TransformMethod(TransformKind.PSEUDONYMIZE, context="customer.email"))
 
+    def test_transform_json_protects_field_and_rejects_unsafe_selectors(self):
+        c = Client(base_url="http://127.0.0.1:1")
+        document = {"customer": {"contact": {"email": "a@example.com", "name": "Ada"}}, "amount": 42}
+        output = c.transform_json(
+            document, "customer.contact.email", "ns", "k",
+            method=TransformMethod(TransformKind.PSEUDONYMIZE, context="customer.email"),
+            pseudonym_key=bytes([3]) * 32,
+        )
+        self.assertEqual(document["customer"]["contact"]["email"],
+                         "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU")
+        self.assertEqual(document["customer"]["contact"]["name"], "Ada")
+        self.assertEqual(output.value, document["customer"]["contact"]["email"])
+        for path in ["customer.*.email", "customer..email", "customer.contact[0]",
+                     "customer.missing.email", "amount", ""]:
+            with self.assertRaises((ValueError, UnicodeDecodeError)):
+                c.transform_json(document, path, "ns", "k",
+                                 method=TransformMethod(TransformKind.REDACT))
+
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)
         mk = lambda b, w, ttl: _CachedDek(bytearray([b]) * 32, w, 1, time.time() + ttl)

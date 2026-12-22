@@ -163,6 +163,34 @@ export class Client {
     }
   }
 
+  async transformJson(document: Record<string, unknown>, path: string, ns: string, key: string, aad: Uint8Array, method: TransformMethod, pseudonymKey?: Uint8Array): Promise<TransformOutput> {
+    const segments = path.split(".");
+    if (segments.length < 1 || segments.length > 16) throw new Error("JSON selector must contain 1 to 16 segments");
+    for (const segment of segments) {
+      if (!segment || /[*[\]$]/.test(segment) || /[\u0000-\u001f\u007f]/.test(segment)) {
+        throw new Error(`unsafe JSON selector segment '${segment}'`);
+      }
+    }
+    let current: unknown = document;
+    for (const segment of segments.slice(0, -1)) {
+      if (!current || typeof current !== "object" || Array.isArray(current) || !(segment in current)) {
+        throw new Error(`JSON selector segment '${segment}' does not select an object field`);
+      }
+      current = (current as Record<string, unknown>)[segment];
+    }
+    if (!current || typeof current !== "object" || Array.isArray(current)) {
+      throw new Error("JSON selector does not select an object field");
+    }
+    const leaf = segments[segments.length - 1];
+    const parent = current as Record<string, unknown>;
+    if (!(leaf in parent)) throw new Error(`JSON selector field '${leaf}' not found`);
+    const plaintext = parent[leaf];
+    if (typeof plaintext !== "string") throw new Error(`JSON selector field '${leaf}' is not a string`);
+    const output = await this.transform(ns, key, new TextEncoder().encode(plaintext), aad, method, pseudonymKey);
+    parent[leaf] = output.value;
+    return output;
+  }
+
   private cacheGet(id: string): CachedDek | undefined {
     const e = this.cache.get(id);
     if (!e) return undefined;

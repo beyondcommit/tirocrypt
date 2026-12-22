@@ -89,6 +89,28 @@ func TestTransformLocalMethodsAndReversibility(t *testing.T) {
 	}
 }
 
+func TestTransformJSONProtectsFieldAndRejectsUnsafeSelectors(t *testing.T) {
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	doc := map[string]any{"customer": map[string]any{"contact": map[string]any{"email": "a@example.com", "name": "Ada"}}, "amount": 42}
+	out, err := c.TransformJSON("ns", "k", doc, "customer.contact.email", nil, TransformMethod{Kind: TransformPseudonymize, Context: "customer.email"}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contact := doc["customer"].(map[string]any)["contact"].(map[string]any)
+	if contact["email"] != "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU" || out.Value != contact["email"] {
+		t.Fatalf("doc=%v out=%+v", doc, out)
+	}
+	for _, path := range []string{"customer.*.email", "customer..email", "customer.contact[0]", "customer.missing.email", "amount", ""} {
+		if _, err := c.TransformJSON("ns", "k", doc, path, nil, TransformMethod{Kind: TransformRedact}, nil); err == nil {
+			t.Fatalf("selector %q must fail", path)
+		}
+	}
+}
+
 func TestCacheExpiryAndEviction(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1", DEKCacheMaxItems: 1})
 	c.cachePut("a", cachedDEK{plaintext: make([]byte, 32), wrapped: "w-a", expiresAt: time.Now().Add(time.Minute)})

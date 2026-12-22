@@ -242,7 +242,7 @@ flowchart TD
 - [ ] TOK-001: Random vaulted tokenization using an approved CSPRNG, unique token constraints, authenticated encrypted mappings and separate access controls.
 - [ ] TOK-002: Consistent versus random token policies, collision handling, token versioning, expiry, controlled detokenization and tenant isolation.
 - [ ] TOK-003: Explicit stateful storage boundary with secure backup/restore, deletion semantics and retention, never stored plaintext mappings.
-- [ ] TRN-004 (partial — Rust SDK protects one selected JSON string field with dotted object selectors and rejects wildcard/index/empty/control selectors; JSON Schema validation and other SDKs do not): Structured JSON transformation and selected field protection with schema/path validation; deny ambiguous or unsafe selectors.
+- [ ] TRN-004 (partial — Rust, Go, TypeScript, and Python SDKs protect one selected JSON string field with dotted object selectors and reject wildcard/index/empty/control selectors; JSON Schema validation does not): Structured JSON transformation and selected field protection with schema/path validation; deny ambiguous or unsafe selectors.
 - [ ] TRN-005: Synthetic data integration for non-production environments; no use of real customer inputs by agents.
 
 **Gate:** Tokenization IP disposition, authorization and collision tests, retention policy, restore and referential-integrity tests, correct method-selection documentation. HMAC over low-entropy values is not anonymous and an authorized query or hashing oracle can undermine confidentiality; limit lookup access and scope keys. Do not present encryption, keyed hashing or pseudonymization as automatic anonymization.

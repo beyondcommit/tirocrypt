@@ -45,6 +45,22 @@ test("transform local methods and reversibility", async () => {
   );
 });
 
+test("transformJson protects selected field and rejects unsafe selectors", async () => {
+  const c = new Client({ baseUrl: "http://127.0.0.1:1" });
+  const document: Record<string, unknown> = {
+    customer: { contact: { email: "a@example.com", name: "Ada" } },
+    amount: 42,
+  };
+  const output = await c.transformJson(document, "customer.contact.email", "ns", "k", new Uint8Array(), { type: "pseudonymize", context: "customer.email" }, new Uint8Array(32).fill(3));
+  const customer = document.customer as { contact: { email: string; name: string } };
+  assert.equal(customer.contact.email, "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU");
+  assert.equal(customer.contact.name, "Ada");
+  assert.equal(output.value, customer.contact.email);
+  for (const path of ["customer.*.email", "customer..email", "customer.contact[0]", "customer.missing.email", "amount", ""]) {
+    await assert.rejects(() => c.transformJson(document, path, "ns", "k", new Uint8Array(), { type: "redact" }));
+  }
+});
+
 test("cache expiry and eviction", () => {
   const c = new Client({ baseUrl: "http://127.0.0.1:1", dekCacheMaxEntries: 1 });
   const mk = (b: number, w: string, ttl: number) => ({ plaintext: new Uint8Array(32).fill(b), wrapped: w, keyVersion: 1, expiresAt: Date.now() + ttl });

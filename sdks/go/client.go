@@ -210,6 +210,44 @@ func (c *Client) Transform(ns, key string, plaintext, aad []byte, method Transfo
 	}
 }
 
+// TransformJSON protects one selected string field in a JSON document.
+// The dotted selector traverses objects only and rejects wildcards,
+// indexes, empty segments, and control characters.
+func (c *Client) TransformJSON(ns, key string, document map[string]any, path string, aad []byte, method TransformMethod, pseudonymKey []byte) (TransformOutput, error) {
+	segments := strings.Split(path, ".")
+	if len(segments) == 0 || len(segments) > 16 {
+		return TransformOutput{}, fmt.Errorf("JSON selector must contain 1 to 16 segments")
+	}
+	for _, segment := range segments {
+		if segment == "" || strings.ContainsAny(segment, "*[]$") || strings.IndexFunc(segment, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return TransformOutput{}, fmt.Errorf("unsafe JSON selector segment %q", segment)
+		}
+	}
+	current := document
+	for _, segment := range segments[:len(segments)-1] {
+		next, ok := current[segment].(map[string]any)
+		if !ok {
+			return TransformOutput{}, fmt.Errorf("JSON selector segment %q does not select an object field", segment)
+		}
+		current = next
+	}
+	leaf := segments[len(segments)-1]
+	raw, ok := current[leaf]
+	if !ok {
+		return TransformOutput{}, fmt.Errorf("JSON selector field %q not found", leaf)
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return TransformOutput{}, fmt.Errorf("JSON selector field %q is not a string", leaf)
+	}
+	output, err := c.Transform(ns, key, []byte(text), aad, method, pseudonymKey)
+	if err != nil {
+		return TransformOutput{}, err
+	}
+	current[leaf] = output.Value
+	return output, nil
+}
+
 // Encrypt performs a remote encrypt; ciphertext is the opaque tc:v1: text.
 func (c *Client) Encrypt(ns, key string, plaintext, aad []byte) (string, uint32, error) {
 	var out struct {
