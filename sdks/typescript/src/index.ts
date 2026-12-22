@@ -152,6 +152,48 @@ export function transformReversible(method: TransformMethod): boolean {
   return method.type === "encrypt";
 }
 
+/** Validate the supported JSON Schema subset; unsupported types fail closed. */
+export function validateJsonSchema(value: unknown, schema: unknown, path = "$"): void {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
+    throw new Error(`schema at ${path} must be an object`);
+  }
+  const obj = schema as Record<string, unknown>;
+  if ("type" in obj) {
+    const kind = obj.type;
+    if (typeof kind !== "string") throw new Error(`schema type at ${path} must be a string`);
+    let matches: boolean;
+    switch (kind) {
+      case "object": matches = !!value && typeof value === "object" && !Array.isArray(value); break;
+      case "string": matches = typeof value === "string"; break;
+      case "number": matches = typeof value === "number"; break;
+      case "integer": matches = typeof value === "number" && Number.isInteger(value); break;
+      case "boolean": matches = typeof value === "boolean"; break;
+      case "array": matches = Array.isArray(value); break;
+      case "null": matches = value === null; break;
+      default: throw new Error(`unsupported JSON Schema type '${kind}' at ${path}`);
+    }
+    if (!matches) throw new Error(`value at ${path} does not match schema type '${kind}'`);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const record = value as Record<string, unknown>;
+  if ("required" in obj) {
+    if (!Array.isArray(obj.required)) throw new Error(`schema required at ${path} must be an array`);
+    for (const name of obj.required) {
+      if (typeof name !== "string") throw new Error(`schema required entry at ${path} must be a string`);
+      if (!(name in record)) throw new Error(`value at ${path} is missing required property '${name}'`);
+    }
+  }
+  if ("properties" in obj) {
+    const props = obj.properties;
+    if (!props || typeof props !== "object" || Array.isArray(props)) {
+      throw new Error(`schema properties at ${path} must be an object`);
+    }
+    for (const [name, subSchema] of Object.entries(props as Record<string, unknown>)) {
+      if (name in record) validateJsonSchema(record[name], subSchema, `${path}.${name}`);
+    }
+  }
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;
@@ -242,6 +284,11 @@ export class Client {
     const output = await this.transform(ns, key, new TextEncoder().encode(plaintext), aad, method, pseudonymKey);
     parent[leaf] = output.value;
     return output;
+  }
+
+  async transformJsonWithSchema(document: Record<string, unknown>, schema: Record<string, unknown>, path: string, ns: string, key: string, aad: Uint8Array, method: TransformMethod, pseudonymKey?: Uint8Array): Promise<TransformOutput> {
+    validateJsonSchema(document, schema);
+    return this.transformJson(document, path, ns, key, aad, method, pseudonymKey);
   }
 
   private cacheGet(id: string): CachedDek | undefined {

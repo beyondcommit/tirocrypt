@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Mirrored JSON Schema subset validation across the Go, TypeScript, and Python SDKs.
+
 - Added Rust SDK JSON Schema subset validation before structured field transforms.
 
 - Mirrored the deterministic synthetic data generator across the Go, TypeScript, and Python SDKs.

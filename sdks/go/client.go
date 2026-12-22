@@ -210,6 +210,92 @@ func (c *Client) Transform(ns, key string, plaintext, aad []byte, method Transfo
 	}
 }
 
+// ValidateJSONSchema validates the supported subset: type, required,
+// and nested properties. Unsupported types fail closed.
+func ValidateJSONSchema(value any, schema any, path string) error {
+	obj, ok := schema.(map[string]any)
+	if !ok {
+		return fmt.Errorf("schema at %s must be an object", path)
+	}
+	if rawType, present := obj["type"]; present {
+		kind, ok := rawType.(string)
+		if !ok {
+			return fmt.Errorf("schema type at %s must be a string", path)
+		}
+		var matches bool
+		switch kind {
+		case "object":
+			_, matches = value.(map[string]any)
+		case "string":
+			_, matches = value.(string)
+		case "number":
+			switch value.(type) {
+			case float64, float32, int, int64, uint64:
+				matches = true
+			}
+		case "integer":
+			switch v := value.(type) {
+			case int, int64, uint64:
+				matches = true
+			case float64:
+				matches = v == float64(int64(v))
+			}
+		case "boolean":
+			_, matches = value.(bool)
+		case "array":
+			_, matches = value.([]any)
+		case "null":
+			matches = value == nil
+		default:
+			return fmt.Errorf("unsupported JSON Schema type %q at %s", kind, path)
+		}
+		if !matches {
+			return fmt.Errorf("value at %s does not match schema type %q", path, kind)
+		}
+	}
+	object, isObject := value.(map[string]any)
+	if !isObject {
+		return nil
+	}
+	if rawRequired, present := obj["required"]; present {
+		required, ok := rawRequired.([]any)
+		if !ok {
+			return fmt.Errorf("schema required at %s must be an array", path)
+		}
+		for _, rawName := range required {
+			name, ok := rawName.(string)
+			if !ok {
+				return fmt.Errorf("schema required entry at %s must be a string", path)
+			}
+			if _, exists := object[name]; !exists {
+				return fmt.Errorf("value at %s is missing required property %q", path, name)
+			}
+		}
+	}
+	if rawProps, present := obj["properties"]; present {
+		props, ok := rawProps.(map[string]any)
+		if !ok {
+			return fmt.Errorf("schema properties at %s must be an object", path)
+		}
+		for name, subSchema := range props {
+			if subValue, exists := object[name]; exists {
+				if err := ValidateJSONSchema(subValue, subSchema, path+"."+name); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// TransformJSONWithSchema validates the document, then protects the field.
+func (c *Client) TransformJSONWithSchema(ns, key string, document map[string]any, schema map[string]any, path string, aad []byte, method TransformMethod, pseudonymKey []byte) (TransformOutput, error) {
+	if err := ValidateJSONSchema(document, schema, "$"); err != nil {
+		return TransformOutput{}, err
+	}
+	return c.TransformJSON(ns, key, document, path, aad, method, pseudonymKey)
+}
+
 // TransformJSON protects one selected string field in a JSON document.
 // The dotted selector traverses objects only and rejects wildcards,
 // indexes, empty segments, and control characters.

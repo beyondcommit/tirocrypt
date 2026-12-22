@@ -70,6 +70,33 @@ test("synthetic data shared record", () => {
   });
 });
 
+test("transformJsonWithSchema validates before transform", async () => {
+  const c = new Client({ baseUrl: "http://127.0.0.1:1" });
+  const schema = {
+    type: "object",
+    required: ["customer"],
+    properties: {
+      customer: {
+        type: "object",
+        required: ["email"],
+        properties: { email: { type: "string" } },
+      },
+      amount: { type: "integer" },
+    },
+  } as Record<string, unknown>;
+  const document: Record<string, unknown> = { customer: { email: "a@example.com" }, amount: 42 };
+  await c.transformJsonWithSchema(document, schema, "customer.email", "ns", "k", new Uint8Array(), { type: "redact" });
+  assert.equal((document.customer as { email: string }).email, "***");
+  await assert.rejects(
+    () => c.transformJsonWithSchema({ customer: {}, amount: 42 }, schema, "customer.email", "ns", "k", new Uint8Array(), { type: "redact" }),
+    /missing required/,
+  );
+  await assert.rejects(
+    () => c.transformJsonWithSchema(document, { type: "date-time" }, "customer.email", "ns", "k", new Uint8Array(), { type: "redact" }),
+    /unsupported/,
+  );
+});
+
 test("cache expiry and eviction", () => {
   const c = new Client({ baseUrl: "http://127.0.0.1:1", dekCacheMaxEntries: 1 });
   const mk = (b: number, w: string, ttl: number) => ({ plaintext: new Uint8Array(32).fill(b), wrapped: w, keyVersion: 1, expiresAt: Date.now() + ttl });

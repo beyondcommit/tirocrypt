@@ -83,6 +83,33 @@ class EnvelopeTests(unittest.TestCase):
             "token": "851f977347ed6db7aa47e31c02e78edc",
         })
 
+    def test_transform_json_with_schema_validates_first(self):
+        c = Client(base_url="http://127.0.0.1:1")
+        schema = {
+            "type": "object",
+            "required": ["customer"],
+            "properties": {
+                "customer": {
+                    "type": "object",
+                    "required": ["email"],
+                    "properties": {"email": {"type": "string"}},
+                },
+                "amount": {"type": "integer"},
+            },
+        }
+        document = {"customer": {"email": "a@example.com"}, "amount": 42}
+        c.transform_json_with_schema(document, schema, "customer.email", "ns", "k",
+                                     method=TransformMethod(TransformKind.REDACT))
+        self.assertEqual(document["customer"]["email"], "***")
+        with self.assertRaisesRegex(ValueError, "missing required"):
+            c.transform_json_with_schema({"customer": {}, "amount": 42}, schema,
+                                         "customer.email", "ns", "k",
+                                         method=TransformMethod(TransformKind.REDACT))
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            c.transform_json_with_schema(document, {"type": "date-time"},
+                                         "customer.email", "ns", "k",
+                                         method=TransformMethod(TransformKind.REDACT))
+
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)
         mk = lambda b, w, ttl: _CachedDek(bytearray([b]) * 32, w, 1, time.time() + ttl)

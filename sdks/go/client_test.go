@@ -126,6 +126,38 @@ func TestSyntheticDataSharedRecord(t *testing.T) {
 	}
 }
 
+func TestTransformJSONWithSchemaValidatesFirst(t *testing.T) {
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	schema := map[string]any{
+		"type":     "object",
+		"required": []any{"customer"},
+		"properties": map[string]any{
+			"customer": map[string]any{
+				"type":     "object",
+				"required": []any{"email"},
+				"properties": map[string]any{
+					"email": map[string]any{"type": "string"},
+				},
+			},
+			"amount": map[string]any{"type": "integer"},
+		},
+	}
+	doc := map[string]any{"customer": map[string]any{"email": "a@example.com"}, "amount": 42}
+	if _, err := c.TransformJSONWithSchema("ns", "k", doc, schema, "customer.email", nil, TransformMethod{Kind: TransformRedact}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if doc["customer"].(map[string]any)["email"] != "***" {
+		t.Fatalf("doc=%v", doc)
+	}
+	bad := map[string]any{"customer": map[string]any{}, "amount": 42}
+	if _, err := c.TransformJSONWithSchema("ns", "k", bad, schema, "customer.email", nil, TransformMethod{Kind: TransformRedact}, nil); err == nil {
+		t.Fatal("missing required must fail")
+	}
+	if _, err := c.TransformJSONWithSchema("ns", "k", doc, map[string]any{"type": "date-time"}, "customer.email", nil, TransformMethod{Kind: TransformRedact}, nil); err == nil {
+		t.Fatal("unsupported type must fail")
+	}
+}
+
 func TestCacheExpiryAndEviction(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1", DEKCacheMaxItems: 1})
 	c.cachePut("a", cachedDEK{plaintext: make([]byte, 32), wrapped: "w-a", expiresAt: time.Now().Add(time.Minute)})

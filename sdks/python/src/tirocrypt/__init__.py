@@ -116,6 +116,46 @@ class SyntheticData:
                 "card": self.test_card(), "token": self.token()}
 
 
+def validate_json_schema(value, schema, path: str = "$") -> None:
+    """Validate the supported JSON Schema subset; unsupported types fail closed."""
+    if not isinstance(schema, dict):
+        raise ValueError(f"schema at {path} must be an object")
+    if "type" in schema:
+        kind = schema["type"]
+        if not isinstance(kind, str):
+            raise ValueError(f"schema type at {path} must be a string")
+        matches = {
+            "object": isinstance(value, dict),
+            "string": isinstance(value, str),
+            "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+            "integer": isinstance(value, int) and not isinstance(value, bool),
+            "boolean": isinstance(value, bool),
+            "array": isinstance(value, list),
+            "null": value is None,
+        }
+        if kind not in matches:
+            raise ValueError(f"unsupported JSON Schema type {kind!r} at {path}")
+        if not matches[kind]:
+            raise ValueError(f"value at {path} does not match schema type {kind!r}")
+    if isinstance(value, dict):
+        required = schema.get("required")
+        if required is not None:
+            if not isinstance(required, list):
+                raise ValueError(f"schema required at {path} must be an array")
+            for name in required:
+                if not isinstance(name, str):
+                    raise ValueError(f"schema required entry at {path} must be a string")
+                if name not in value:
+                    raise ValueError(f"value at {path} is missing required property {name!r}")
+        properties = schema.get("properties")
+        if properties is not None:
+            if not isinstance(properties, dict):
+                raise ValueError(f"schema properties at {path} must be an object")
+            for name, sub_schema in properties.items():
+                if name in value:
+                    validate_json_schema(value[name], sub_schema, f"{path}.{name}")
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"
@@ -242,6 +282,13 @@ class Client:
         output = self.transform(ns, key, plaintext.encode(), aad, method, pseudonym_key)
         current[leaf] = output.value
         return output
+
+    def transform_json_with_schema(self, document: dict, schema: dict, path: str, ns: str,
+                                   key: str, aad: bytes = b"",
+                                   method: TransformMethod | None = None,
+                                   pseudonym_key: bytes | None = None) -> TransformOutput:
+        validate_json_schema(document, schema)
+        return self.transform_json(document, path, ns, key, aad, method, pseudonym_key)
 
     def _cache_get(self, cid: str) -> _CachedDek | None:
         e = self._cache.get(cid)
