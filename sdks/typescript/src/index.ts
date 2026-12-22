@@ -770,6 +770,15 @@ function scanDigitRuns(chars: ScanChar[]): PiiFinding[] {
 /** Scan free text. Dry-run only: findings never include matched values
  * and nothing is transformed. Defaults to every recognizer. */
 export function scanText(text: string, kinds: PiiKind[] = ALL_PII_KINDS): PiiFinding[] {
+  return scanTextKinds(text, kinds);
+}
+
+/** Scan free text with a configured subset of recognizers. Dry-run only:
+ * findings never include matched values and nothing is transformed.
+ * Findings are restricted to the given kinds; an empty `kinds` array
+ * returns no findings. Use this subset configuration when only some
+ * recognizers are relevant, instead of scanning with the full set. */
+export function scanTextKinds(text: string, kinds: PiiKind[]): PiiFinding[] {
   const chars = scanChars(text);
   const out: PiiFinding[] = [];
   if (kinds.includes("email")) scanEmails(chars, out);
@@ -782,6 +791,15 @@ export function scanText(text: string, kinds: PiiKind[] = ALL_PII_KINDS): PiiFin
 /** Inventory PII-bearing string fields in a JSON document. The document
  * is never modified. Defaults to every recognizer. */
 export function scanJson(value: unknown, kinds: PiiKind[] = ALL_PII_KINDS): PiiFieldFinding[] {
+  return scanJsonKinds(value, kinds);
+}
+
+/** Inventory PII-bearing string fields in a JSON document with a
+ * configured subset of recognizers. The document is never modified.
+ * Findings are restricted to the given kinds; an empty `kinds` array
+ * returns no findings. Use this subset configuration when only some
+ * recognizers are relevant, instead of scanning with the full set. */
+export function scanJsonKinds(value: unknown, kinds: PiiKind[]): PiiFieldFinding[] {
   const out: PiiFieldFinding[] = [];
   const walk = (node: unknown, path: string): void => {
     if (Array.isArray(node)) {
@@ -791,7 +809,7 @@ export function scanJson(value: unknown, kinds: PiiKind[] = ALL_PII_KINDS): PiiF
         walk(sub, path ? `${path}.${key}` : key);
       }
     } else if (typeof node === "string") {
-      for (const f of scanText(node, kinds)) out.push({ path, ...f });
+      for (const f of scanTextKinds(node, kinds)) out.push({ path, ...f });
     }
   };
   walk(value, "");

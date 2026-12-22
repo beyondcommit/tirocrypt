@@ -1141,6 +1141,19 @@ func ScanTextKinds(text string, kinds []PiiKind) []PiiFinding {
 // Object keys are traversed in sorted order for determinism; the
 // document is never modified.
 func ScanJSON(value any, kinds []PiiKind) []PiiFieldFinding {
+	return scanJSON(value, kinds)
+}
+
+// ScanJSONKinds is a recognizer-subset scan of a JSON document: it
+// returns the same findings and paths as ScanJSON restricted to the
+// given kinds. An empty kinds slice produces no findings. Object keys
+// are traversed in sorted order for determinism; the document is never
+// modified.
+func ScanJSONKinds(document any, kinds []PiiKind) []PiiFieldFinding {
+	return scanJSON(document, kinds)
+}
+
+func scanJSON(value any, kinds []PiiKind) []PiiFieldFinding {
 	var out []PiiFieldFinding
 	var walk func(v any, path string)
 	walk = func(v any, path string) {

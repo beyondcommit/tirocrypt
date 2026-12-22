@@ -725,23 +725,31 @@ def _scan_digit_runs(chars: list[tuple[str, int]]) -> list[PiiFinding]:
     return out
 
 
-def scan_text(text: str, kinds=None) -> list[PiiFinding]:
-    """Scan free text. Dry-run only: findings never include matched
-    values and nothing is transformed. Defaults to every recognizer."""
-    kinds = _ALL_PII_KINDS if kinds is None else kinds
+def scan_text_kinds(text: str, kinds) -> list[PiiFinding]:
+    """Scan free text with a configured subset of recognizers.
+    Dry-run only: findings never include matched values and nothing
+    is transformed. An empty ``kinds`` returns no findings."""
+    selected = tuple(kinds)
     chars = _scan_chars(text)
     out = []
-    if PiiKind.EMAIL in kinds:
+    if PiiKind.EMAIL in selected:
         out.extend(_scan_emails(chars))
-    if any(k in kinds for k in (PiiKind.CREDIT_CARD, PiiKind.SSN, PiiKind.PHONE)):
-        out.extend(f for f in _scan_digit_runs(chars) if f.kind in kinds)
+    if any(k in selected for k in (PiiKind.CREDIT_CARD, PiiKind.SSN, PiiKind.PHONE)):
+        out.extend(f for f in _scan_digit_runs(chars) if f.kind in selected)
     return sorted(out, key=lambda f: (f.start, f.end))
 
 
-def scan_json(value, kinds=None) -> list[PiiFieldFinding]:
-    """Inventory PII-bearing string fields in a JSON document. The
-    document is never modified. Defaults to every recognizer."""
-    kinds = _ALL_PII_KINDS if kinds is None else kinds
+def scan_text(text: str, kinds=None) -> list[PiiFinding]:
+    """Scan free text. Dry-run only: findings never include matched
+    values and nothing is transformed. Defaults to every recognizer."""
+    return scan_text_kinds(text, _ALL_PII_KINDS if kinds is None else kinds)
+
+
+def scan_json_kinds(value, kinds) -> list[PiiFieldFinding]:
+    """Inventory PII-bearing string fields in a JSON document with a
+    configured recognizer subset. The document is never modified.
+    An empty ``kinds`` returns no findings."""
+    selected = tuple(kinds)
     out = []
 
     def walk(node, path):
@@ -752,11 +760,17 @@ def scan_json(value, kinds=None) -> list[PiiFieldFinding]:
             for index, sub in enumerate(node):
                 walk(sub, f"{path}[{index}]")
         elif isinstance(node, str):
-            for f in scan_text(node, kinds):
+            for f in scan_text_kinds(node, selected):
                 out.append(PiiFieldFinding(path, f.kind, f.start, f.end, f.confidence))
 
     walk(value, "")
     return out
+
+
+def scan_json(value, kinds=None) -> list[PiiFieldFinding]:
+    """Inventory PII-bearing string fields in a JSON document. The
+    document is never modified. Defaults to every recognizer."""
+    return scan_json_kinds(value, _ALL_PII_KINDS if kinds is None else kinds)
 
 
 class ReviewDecision(Enum):

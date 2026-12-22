@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Closed an SDK parity gap: recognizer-subset scans (`scan_json_kinds`, plus public `ScanJSONKinds`) now exist in the Go, TypeScript, and Python SDKs as they already did in Rust, with shared conformance vectors covering them.
+
 - Added a shared cross-SDK conformance suite (`sdks/conformance/fixtures.json`) asserted by the Rust, Go, TypeScript, and Python SDK test suites.
 
 - Documented vendor exit (`docs/vendor-exit.md`): compatibility limits and the authorized decrypt/re-encrypt procedure for leaving TiroCrypt or entering from Vault/OpenBao Transit.

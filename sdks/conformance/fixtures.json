@@ -34,6 +34,28 @@
     { "text": "call (212) 555-0147 today", "kinds": ["phone"] },
     { "text": "meeting on 2026-01-15 at noon", "kinds": [] }
   ],
+  "scan_kinds": [
+    {
+      "text": "mail ada@example.com card 4111 1111 1111 1111",
+      "kinds": ["email"],
+      "expected_kinds": ["email"]
+    },
+    {
+      "text": "mail ada@example.com card 4111 1111 1111 1111",
+      "kinds": ["credit_card"],
+      "expected_kinds": ["credit_card"]
+    },
+    {
+      "text": "mail ada@example.com",
+      "kinds": [],
+      "expected_kinds": []
+    },
+    {
+      "document": { "contact": "ada@example.com", "payment": "4111 1111 1111 1111" },
+      "kinds": ["credit_card"],
+      "expected_paths": ["payment"]
+    }
+  ],
   "classify_field_name": [
     { "name": "email_address", "kind": "email" },
     { "name": "customerEmail", "kind": "email" },

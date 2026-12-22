@@ -2,8 +2,8 @@
 //! in `sdks/conformance/fixtures.json` through the public Rust SDK
 //! API. The Go, TypeScript, and Python suites assert the same file.
 use vault_sdk::{
-    blind_index, classify_field_name, mask_last, parse_token, pseudonymize, scan_text,
-    validate_json_schema, PiiKind, SyntheticData,
+    blind_index, classify_field_name, mask_last, parse_token, pseudonymize, scan_json_kinds,
+    scan_text, scan_text_kinds, validate_json_schema, PiiKind, SyntheticData,
 };
 
 fn load_fixtures() -> serde_json::Value {
@@ -80,6 +80,38 @@ fn conformance_fixtures() {
             .map(|k| k.as_str().unwrap())
             .collect();
         assert_eq!(detected, expected, "text: {}", case["text"]);
+    }
+
+    for case in fixtures["scan_kinds"].as_array().unwrap() {
+        let kinds: Vec<PiiKind> = case["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| kind_from_str(k.as_str().unwrap()))
+            .collect();
+        if let Some(text) = case["text"].as_str() {
+            let detected: Vec<&str> = scan_text_kinds(text, &kinds)
+                .iter()
+                .map(|f| f.kind.as_str())
+                .collect();
+            let expected: Vec<&str> = case["expected_kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k.as_str().unwrap())
+                .collect();
+            assert_eq!(detected, expected, "text: {text}");
+        } else {
+            let findings = scan_json_kinds(&case["document"], &kinds);
+            let paths: Vec<&str> = findings.iter().map(|f| f.path.as_str()).collect();
+            let expected: Vec<&str> = case["expected_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_str().unwrap())
+                .collect();
+            assert_eq!(paths, expected, "case: {case}");
+        }
     }
 
     for case in fixtures["classify_field_name"].as_array().unwrap() {

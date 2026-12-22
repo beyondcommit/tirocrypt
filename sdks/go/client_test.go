@@ -1229,13 +1229,20 @@ func TestConformanceFixtures(t *testing.T) {
 		Text  string   `json:"text"`
 		Kinds []string `json:"kinds"`
 	}
+	type scanKindsCase struct {
+		Text          *string  `json:"text"`
+		Document      any      `json:"document"`
+		Kinds         []string `json:"kinds"`
+		ExpectedKinds []string `json:"expected_kinds"`
+		ExpectedPaths []string `json:"expected_paths"`
+	}
 	type classifyCase struct {
 		Name string  `json:"name"`
 		Kind *string `json:"kind"`
 	}
 	type schemaCase struct {
-		Value  any `json:"value"`
-		Schema any `json:"schema"`
+		Value  any  `json:"value"`
+		Schema any  `json:"schema"`
 		Valid  bool `json:"valid"`
 	}
 	type tokenCase struct {
@@ -1244,19 +1251,20 @@ func TestConformanceFixtures(t *testing.T) {
 		Expiring   bool   `json:"expiring"`
 	}
 	var fixtures struct {
-		KeyHex       string `json:"key_hex"`
-		Pseudonymize []pseudonymCase `json:"pseudonymize"`
-		BlindIndex   []pseudonymCase `json:"blind_index"`
-		MaskLast     []maskCase      `json:"mask_last"`
+		KeyHex          string          `json:"key_hex"`
+		Pseudonymize    []pseudonymCase `json:"pseudonymize"`
+		BlindIndex      []pseudonymCase `json:"blind_index"`
+		MaskLast        []maskCase      `json:"mask_last"`
 		SyntheticRecord struct {
 			Seed     uint64            `json:"seed"`
 			Expected map[string]string `json:"expected"`
 		} `json:"synthetic_record"`
-		ScanText          []scanCase     `json:"scan_text"`
-		ClassifyFieldName []classifyCase `json:"classify_field_name"`
-		ValidateSchema    []schemaCase   `json:"validate_schema"`
-		ParseToken        []tokenCase    `json:"parse_token"`
-		ParseTokenInvalid []string       `json:"parse_token_invalid"`
+		ScanText          []scanCase      `json:"scan_text"`
+		ScanKinds         []scanKindsCase `json:"scan_kinds"`
+		ClassifyFieldName []classifyCase  `json:"classify_field_name"`
+		ValidateSchema    []schemaCase    `json:"validate_schema"`
+		ParseToken        []tokenCase     `json:"parse_token"`
+		ParseTokenInvalid []string        `json:"parse_token_invalid"`
 	}
 
 	// Resolve fixtures relative to this source file (sdks/go/) so the
@@ -1350,6 +1358,46 @@ func TestConformanceFixtures(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("ScanText(%q): got kinds %v, want %v", c.Text, got, want)
+			}
+		}
+	})
+
+	t.Run("scan_kinds", func(t *testing.T) {
+		for _, c := range fixtures.ScanKinds {
+			kinds := make([]PiiKind, len(c.Kinds))
+			for i, k := range c.Kinds {
+				kinds[i] = PiiKind(k)
+			}
+			if c.Document != nil {
+				findings := ScanJSONKinds(c.Document, kinds)
+				got := make([]string, len(findings))
+				for i, f := range findings {
+					got[i] = f.Path
+				}
+				want := c.ExpectedPaths
+				if want == nil {
+					want = []string{}
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("ScanJSONKinds(%v, %v): got paths %v, want %v", c.Document, c.Kinds, got, want)
+				}
+				continue
+			}
+			if c.Text == nil {
+				t.Errorf("scan_kinds case has neither text nor document: %+v", c)
+				continue
+			}
+			findings := ScanTextKinds(*c.Text, kinds)
+			got := make([]string, len(findings))
+			for i, f := range findings {
+				got[i] = string(f.Kind)
+			}
+			want := c.ExpectedKinds
+			if want == nil {
+				want = []string{}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("ScanTextKinds(%q, %v): got kinds %v, want %v", *c.Text, c.Kinds, got, want)
 			}
 		}
 	})

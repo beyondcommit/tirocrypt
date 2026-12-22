@@ -1,7 +1,8 @@
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, dataLineage, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, dataLineage, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanJsonKinds, scanText, scanTextKinds, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import type { PiiKind } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -695,6 +696,10 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
     mask_last: { value: string; visible: number; expected: string }[];
     synthetic_record: { seed: number; expected: Record<string, string> };
     scan_text: { text: string; kinds: string[] }[];
+    scan_kinds: (
+      | { text: string; kinds: PiiKind[]; expected_kinds: PiiKind[] }
+      | { document: unknown; kinds: PiiKind[]; expected_paths: string[] }
+    )[];
     classify_field_name: { name: string; kind: string | null }[];
     validate_schema: { value: unknown; schema: unknown; valid: boolean }[];
     parse_token: { token: string; key_version: number; expiring: boolean }[];
@@ -715,6 +720,13 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
   assert.deepEqual(new SyntheticData(fixtures.synthetic_record.seed).record(), fixtures.synthetic_record.expected);
   for (const c of fixtures.scan_text) {
     assert.deepEqual(scanText(c.text).map((f) => f.kind), c.kinds, `scanText ${c.text}`);
+  }
+  for (const c of fixtures.scan_kinds) {
+    if ("text" in c) {
+      assert.deepEqual(scanTextKinds(c.text, c.kinds).map((f) => f.kind), c.expected_kinds, `scanTextKinds ${c.text}`);
+    } else {
+      assert.deepEqual(scanJsonKinds(c.document, c.kinds).map((f) => f.path), c.expected_paths, `scanJsonKinds ${JSON.stringify(c.document)}`);
+    }
   }
   for (const c of fixtures.classify_field_name) {
     assert.equal(classifyFieldName(c.name), c.kind, `classifyFieldName ${c.name}`);

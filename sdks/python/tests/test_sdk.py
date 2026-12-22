@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_json_kinds, scan_text, scan_text_kinds, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -739,6 +739,20 @@ class ConformanceTests(unittest.TestCase):
                     [self._kind_name(f.kind) for f in scan_text(case["text"])],
                     case["kinds"],
                 )
+
+    def test_conformance_scan_kinds(self):
+        for case in self.fixtures["scan_kinds"]:
+            with self.subTest(case=case):
+                if "text" in case:
+                    self.assertEqual(
+                        [self._kind_name(f.kind) for f in scan_text_kinds(case["text"], case["kinds"])],
+                        case["expected_kinds"],
+                    )
+                else:
+                    self.assertEqual(
+                        [f.path for f in scan_json_kinds(case["document"], case["kinds"])],
+                        case["expected_paths"],
+                    )
 
     def test_conformance_classify_field_name(self):
         for case in self.fixtures["classify_field_name"]:
