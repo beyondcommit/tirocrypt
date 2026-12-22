@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Rust SDK structured JSON selected-field protection with safe dotted selectors.
+
 - Mirrored the unified transform interface across the Go, TypeScript, and Python SDKs.
 
 - Added a unified Rust SDK transform interface with explicit reversible and irreversible output types.

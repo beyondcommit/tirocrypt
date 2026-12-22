@@ -5,7 +5,8 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    Client, ClientConfig, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
+    Client, ClientConfig, TransformJsonRequest, TransformMethod, TransformOutput,
+    LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -76,6 +77,68 @@ async fn transform_reports_reversibility_and_handles_local_methods() {
         .await
         .unwrap_err();
     assert!(missing_key.to_string().contains("pseudonym key"), "got: {missing_key}");
+}
+
+#[tokio::test]
+async fn transform_json_protects_selected_field_and_rejects_unsafe_selectors() {
+    let client = Client::new(ClientConfig {
+        base_url: "http://127.0.0.1:1".into(),
+        ..ClientConfig::default()
+    })
+    .unwrap();
+    let mut document = serde_json::json!({
+        "customer": {"contact": {"email": "a@example.com", "name": "Ada"}},
+        "amount": 42
+    });
+    let output = client
+        .transform_json(
+            &mut document,
+            TransformJsonRequest {
+                namespace: "ns",
+                key: "k",
+                path: "customer.contact.email",
+                aad: b"",
+                method: &TransformMethod::Pseudonymize {
+                    context: "customer.email".into(),
+                },
+                pseudonym_key: Some(&[3u8; 32]),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        document["customer"]["contact"]["email"],
+        "tcpseudo:v1:mLU91JYDzeJXIWIwCHWQ8NPYbi3DD2GKZ7xxvV0n9IU"
+    );
+    assert_eq!(document["customer"]["contact"]["name"], "Ada");
+    assert_eq!(output.as_str(), document["customer"]["contact"]["email"]);
+
+    for path in [
+        "customer.*.email",
+        "customer..email",
+        "customer.contact[0]",
+        "customer.missing.email",
+        "amount",
+        "",
+    ] {
+        let before = document.clone();
+        let err = client
+            .transform_json(
+                &mut document,
+                TransformJsonRequest {
+                    namespace: "ns",
+                    key: "k",
+                    path,
+                    aad: b"",
+                    method: &TransformMethod::Redact,
+                    pseudonym_key: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(document, before, "failed selector must not mutate: {path}");
+    }
 }
 
 #[tokio::test]

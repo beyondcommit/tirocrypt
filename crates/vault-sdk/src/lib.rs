@@ -137,6 +137,17 @@ impl TransformOutput {
     }
 }
 
+/// Request for `Client::transform_json`.
+#[derive(Debug, Clone)]
+pub struct TransformJsonRequest<'a> {
+    pub namespace: &'a str,
+    pub key: &'a str,
+    pub path: &'a str,
+    pub aad: &'a [u8],
+    pub method: &'a TransformMethod,
+    pub pseudonym_key: Option<&'a [u8]>,
+}
+
 #[derive(Clone)]
 pub struct ClientConfig {
     pub base_url: String,
@@ -375,6 +386,66 @@ impl Client {
                 )?))
             }
         }
+    }
+
+    /// Protect one selected string field in a structured JSON document.
+    /// `path` is a dotted object-key selector (for example
+    /// `customer.contact.email`). Wildcards, indexes, empty segments and
+    /// non-object traversal are rejected as ambiguous or unsafe.
+    pub async fn transform_json(
+        &self,
+        document: &mut serde_json::Value,
+        request: TransformJsonRequest<'_>,
+    ) -> Result<TransformOutput> {
+        let segments: Vec<&str> = request.path.split('.').collect();
+        if segments.is_empty() || segments.len() > 16 {
+            return Err(SdkError::InvalidInput(
+                "JSON selector must contain 1 to 16 segments".into(),
+            ));
+        }
+        for segment in &segments {
+            if segment.is_empty()
+                || segment.contains(['*', '[', ']', '$'])
+                || segment.chars().any(char::is_control)
+            {
+                return Err(SdkError::InvalidInput(format!(
+                    "unsafe JSON selector segment '{segment}'"
+                )));
+            }
+        }
+        let mut current = document;
+        for segment in &segments[..segments.len() - 1] {
+            current = current
+                .as_object_mut()
+                .and_then(|object| object.get_mut(*segment))
+                .ok_or_else(|| {
+                    SdkError::InvalidInput(format!(
+                        "JSON selector segment '{segment}' does not select an object field"
+                    ))
+                })?;
+        }
+        let leaf = segments[segments.len() - 1];
+        let field = current
+            .as_object_mut()
+            .and_then(|object| object.get_mut(leaf))
+            .ok_or_else(|| {
+                SdkError::InvalidInput(format!("JSON selector field '{leaf}' not found"))
+            })?;
+        let plaintext = field.as_str().ok_or_else(|| {
+            SdkError::InvalidInput(format!("JSON selector field '{leaf}' is not a string"))
+        })?;
+        let output = self
+            .transform(
+                request.namespace,
+                request.key,
+                plaintext.as_bytes(),
+                request.aad,
+                request.method,
+                request.pseudonym_key,
+            )
+            .await?;
+        *field = serde_json::Value::String(output.as_str().to_string());
+        Ok(output)
     }
 
     /// Fetch (or reuse) a data key for local envelope encryption.
