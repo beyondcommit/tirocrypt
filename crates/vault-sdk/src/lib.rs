@@ -373,6 +373,64 @@ pub fn scan_json_kinds(value: &serde_json::Value, kinds: &[PiiKind]) -> Vec<PiiF
     out
 }
 
+/// One labeled case for scanner evaluation. `expected` is the ground
+/// truth kind multiset for `text` — use synthetic or authorized
+/// fixtures only, never real customer data.
+#[derive(Debug, Clone)]
+pub struct ScanCase<'a> {
+    pub text: &'a str,
+    pub expected: &'a [PiiKind],
+}
+
+/// Aggregate scanner quality against labeled cases. Counts are
+/// per-kind multisets summed over cases: a kind detected more often
+/// than expected contributes false positives, and vice versa.
+/// Precision and recall are vacuously 1.0 when their denominator is
+/// zero. This measures the shipped recognizers against the caller's
+/// fixtures; it is not a general detection-quality claim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanEvaluation {
+    pub cases: usize,
+    pub true_positives: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+    pub precision: f64,
+    pub recall: f64,
+}
+
+/// Evaluate `scan_text` against labeled cases.
+pub fn evaluate_scan(cases: &[ScanCase]) -> ScanEvaluation {
+    let (mut tp, mut fp, mut fn_) = (0usize, 0usize, 0usize);
+    for case in cases {
+        let detected = scan_text(case.text);
+        for kind in ALL_PII_KINDS {
+            let detected_count = detected.iter().filter(|f| f.kind == kind).count();
+            let expected_count = case.expected.iter().filter(|k| **k == kind).count();
+            tp += detected_count.min(expected_count);
+            fp += detected_count.saturating_sub(expected_count);
+            fn_ += expected_count.saturating_sub(detected_count);
+        }
+    }
+    let precision = if tp + fp == 0 {
+        1.0
+    } else {
+        tp as f64 / (tp + fp) as f64
+    };
+    let recall = if tp + fn_ == 0 {
+        1.0
+    } else {
+        tp as f64 / (tp + fn_) as f64
+    };
+    ScanEvaluation {
+        cases: cases.len(),
+        true_positives: tp,
+        false_positives: fp,
+        false_negatives: fn_,
+        precision,
+        recall,
+    }
+}
+
 #[derive(Debug)]
 pub enum SdkError {
     Http(String),

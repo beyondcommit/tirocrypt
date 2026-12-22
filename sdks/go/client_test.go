@@ -214,6 +214,26 @@ func TestPiiScanTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestEvaluateScanSharedCorpus(t *testing.T) {
+	cases := []ScanCase{
+		{Text: "Contact ada@example.com", Expected: []PiiKind{PiiEmail}},
+		{Text: "Card 4111 1111 1111 1111", Expected: []PiiKind{PiiCreditCard}},
+		{Text: "call 4155550132", Expected: []PiiKind{PiiPhone}},
+		{Text: "noted 2026-12-20", Expected: nil},
+		{Text: "SSN 078-05-1120 and ada@example.com", Expected: []PiiKind{PiiSSN, PiiEmail}},
+		{Text: "tracking test card 4111 1111 1111 1111 shipped", Expected: nil},
+	}
+	got := EvaluateScan(cases)
+	want := ScanEvaluation{Cases: 6, TruePositives: 4, FalsePositives: 1, FalseNegatives: 1, Precision: 0.8, Recall: 0.8}
+	if got != want {
+		t.Fatalf("got %+v want %+v", got, want)
+	}
+	empty := EvaluateScan(nil)
+	if empty.Cases != 0 || empty.Precision != 1 || empty.Recall != 1 {
+		t.Fatalf("empty: %+v", empty)
+	}
+}
+
 func TestBlindIndexSharedVectorAndScoping(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {

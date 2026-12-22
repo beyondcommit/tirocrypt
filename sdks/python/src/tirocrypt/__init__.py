@@ -526,6 +526,48 @@ def scan_json(value, kinds=None) -> list[PiiFieldFinding]:
     return out
 
 
+@dataclass(frozen=True)
+class ScanCase:
+    """One labeled evaluation case; text must be synthetic or
+    authorized fixture data, never real customer data."""
+
+    text: str
+    expected: tuple = ()
+
+
+@dataclass(frozen=True)
+class ScanEvaluation:
+    cases: int
+    true_positives: int
+    false_positives: int
+    false_negatives: int
+    precision: float
+    recall: float
+
+
+def evaluate_scan(cases) -> ScanEvaluation:
+    """Measure scan_text against labeled cases. Counts are per-kind
+    multisets; precision and recall are vacuously 1.0 when their
+    denominator is 0. This measures the shipped recognizers on the
+    caller's fixtures, not general detection quality."""
+    tp = fp = fn = 0
+    cases = list(cases)
+    for case in cases:
+        detected = scan_text(case.text)
+        for kind in _ALL_PII_KINDS:
+            detected_count = sum(1 for f in detected if f.kind == kind)
+            expected_count = sum(1 for k in case.expected if k == kind)
+            tp += min(detected_count, expected_count)
+            fp += max(0, detected_count - expected_count)
+            fn += max(0, expected_count - detected_count)
+    return ScanEvaluation(
+        cases=len(cases), true_positives=tp, false_positives=fp,
+        false_negatives=fn,
+        precision=tp / (tp + fp) if tp + fp else 1.0,
+        recall=tp / (tp + fn) if tp + fn else 1.0,
+    )
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"

@@ -827,6 +827,66 @@ func ScanJSON(value any, kinds []PiiKind) []PiiFieldFinding {
 	return out
 }
 
+// ScanCase is one labeled evaluation case; Text must be synthetic or
+// authorized fixture data, never real customer data.
+type ScanCase struct {
+	Text     string
+	Expected []PiiKind
+}
+
+// ScanEvaluation aggregates per-kind multiset counts over ScanCases.
+// Precision and recall are vacuously 1.0 when their denominator is 0.
+type ScanEvaluation struct {
+	Cases          int
+	TruePositives  int
+	FalsePositives int
+	FalseNegatives int
+	Precision      float64
+	Recall         float64
+}
+
+// EvaluateScan measures ScanText against labeled cases. It reports how
+// the shipped recognizers do on the caller's fixtures; it is not a
+// general detection-quality claim.
+func EvaluateScan(cases []ScanCase) ScanEvaluation {
+	tp, fp, fn := 0, 0, 0
+	for _, c := range cases {
+		detected := ScanText(c.Text)
+		for _, kind := range allPiiKinds {
+			detectedCount, expectedCount := 0, 0
+			for _, f := range detected {
+				if f.Kind == kind {
+					detectedCount++
+				}
+			}
+			for _, k := range c.Expected {
+				if k == kind {
+					expectedCount++
+				}
+			}
+			if detectedCount < expectedCount {
+				tp += detectedCount
+				fn += expectedCount - detectedCount
+			} else {
+				tp += expectedCount
+				fp += detectedCount - expectedCount
+			}
+		}
+	}
+	precision := 1.0
+	if tp+fp > 0 {
+		precision = float64(tp) / float64(tp+fp)
+	}
+	recall := 1.0
+	if tp+fn > 0 {
+		recall = float64(tp) / float64(tp+fn)
+	}
+	return ScanEvaluation{
+		Cases: len(cases), TruePositives: tp, FalsePositives: fp,
+		FalseNegatives: fn, Precision: precision, Recall: recall,
+	}
+}
+
 // TransformJSON protects one selected string field in a JSON document.
 // The dotted selector traverses objects only and rejects wildcards,
 // indexes, empty segments, and control characters.

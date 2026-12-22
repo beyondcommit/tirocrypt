@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, envelopeToToken, expiryPayload, maskLast, openLocal, parseToken, pseudonymize, redact, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, pseudonymize, redact, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -127,6 +127,25 @@ test("PII scan text and JSON with synthetic fixtures", () => {
     ["cards[0]", "credit_card"],
   ]);
   assert.deepEqual(scanJson(document, ["credit_card"]).map((f) => f.path), ["cards[0]"]);
+});
+
+test("evaluate scan shared corpus", () => {
+  const got = evaluateScan([
+    { text: "Contact ada@example.com", expected: ["email"] },
+    { text: "Card 4111 1111 1111 1111", expected: ["credit_card"] },
+    { text: "call 4155550132", expected: ["phone"] },
+    { text: "noted 2026-12-20", expected: [] },
+    { text: "SSN 078-05-1120 and ada@example.com", expected: ["ssn", "email"] },
+    { text: "tracking test card 4111 1111 1111 1111 shipped", expected: [] },
+  ]);
+  assert.deepEqual(got, {
+    cases: 6, truePositives: 4, falsePositives: 1, falseNegatives: 1,
+    precision: 0.8, recall: 0.8,
+  });
+  const empty = evaluateScan([]);
+  assert.equal(empty.cases, 0);
+  assert.equal(empty.precision, 1);
+  assert.equal(empty.recall, 1);
 });
 
 test("blind index shared vector and scoping", async () => {

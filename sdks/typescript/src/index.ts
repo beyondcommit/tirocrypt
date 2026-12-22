@@ -574,6 +574,49 @@ export function scanJson(value: unknown, kinds: PiiKind[] = ALL_PII_KINDS): PiiF
   return out;
 }
 
+export interface ScanCase {
+  text: string;
+  expected: PiiKind[];
+}
+
+export interface ScanEvaluation {
+  cases: number;
+  truePositives: number;
+  falsePositives: number;
+  falseNegatives: number;
+  precision: number;
+  recall: number;
+}
+
+/** Evaluate scanText against labeled cases (synthetic or authorized
+ * fixtures only, never real customer data). Counts are per-kind
+ * multisets; precision and recall are vacuously 1 when their
+ * denominator is 0. This measures the shipped recognizers on the
+ * caller's fixtures, not general detection quality. */
+export function evaluateScan(cases: ScanCase[]): ScanEvaluation {
+  let tp = 0;
+  let fp = 0;
+  let fn = 0;
+  for (const c of cases) {
+    const detected = scanText(c.text);
+    for (const kind of ALL_PII_KINDS) {
+      const detectedCount = detected.filter((f) => f.kind === kind).length;
+      const expectedCount = c.expected.filter((k) => k === kind).length;
+      tp += Math.min(detectedCount, expectedCount);
+      fp += Math.max(0, detectedCount - expectedCount);
+      fn += Math.max(0, expectedCount - detectedCount);
+    }
+  }
+  return {
+    cases: cases.length,
+    truePositives: tp,
+    falsePositives: fp,
+    falseNegatives: fn,
+    precision: tp + fp === 0 ? 1 : tp / (tp + fp),
+    recall: tp + fn === 0 ? 1 : tp / (tp + fn),
+  };
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;

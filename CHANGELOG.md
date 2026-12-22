@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a scanner evaluation helper (`evaluate_scan`) with precision/recall against labeled synthetic corpora to all SDKs.
+
 - Added token version parsing and authenticated expiring tokens (`tctokexp:v1:`) to all SDKs.
 
 - Added dry-run PII discovery to the Rust SDK (mirrored to Go, TypeScript, and Python): configurable email, card, SSN, and phone recognizers over text and JSON with span and confidence findings that never include matched values.

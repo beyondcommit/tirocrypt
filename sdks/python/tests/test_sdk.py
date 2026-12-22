@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, expiry_payload, mask_last, open_local, parse_token, pseudonymize, redact, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, ScanCase, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, pseudonymize, redact, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -137,6 +137,22 @@ class EnvelopeTests(unittest.TestCase):
                           ("cards[0]", PiiKind.CREDIT_CARD)])
         self.assertEqual([f.path for f in scan_json(document, [PiiKind.CREDIT_CARD])],
                          ["cards[0]"])
+
+    def test_evaluate_scan_shared_corpus(self):
+        got = evaluate_scan([
+            ScanCase("Contact ada@example.com", (PiiKind.EMAIL,)),
+            ScanCase("Card 4111 1111 1111 1111", (PiiKind.CREDIT_CARD,)),
+            ScanCase("call 4155550132", (PiiKind.PHONE,)),
+            ScanCase("noted 2026-12-20", ()),
+            ScanCase("SSN 078-05-1120 and ada@example.com", (PiiKind.SSN, PiiKind.EMAIL)),
+            ScanCase("tracking test card 4111 1111 1111 1111 shipped", ()),
+        ])
+        self.assertEqual((got.cases, got.true_positives, got.false_positives,
+                          got.false_negatives), (6, 4, 1, 1))
+        self.assertAlmostEqual(got.precision, 0.8)
+        self.assertAlmostEqual(got.recall, 0.8)
+        empty = evaluate_scan([])
+        self.assertEqual((empty.cases, empty.precision, empty.recall), (0, 1.0, 1.0))
 
     def test_blind_index_shared_vector_and_scoping(self):
         key = bytes([3]) * 32
