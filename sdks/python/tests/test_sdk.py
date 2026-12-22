@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -492,6 +492,44 @@ class EnvelopeTests(unittest.TestCase):
                                          expires_at_unix=1)
         with self.assertRaisesRegex(ValueError, "expired"):
             c.detokenize("ns", "k", expired, b"ctx")
+
+    def test_inspect_token_expiry_aware(self):
+        c = Client(base_url="http://127.0.0.1:1")
+        c._cache_put(c._cache_id("ns", "k", b"ctx"),
+                     _CachedDek(bytearray([7]) * 32, "tc:v1:fake", 3, time.time() + 60))
+        future = c.tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx",
+                                        expires_at_unix=4102444800)
+        future_inspection = c.inspect_token("ns", "k", future, b"ctx")
+        self.assertEqual(future_inspection, TokenInspection(3, True, 4102444800, False))
+        self.assertEqual(future_inspection.expires_at_unix, 4102444800)
+        self.assertFalse(future_inspection.expired)
+
+        expired = c.tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx",
+                                         expires_at_unix=1)
+        expired_inspection = c.inspect_token("ns", "k", expired, b"ctx")
+        self.assertEqual(expired_inspection, TokenInspection(3, True, 1, True))
+        self.assertTrue(expired_inspection.expired)
+        with self.assertRaisesRegex(ValueError, "expired"):
+            c.detokenize("ns", "k", expired, b"ctx")
+
+        plain = c.tokenize("ns", "k", "4111111111111111", b"ctx")
+        plain_inspection = c.inspect_token("ns", "k", plain, b"ctx")
+        self.assertEqual(plain_inspection, TokenInspection(3, False, None, False))
+        self.assertFalse(plain_inspection.expiring)
+        # Non-expiring inspection does not decrypt, so a wrong AAD still works.
+        self.assertEqual(c.inspect_token("ns", "k", plain, b"wrong"), plain_inspection)
+
+        self.assertEqual(
+            c.inspect_tokens("ns", "k", [future, expired, plain], b"ctx"),
+            [future_inspection, expired_inspection, plain_inspection],
+        )
+        with self.assertRaises(ValueError):
+            c.inspect_tokens("ns", "k", [plain, "not-a-token", future], b"ctx")
+
+        malformed = envelope_to_expiring_token(
+            c.encrypt_local("ns", "k", b"no expiry header", b"ctx"))
+        with self.assertRaisesRegex(ValueError, "malformed expiring token"):
+            c.inspect_token("ns", "k", malformed, b"ctx")
 
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)

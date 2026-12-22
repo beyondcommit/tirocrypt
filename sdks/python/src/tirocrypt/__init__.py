@@ -135,6 +135,14 @@ class TokenInfo:
     expiring: bool
 
 
+@dataclass(frozen=True)
+class TokenInspection:
+    key_version: int
+    expiring: bool
+    expires_at_unix: int | None
+    expired: bool
+
+
 def parse_token(token: str) -> TokenInfo:
     """Parse and validate a tctok:v1: or tctokexp:v1: token. The
     expiry instant is inside the authenticated payload, so this only
@@ -1104,6 +1112,41 @@ class Client:
         if info.expiring:
             return check_expiry_payload(text, int(time.time()))
         return text
+
+    def inspect_token(self, ns: str, key: str, token: str, aad: bytes = b"") -> TokenInspection:
+        """TOK-002 expiry-aware listing/inspection.
+
+        Never returns the token value. Expired tokens are reported
+        via ``expired``, not rejected. ``key_version`` and
+        ``expiring`` come from ``parse_token`` without decryption;
+        non-expiring tokens are not decrypted and report
+        ``expires_at_unix=None`` and ``expired=False``. Expiring
+        tokens are decrypted like ``detokenize``, but expiry does
+        not raise: a malformed ``exp:<unix>`` header raises instead.
+        """
+        info = parse_token(token)
+        if not info.expiring:
+            return TokenInspection(info.key_version, False, None, False)
+        plaintext = self.decrypt_local(ns, key, token_to_envelope(token), aad)
+        try:
+            text = plaintext.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError("detokenized value is not valid UTF-8") from e
+        header, sep, _value = text.partition("\n")
+        digits = header[4:] if header.startswith("exp:") else ""
+        if not sep or not digits.isdigit():
+            raise ValueError("malformed expiring token")
+        expires_at_unix = int(digits)
+        return TokenInspection(info.key_version, True, expires_at_unix,
+                               time.time() > expires_at_unix)
+
+    def inspect_tokens(self, ns: str, key: str, tokens, aad: bytes = b"") -> list[TokenInspection]:
+        """Inspect tokens in order; the first error aborts the batch.
+
+        See ``inspect_token`` (TOK-002): this never returns token
+        values, and expired tokens are reported, not rejected.
+        """
+        return [self.inspect_token(ns, key, token, aad) for token in tokens]
 
     def encrypt_local(self, ns: str, key: str, plaintext: bytes, aad: bytes = b"") -> str:
         dek = self._data_key(ns, key, aad)

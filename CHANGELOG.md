@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added expiry-aware token inspection (`inspect_token`/`inspect_tokens`) to all SDKs: reports key version and expiry without returning token values, reporting expired tokens instead of rejecting them.
+
 - Added controlled re-identification (`reidentify_text`) to all SDKs: restores only caller-supplied pseudonym pairs in protected output text; unknown pseudonyms stay pseudonymous.
 
 - Added schema-based PII classification (`classify_field_name` and `classify_schema`) to all SDKs: advisory field-name and `format` hints for discovery, at lower confidence than content recognizers.

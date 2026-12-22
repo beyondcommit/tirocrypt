@@ -216,6 +216,15 @@ export interface TokenInfo {
   expiring: boolean;
 }
 
+/** Expiry-aware view of a token (TOK-002). Never carries the token's
+ * value. `expiresAtUnix` is `null` for non-expiring tokens. */
+export interface TokenInspection {
+  keyVersion: number;
+  expiring: boolean;
+  expiresAtUnix: number | null;
+  expired: boolean;
+}
+
 /** Parse and validate a tctok:v1: or tctokexp:v1: token. The expiry
  * instant is inside the authenticated payload, so this only reports
  * whether the token carries one. */
@@ -246,15 +255,19 @@ export function expiryPayload(expiresAtUnix: number, value: string): string {
   return `exp:${Math.trunc(expiresAtUnix)}\n${value}`;
 }
 
-export function checkExpiryPayload(payload: string, nowUnix: number): string {
+function expiryInstant(payload: string): number {
   const cut = payload.indexOf("\n");
   if (cut < 0) throw new Error("malformed expiring token");
   const header = payload.slice(0, cut);
   if (!header.startsWith("exp:") || !/^\d+$/.test(header.slice(4))) {
     throw new Error("malformed expiring token");
   }
-  if (nowUnix > Number(header.slice(4))) throw new Error("token has expired");
-  return payload.slice(cut + 1);
+  return Number(header.slice(4));
+}
+
+export function checkExpiryPayload(payload: string, nowUnix: number): string {
+  if (nowUnix > expiryInstant(payload)) throw new Error("token has expired");
+  return payload.slice(payload.indexOf("\n") + 1);
 }
 
 function schemaNonNegInt(obj: Record<string, unknown>, key: string, path: string): number | undefined {
@@ -1142,6 +1155,40 @@ export class Client {
     const plaintext = await this.decryptLocal(ns, key, tokenToEnvelope(token), aad);
     const text = new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
     return info.expiring ? checkExpiryPayload(text, Math.floor(Date.now() / 1000)) : text;
+  }
+
+  /** Inspect a token's version and expiry without returning its
+   * value (TOK-002 expiry-aware listing/inspection). Expired tokens
+   * are reported with `expired: true`, not rejected; only expiring
+   * tokens are decrypted, to read the authenticated expiry header,
+   * and that decryption does not throw on expiry. A malformed
+   * expiry header still throws. */
+  async inspectToken(ns: string, key: string, token: string, aad: Uint8Array = new Uint8Array()): Promise<TokenInspection> {
+    const info = parseToken(token);
+    if (!info.expiring) {
+      return { keyVersion: info.keyVersion, expiring: false, expiresAtUnix: null, expired: false };
+    }
+    const plaintext = await this.decryptLocal(ns, key, tokenToEnvelope(token), aad);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
+    const expiresAtUnix = expiryInstant(text);
+    return {
+      keyVersion: info.keyVersion,
+      expiring: true,
+      expiresAtUnix,
+      expired: Math.floor(Date.now() / 1000) > expiresAtUnix,
+    };
+  }
+
+  /** Inspect a list of tokens in order (TOK-002 expiry-aware token
+   * listing). The first inspection error aborts the listing. Like
+   * `inspectToken`, this never returns token values, and expired
+   * tokens are reported, not rejected. */
+  async inspectTokens(ns: string, key: string, tokens: string[], aad: Uint8Array = new Uint8Array()): Promise<TokenInspection[]> {
+    const out: TokenInspection[] = [];
+    for (const token of tokens) {
+      out.push(await this.inspectToken(ns, key, token, aad));
+    }
+    return out;
   }
 
   async encryptLocal(ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array): Promise<string> {

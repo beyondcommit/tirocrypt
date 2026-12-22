@@ -809,6 +809,94 @@ func TestParseTokenAndExpiringRoundTrip(t *testing.T) {
 	}
 }
 
+func TestInspectTokenExpiryAware(t *testing.T) {
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = 7
+	}
+	c.cachePut(cacheID("ns", "k", []byte("ctx")), cachedDEK{plaintext: dek, wrapped: "tc:v1:fake", version: 3, expiresAt: time.Now().Add(time.Minute)})
+
+	future, err := c.TokenizeWithExpiry("ns", "k", "4111111111111111", []byte("ctx"), 4102444800)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.InspectToken("ns", "k", future, []byte("ctx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.KeyVersion != 3 || !got.Expiring || got.Expired || got.ExpiresAtUnix == nil || *got.ExpiresAtUnix != 4102444800 {
+		t.Fatalf("future inspection: %+v", got)
+	}
+
+	expired, err := c.TokenizeWithExpiry("ns", "k", "4111111111111111", []byte("ctx"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.InspectToken("ns", "k", expired, []byte("ctx"))
+	if err != nil {
+		t.Fatalf("InspectToken must not error on expired tokens: %v", err)
+	}
+	if got.KeyVersion != 3 || !got.Expiring || !got.Expired || got.ExpiresAtUnix == nil || *got.ExpiresAtUnix != 1 {
+		t.Fatalf("expired inspection: %+v", got)
+	}
+	if _, err := c.Detokenize("ns", "k", expired, []byte("ctx")); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("Detokenize must reject expired tokens: %v", err)
+	}
+
+	plain, err := c.Tokenize("ns", "k", "4111111111111111", []byte("ctx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.InspectToken("ns", "k", plain, []byte("ctx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.KeyVersion != 3 || got.Expiring || got.Expired || got.ExpiresAtUnix != nil {
+		t.Fatalf("plain inspection: %+v", got)
+	}
+	// Plain tokens are not decrypted, so a wrong AAD does not fail.
+	if got, err := c.InspectToken("ns", "k", plain, []byte("wrong")); err != nil || got.Expiring || got.ExpiresAtUnix != nil {
+		t.Fatalf("plain inspection must not decrypt: %+v %v", got, err)
+	}
+	// An expiring-prefixed token whose payload has no exp: header is malformed.
+	plainEnvelope, err := tokenToEnvelope(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged, err := envelopeToExpiringToken(plainEnvelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.InspectToken("ns", "k", forged, []byte("ctx")); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Fatalf("malformed expiry header must fail: %v", err)
+	}
+	if _, err := c.InspectToken("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk", []byte("ctx")); err == nil {
+		t.Fatal("foreign token must fail inspection")
+	}
+
+	// Batch: both kinds, in order, expired reported not rejected.
+	batch, err := c.InspectTokens("ns", "k", []string{future, plain, expired}, []byte("ctx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 3 {
+		t.Fatalf("batch: %+v", batch)
+	}
+	if !batch[0].Expiring || batch[0].Expired || batch[0].ExpiresAtUnix == nil || *batch[0].ExpiresAtUnix != 4102444800 {
+		t.Fatalf("batch[0]: %+v", batch[0])
+	}
+	if batch[1].Expiring || batch[1].Expired || batch[1].ExpiresAtUnix != nil {
+		t.Fatalf("batch[1]: %+v", batch[1])
+	}
+	if !batch[2].Expiring || !batch[2].Expired || batch[2].ExpiresAtUnix == nil || *batch[2].ExpiresAtUnix != 1 {
+		t.Fatalf("batch[2]: %+v", batch[2])
+	}
+	if _, err := c.InspectTokens("ns", "k", []string{future, "tctok:v1:only-one"}, []byte("ctx")); err == nil {
+		t.Fatal("first batch error must abort")
+	}
+}
+
 func TestDetokenizeRejectsForeignWithoutNetwork(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1"})
 	if _, err := c.Detokenize("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk", nil); err == nil || !strings.Contains(err.Error(), "tctok:v1") {

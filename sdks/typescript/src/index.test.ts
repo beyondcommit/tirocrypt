@@ -416,6 +416,41 @@ test("parse token and expiring round-trip via cached DEK", async () => {
   await assert.rejects(() => c.detokenize("ns", "k", expired, aad), /expired/);
 });
 
+test("inspect token expiry-aware TOK-002 via cached DEK", async () => {
+  const c = new Client({ baseUrl: "http://127.0.0.1:1" });
+  const aad = new TextEncoder().encode("ctx");
+  c._cachePutForTest(Client._cacheId("ns", "k", aad), {
+    plaintext: new Uint8Array(32).fill(7), wrapped: "tc:v1:fake", keyVersion: 3, expiresAt: Date.now() + 60_000,
+  });
+  const future = await c.tokenizeWithExpiry("ns", "k", "4111111111111111", aad, 4_102_444_800);
+  const past = await c.tokenizeWithExpiry("ns", "k", "4111111111111111", aad, 1);
+  const plain = await c.tokenize("ns", "k", "4111111111111111", aad);
+
+  assert.deepEqual(await c.inspectToken("ns", "k", future, aad), {
+    keyVersion: 3, expiring: true, expiresAtUnix: 4102444800, expired: false,
+  });
+  // Expired tokens are reported, not rejected (detokenize rejects).
+  assert.deepEqual(await c.inspectToken("ns", "k", past, aad), {
+    keyVersion: 3, expiring: true, expiresAtUnix: 1, expired: true,
+  });
+  await assert.rejects(() => c.detokenize("ns", "k", past, aad), /expired/);
+  assert.deepEqual(await c.inspectToken("ns", "k", plain, aad), {
+    keyVersion: 3, expiring: false, expiresAtUnix: null, expired: false,
+  });
+  // Non-expiring tokens are not decrypted, so a wrong AAD still inspects.
+  assert.deepEqual(await c.inspectToken("ns", "k", plain, new TextEncoder().encode("wrong")), {
+    keyVersion: 3, expiring: false, expiresAtUnix: null, expired: false,
+  });
+
+  const listed = await c.inspectTokens("ns", "k", [future, past, plain], aad);
+  assert.equal(listed.length, 3);
+  assert.deepEqual(listed[0], { keyVersion: 3, expiring: true, expiresAtUnix: 4102444800, expired: false });
+  assert.ok(listed[1].expired && !listed[0].expired);
+  assert.deepEqual(listed[2], { keyVersion: 3, expiring: false, expiresAtUnix: null, expired: false });
+  // The first inspection error aborts the listing.
+  await assert.rejects(() => c.inspectTokens("ns", "k", [future, "not-a-token"], aad));
+});
+
 test("cache expiry and eviction", () => {
   const c = new Client({ baseUrl: "http://127.0.0.1:1", dekCacheMaxEntries: 1 });
   const mk = (b: number, w: string, ttl: number) => ({ plaintext: new Uint8Array(32).fill(b), wrapped: w, keyVersion: 1, expiresAt: Date.now() + ttl });

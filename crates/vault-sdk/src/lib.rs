@@ -1060,18 +1060,32 @@ fn expiry_payload(expires_at_unix: u64, value: &str) -> String {
     format!("exp:{expires_at_unix}\n{value}")
 }
 
-fn check_expiry_payload(payload: &str, now_unix: u64) -> Result<&str> {
-    let (header, value) = payload
+fn expiry_instant(payload: &str) -> Result<u64> {
+    let (header, _) = payload
         .split_once('\n')
         .ok_or_else(|| SdkError::InvalidInput("malformed expiring token".into()))?;
-    let expires_at_unix: u64 = header
+    header
         .strip_prefix("exp:")
         .and_then(|digits| digits.parse().ok())
-        .ok_or_else(|| SdkError::InvalidInput("malformed expiring token".into()))?;
+        .ok_or_else(|| SdkError::InvalidInput("malformed expiring token".into()))
+}
+
+fn check_expiry_payload(payload: &str, now_unix: u64) -> Result<&str> {
+    let expires_at_unix = expiry_instant(payload)?;
     if now_unix > expires_at_unix {
         return Err(SdkError::InvalidInput("token has expired".into()));
     }
-    Ok(value)
+    Ok(payload.split_once('\n').unwrap().1)
+}
+
+/// Expiry-aware view of a token (TOK-002). Never carries the token's
+/// value. `expires_at_unix` is `None` for non-expiring tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenInspection {
+    pub key_version: u32,
+    pub expiring: bool,
+    pub expires_at_unix: Option<u64>,
+    pub expired: bool,
 }
 
 fn now_unix_secs() -> u64 {
@@ -1474,6 +1488,56 @@ impl Client {
         } else {
             Ok(text)
         }
+    }
+
+    /// Inspect a token's version and expiry without returning its
+    /// value (TOK-002 expiry-aware listing). Expired tokens are
+    /// reported with `expired: true`, not rejected; only expiring
+    /// tokens are decrypted, to read the authenticated expiry header.
+    pub async fn inspect_token(
+        &self,
+        namespace: &str,
+        key: &str,
+        token: &str,
+        aad: &[u8],
+    ) -> Result<TokenInspection> {
+        let info = parse_token(token)?;
+        if !info.expiring {
+            return Ok(TokenInspection {
+                key_version: info.key_version,
+                expiring: false,
+                expires_at_unix: None,
+                expired: false,
+            });
+        }
+        let envelope = token_to_envelope(token)?;
+        let plaintext = self.decrypt_local(namespace, key, &envelope, aad).await?;
+        let text = String::from_utf8(plaintext).map_err(|_| {
+            SdkError::InvalidInput("detokenized value is not valid UTF-8".into())
+        })?;
+        let expires_at_unix = expiry_instant(&text)?;
+        Ok(TokenInspection {
+            key_version: info.key_version,
+            expiring: true,
+            expires_at_unix: Some(expires_at_unix),
+            expired: now_unix_secs() > expires_at_unix,
+        })
+    }
+
+    /// Inspect a list of tokens in order (TOK-002 expiry-aware token
+    /// listing). The first inspection error aborts the listing.
+    pub async fn inspect_tokens(
+        &self,
+        namespace: &str,
+        key: &str,
+        tokens: &[&str],
+        aad: &[u8],
+    ) -> Result<Vec<TokenInspection>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            out.push(self.inspect_token(namespace, key, token, aad).await?);
+        }
+        Ok(out)
     }
 
     /// Fetch (or reuse) a data key for local envelope encryption.
@@ -2213,6 +2277,70 @@ mod tests {
             .unwrap();
         let err = client.detokenize("ns", "k", &expired, b"ctx").await.unwrap_err();
         assert!(err.to_string().contains("expired"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn inspect_token_reports_expiry_without_value() {
+        let client = Client::new(ClientConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            ..ClientConfig::default()
+        })
+        .unwrap();
+        client.cache.lock().unwrap().put(
+            cache_id("ns", "k", b"ctx"),
+            CachedDek {
+                plaintext: Zeroizing::new([7u8; 32]),
+                wrapped: "tc:v1:fake".into(),
+                key_version: 3,
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let future = client
+            .tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx", 4_102_444_800)
+            .await
+            .unwrap();
+        let past = client
+            .tokenize_with_expiry("ns", "k", "4111111111111111", b"ctx", 1)
+            .await
+            .unwrap();
+        let plain = client.tokenize("ns", "k", "4111111111111111", b"ctx").await.unwrap();
+
+        let got = client.inspect_token("ns", "k", &future, b"ctx").await.unwrap();
+        assert_eq!(
+            got,
+            TokenInspection {
+                key_version: 3,
+                expiring: true,
+                expires_at_unix: Some(4_102_444_800),
+                expired: false
+            }
+        );
+        // Expired tokens are reported, not rejected (detokenize rejects).
+        let got = client.inspect_token("ns", "k", &past, b"ctx").await.unwrap();
+        assert_eq!(got.expires_at_unix, Some(1));
+        assert!(got.expired);
+        assert!(client.detokenize("ns", "k", &past, b"ctx").await.is_err());
+
+        let got = client.inspect_token("ns", "k", &plain, b"ctx").await.unwrap();
+        assert_eq!(
+            got,
+            TokenInspection {
+                key_version: 3,
+                expiring: false,
+                expires_at_unix: None,
+                expired: false
+            }
+        );
+        let listed = client
+            .inspect_tokens("ns", "k", &[&future, &past, &plain], b"ctx")
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(listed[1].expired && !listed[0].expired);
+        assert!(client
+            .inspect_tokens("ns", "k", &[&future, "not-a-token"], b"ctx")
+            .await
+            .is_err());
     }
 
     #[test]

@@ -1725,22 +1725,31 @@ func expiryPayload(expiresAtUnix uint64, value string) string {
 	return fmt.Sprintf("exp:%d\n%s", expiresAtUnix, value)
 }
 
-func checkExpiryPayload(payload string, nowUnix uint64) (string, error) {
-	header, value, ok := strings.Cut(payload, "\n")
+func parseExpiryInstant(payload string) (uint64, error) {
+	header, _, ok := strings.Cut(payload, "\n")
 	if !ok {
-		return "", fmt.Errorf("malformed expiring token")
+		return 0, fmt.Errorf("malformed expiring token")
 	}
 	digits, ok := strings.CutPrefix(header, "exp:")
 	if !ok {
-		return "", fmt.Errorf("malformed expiring token")
+		return 0, fmt.Errorf("malformed expiring token")
 	}
 	expires, err := strconv.ParseUint(digits, 10, 64)
 	if err != nil {
-		return "", fmt.Errorf("malformed expiring token")
+		return 0, fmt.Errorf("malformed expiring token")
+	}
+	return expires, nil
+}
+
+func checkExpiryPayload(payload string, nowUnix uint64) (string, error) {
+	expires, err := parseExpiryInstant(payload)
+	if err != nil {
+		return "", err
 	}
 	if nowUnix > expires {
 		return "", fmt.Errorf("token has expired")
 	}
+	_, value, _ := strings.Cut(payload, "\n")
 	return value, nil
 }
 
@@ -1788,6 +1797,70 @@ func (c *Client) Detokenize(ns, key, token string, aad []byte) (string, error) {
 		return checkExpiryPayload(string(plaintext), uint64(time.Now().Unix()))
 	}
 	return string(plaintext), nil
+}
+
+// TokenInspection is an expiry-aware view of a token (TOK-002
+// expiry-aware listing/inspection). It never carries the token's
+// value. ExpiresAtUnix is nil for non-expiring tokens.
+type TokenInspection struct {
+	KeyVersion    uint32
+	Expiring      bool
+	ExpiresAtUnix *uint64
+	Expired       bool
+}
+
+// InspectToken inspects a token's version and expiry without
+// returning its value (TOK-002 expiry-aware listing/inspection).
+// Inspection never returns the token's value; expired tokens are
+// reported with Expired=true, not rejected. KeyVersion and Expiring
+// come from ParseToken without decryption, so non-expiring tokens
+// are not decrypted. Only expiring tokens are decrypted, to read
+// the authenticated expiry header; unlike Detokenize, an expired
+// token does not cause an error.
+func (c *Client) InspectToken(ns, key, token string, aad []byte) (TokenInspection, error) {
+	info, err := ParseToken(token)
+	if err != nil {
+		return TokenInspection{}, err
+	}
+	if !info.Expiring {
+		return TokenInspection{KeyVersion: info.KeyVersion, Expiring: false, Expired: false}, nil
+	}
+	envelope, err := tokenToEnvelope(token)
+	if err != nil {
+		return TokenInspection{}, err
+	}
+	plaintext, err := c.DecryptLocal(ns, key, envelope, aad)
+	if err != nil {
+		return TokenInspection{}, err
+	}
+	if !utf8.Valid(plaintext) {
+		return TokenInspection{}, fmt.Errorf("detokenized value is not valid UTF-8")
+	}
+	expiresAtUnix, err := parseExpiryInstant(string(plaintext))
+	if err != nil {
+		return TokenInspection{}, err
+	}
+	return TokenInspection{
+		KeyVersion:    info.KeyVersion,
+		Expiring:      true,
+		ExpiresAtUnix: &expiresAtUnix,
+		Expired:       uint64(time.Now().Unix()) > expiresAtUnix,
+	}, nil
+}
+
+// InspectTokens inspects each token in order (TOK-002 expiry-aware
+// listing/inspection) and returns one TokenInspection per token.
+// The first inspection error aborts the listing.
+func (c *Client) InspectTokens(ns, key string, tokens []string, aad []byte) ([]TokenInspection, error) {
+	out := make([]TokenInspection, 0, len(tokens))
+	for _, token := range tokens {
+		inspection, err := c.InspectToken(ns, key, token, aad)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, inspection)
+	}
+	return out, nil
 }
 
 // EncryptLocal encrypts locally under a cached vault data key.
