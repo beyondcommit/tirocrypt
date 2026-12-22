@@ -96,6 +96,81 @@ impl std::error::Error for SdkError {}
 
 pub type Result<T> = std::result::Result<T, SdkError>;
 
+/// Deterministic synthetic data generator for non-production tests.
+/// Values use reserved/example ranges only; never feed real customer
+/// data into it or treat its output as production data.
+pub struct SyntheticData {
+    state: u64,
+}
+
+const SYNTHETIC_FIRST: [&str; 8] = [
+    "Ada", "Alan", "Grace", "Edsger", "Radia", "Donald", "Barbara", "Linus",
+];
+const SYNTHETIC_LAST: [&str; 8] = [
+    "Lovelace", "Turing", "Hopper", "Dijkstra", "Perlman", "Knuth", "Liskov", "Torvalds",
+];
+
+impl SyntheticData {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed ^ 0x9e37_79b9_7f4a_7c15 }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // SplitMix64: small deterministic PRNG for fixtures, not security.
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn email(&mut self) -> String {
+        format!("user{}@example.invalid", self.next_u64() % 1_000_000)
+    }
+
+    pub fn person_name(&mut self) -> String {
+        let first = SYNTHETIC_FIRST[(self.next_u64() % 8) as usize];
+        let last = SYNTHETIC_LAST[(self.next_u64() % 8) as usize];
+        format!("{first} {last}")
+    }
+
+    /// Luhn-valid test payment card using the reserved 4111 test prefix.
+    pub fn test_card(&mut self) -> String {
+        let mut digits: Vec<u8> = b"411111".to_vec();
+        for _ in 0..9 {
+            digits.push(b'0' + (self.next_u64() % 10) as u8);
+        }
+        let mut sum = 0u32;
+        for (i, d) in digits.iter().rev().enumerate() {
+            let mut v = (d - b'0') as u32;
+            if i % 2 == 0 {
+                v *= 2;
+                if v > 9 {
+                    v -= 9;
+                }
+            }
+            sum += v;
+        }
+        let check = (10 - (sum % 10)) % 10;
+        digits.push(b'0' + check as u8);
+        String::from_utf8(digits).unwrap()
+    }
+
+    /// Opaque synthetic token (hex), suitable for fixture identifiers.
+    pub fn token(&mut self) -> String {
+        format!("{:016x}{:016x}", self.next_u64(), self.next_u64())
+    }
+
+    pub fn record(&mut self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.person_name(),
+            "email": self.email(),
+            "card": self.test_card(),
+            "token": self.token(),
+        })
+    }
+}
+
 /// Transform method for the unified SDK transform interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransformMethod {
@@ -689,6 +764,36 @@ mod tests {
         );
         assert!(pseudonymize(&[0u8; 31], "ctx", "value").is_err());
         assert!(pseudonymize(&key, " ", "value").is_err());
+    }
+
+    #[test]
+    fn synthetic_data_is_deterministic_and_reserved() {
+        fn luhn_valid(value: &str) -> bool {
+            let mut sum = 0u32;
+            for (i, ch) in value.chars().rev().enumerate() {
+                let mut v = ch.to_digit(10).unwrap();
+                if i % 2 == 1 {
+                    v *= 2;
+                    if v > 9 {
+                        v -= 9;
+                    }
+                }
+                sum += v;
+            }
+            sum.is_multiple_of(10)
+        }
+
+        let mut a = SyntheticData::new(42);
+        let mut b = SyntheticData::new(42);
+        let first = a.record();
+        assert_eq!(first, b.record(), "same seed must be deterministic");
+        assert!(first["email"].as_str().unwrap().ends_with("@example.invalid"));
+        let card = first["card"].as_str().unwrap();
+        assert!(card.starts_with("411111") && card.len() == 16, "card: {card}");
+        assert!(luhn_valid(card));
+        assert_eq!(first["token"].as_str().unwrap().len(), 32);
+        let mut c = SyntheticData::new(43);
+        assert_ne!(first, c.record());
     }
 
     #[test]

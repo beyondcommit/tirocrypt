@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a deterministic Rust SDK synthetic data generator for non-production fixtures.
+
 - Mirrored structured JSON selected-field protection across the Go, TypeScript, and Python SDKs.
 
 - Added Rust SDK structured JSON selected-field protection with safe dotted selectors.
