@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, mask_last, open_local, pseudonymize, redact, seal_local  # noqa: E402
+from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, envelope_to_token, mask_last, open_local, pseudonymize, redact, seal_local, token_to_envelope  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -109,6 +109,30 @@ class EnvelopeTests(unittest.TestCase):
             c.transform_json_with_schema(document, {"type": "date-time"},
                                          "customer.email", "ns", "k",
                                          method=TransformMethod(TransformKind.REDACT))
+
+    def test_tokenize_detokenize_round_trip(self):
+        self.assertEqual(envelope_to_token("tcsdk:v1:1:dGVzdA:c2VhbGVk"),
+                         "tctok:v1:1:dGVzdA:c2VhbGVk")
+        self.assertEqual(token_to_envelope("tctok:v1:1:dGVzdA:c2VhbGVk"),
+                         "tcsdk:v1:1:dGVzdA:c2VhbGVk")
+        with self.assertRaisesRegex(ValueError, "tcsdk:v1"):
+            envelope_to_token("tctok:v1:x")
+        self.assertTrue(TransformMethod(TransformKind.TOKENIZE).reversible)
+        c = Client(base_url="http://127.0.0.1:1")
+        c._cache_put(c._cache_id("ns", "k", b"ctx"),
+                     _CachedDek(bytearray([7]) * 32, "tc:v1:fake", 3, time.time() + 60))
+        token = c.tokenize("ns", "k", "4111111111111111", b"ctx")
+        self.assertTrue(token.startswith("tctok:v1:3:"))
+        self.assertNotEqual(c.tokenize("ns", "k", "4111111111111111", b"ctx"), token)
+        self.assertEqual(c.detokenize("ns", "k", token, b"ctx"), "4111111111111111")
+        with self.assertRaises(Exception):
+            c.detokenize("ns", "k", token, b"wrong")
+        out = c.transform("ns", "k", b"4111111111111111", b"ctx",
+                          method=TransformMethod(TransformKind.TOKENIZE))
+        self.assertTrue(out.reversible)
+        self.assertTrue(out.value.startswith("tctok:v1:"))
+        with self.assertRaisesRegex(ValueError, "tctok:v1"):
+            c.detokenize("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk")
 
     def test_cache_expiry_and_eviction(self):
         c = Client(base_url="http://127.0.0.1:1", dek_cache_max_entries=1)

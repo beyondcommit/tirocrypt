@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:"
 PSEUDONYM_PREFIX = "tcpseudo:v1:"
+TOKEN_PREFIX = "tctok:v1:"
 _DOMAIN = b"tirocrypt-sdk:v1"
 _PSEUDONYM_DOMAIN = b"tirocrypt-pseudonym:v1"
 
@@ -67,6 +68,18 @@ def seal_local(dek: bytes, namespace: str, key: str, plaintext: bytes, aad: byte
     ct = AESGCM(dek).encrypt(nonce, plaintext, _local_aad(namespace, key, aad))
     sealed = nonce + ct
     return f"{LOCAL_ENVELOPE_PREFIX}{key_version}:{_b64url(wrapped.encode())}:{_b64url(sealed)}"
+
+
+def envelope_to_token(envelope: str) -> str:
+    if not envelope.startswith(LOCAL_ENVELOPE_PREFIX):
+        raise ValueError("not a tcsdk:v1 envelope")
+    return TOKEN_PREFIX + envelope[len(LOCAL_ENVELOPE_PREFIX):]
+
+
+def token_to_envelope(token: str) -> str:
+    if not token.startswith(TOKEN_PREFIX):
+        raise ValueError("not a tctok:v1 token")
+    return LOCAL_ENVELOPE_PREFIX + token[len(TOKEN_PREFIX):]
 
 
 def open_local(dek: bytes, namespace: str, key: str, sealed: bytes, aad: bytes) -> bytes:
@@ -161,6 +174,7 @@ class TransformKind:
     REDACT = "redact"
     MASK_LAST = "mask_last"
     PSEUDONYMIZE = "pseudonymize"
+    TOKENIZE = "tokenize"
 
 
 @dataclass(frozen=True)
@@ -171,7 +185,7 @@ class TransformMethod:
 
     @property
     def reversible(self) -> bool:
-        return self.kind == TransformKind.ENCRYPT
+        return self.kind in (TransformKind.ENCRYPT, TransformKind.TOKENIZE)
 
 
 @dataclass(frozen=True)
@@ -182,7 +196,7 @@ class TransformOutput:
 
     @property
     def reversible(self) -> bool:
-        return self.kind == TransformKind.ENCRYPT
+        return self.kind in (TransformKind.ENCRYPT, TransformKind.TOKENIZE)
 
 
 @dataclass
@@ -254,6 +268,8 @@ class Client:
             if pseudonym_key is None:
                 raise ValueError("pseudonymize transform requires a dedicated pseudonym key")
             return TransformOutput(method.kind, pseudonymize(pseudonym_key, method.context, text))
+        if method.kind == TransformKind.TOKENIZE:
+            return TransformOutput(method.kind, self.tokenize(ns, key, text, aad))
         raise ValueError(f"unknown transform kind {method.kind!r}")
 
     def transform_json(self, document: dict, path: str, ns: str, key: str, aad: bytes = b"",
@@ -332,6 +348,18 @@ class Client:
                        {"wrapped_key": wrapped, "aad": _b64(aad) if aad else None,
                         "key_version": key_version})
         return base64.b64decode(r["plaintext_key"])
+
+    def tokenize(self, ns: str, key: str, value: str, aad: bytes = b"") -> str:
+        """Tokenize into a tctok:v1: token backed by local envelope encryption."""
+        return envelope_to_token(self.encrypt_local(ns, key, value.encode(), aad))
+
+    def detokenize(self, ns: str, key: str, token: str, aad: bytes = b"") -> str:
+        """Reverse tokenize. Gate it like decrypt; tokens are not anonymous."""
+        plaintext = self.decrypt_local(ns, key, token_to_envelope(token), aad)
+        try:
+            return plaintext.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError("detokenized value is not valid UTF-8") from e
 
     def encrypt_local(self, ns: str, key: str, plaintext: bytes, aad: bytes = b"") -> str:
         dek = self._data_key(ns, key, aad)

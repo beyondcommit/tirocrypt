@@ -3,6 +3,7 @@
 
 export const LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:";
 export const PSEUDONYM_PREFIX = "tcpseudo:v1:";
+export const TOKEN_PREFIX = "tctok:v1:";
 const DOMAIN = new TextEncoder().encode("tirocrypt-sdk:v1");
 const PSEUDONYM_DOMAIN = new TextEncoder().encode("tirocrypt-pseudonym:v1");
 
@@ -141,15 +142,27 @@ export type TransformMethod =
   | { type: "encrypt" }
   | { type: "redact" }
   | { type: "maskLast"; visible: number }
-  | { type: "pseudonymize"; context: string };
+  | { type: "pseudonymize"; context: string }
+  | { type: "tokenize" };
 
 export type TransformOutput =
   | { type: "ciphertext"; value: string; keyVersion: number; reversible: true }
   | { type: "masked"; value: string; reversible: false }
-  | { type: "pseudonym"; value: string; reversible: false };
+  | { type: "pseudonym"; value: string; reversible: false }
+  | { type: "token"; value: string; reversible: true };
 
 export function transformReversible(method: TransformMethod): boolean {
-  return method.type === "encrypt";
+  return method.type === "encrypt" || method.type === "tokenize";
+}
+
+export function envelopeToToken(envelope: string): string {
+  if (!envelope.startsWith(LOCAL_ENVELOPE_PREFIX)) throw new Error("not a tcsdk:v1 envelope");
+  return `${TOKEN_PREFIX}${envelope.slice(LOCAL_ENVELOPE_PREFIX.length)}`;
+}
+
+export function tokenToEnvelope(token: string): string {
+  if (!token.startsWith(TOKEN_PREFIX)) throw new Error("not a tctok:v1 token");
+  return `${LOCAL_ENVELOPE_PREFIX}${token.slice(TOKEN_PREFIX.length)}`;
 }
 
 /** Validate the supported JSON Schema subset; unsupported types fail closed. */
@@ -255,6 +268,11 @@ export class Client {
         const value = await pseudonymize(pseudonymKey, method.context, new TextDecoder("utf-8", { fatal: true }).decode(plaintext));
         return { type: "pseudonym", value, reversible: false };
       }
+      case "tokenize": {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
+        const value = await this.tokenize(ns, key, text, aad);
+        return { type: "token", value, reversible: true };
+      }
     }
   }
 
@@ -327,6 +345,17 @@ export class Client {
       this.nsKey(ns, key, "/datakey/decrypt"),
       { wrapped_key: wrapped, aad: aad.length ? b64(aad) : null, key_version: keyVersion });
     return unb64(r.plaintext_key);
+  }
+
+  /** Tokenize into a tctok:v1: token backed by local envelope encryption. */
+  async tokenize(ns: string, key: string, value: string, aad: Uint8Array): Promise<string> {
+    return envelopeToToken(await this.encryptLocal(ns, key, new TextEncoder().encode(value), aad));
+  }
+
+  /** Reverse tokenize. Gate it like decrypt; tokens are not anonymous. */
+  async detokenize(ns: string, key: string, token: string, aad: Uint8Array): Promise<string> {
+    const plaintext = await this.decryptLocal(ns, key, tokenToEnvelope(token), aad);
+    return new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
   }
 
   async encryptLocal(ns: string, key: string, plaintext: Uint8Array, aad: Uint8Array): Promise<string> {

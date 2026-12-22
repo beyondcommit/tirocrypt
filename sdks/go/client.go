@@ -24,6 +24,7 @@ import (
 
 const LocalEnvelopePrefix = "tcsdk:v1:"
 const PseudonymPrefix = "tcpseudo:v1:"
+const TokenPrefix = "tctok:v1:"
 
 var pseudonymDomain = []byte("tirocrypt-pseudonym:v1")
 
@@ -161,6 +162,7 @@ const (
 	TransformRedact       TransformKind = "redact"
 	TransformMaskLast     TransformKind = "mask_last"
 	TransformPseudonymize TransformKind = "pseudonymize"
+	TransformTokenize     TransformKind = "tokenize"
 )
 
 type TransformMethod struct {
@@ -169,7 +171,9 @@ type TransformMethod struct {
 	Context string
 }
 
-func (m TransformMethod) Reversible() bool { return m.Kind == TransformEncrypt }
+func (m TransformMethod) Reversible() bool {
+	return m.Kind == TransformEncrypt || m.Kind == TransformTokenize
+}
 
 type TransformOutput struct {
 	Kind       TransformKind
@@ -177,10 +181,13 @@ type TransformOutput struct {
 	KeyVersion uint32
 }
 
-func (o TransformOutput) Reversible() bool { return o.Kind == TransformEncrypt }
+func (o TransformOutput) Reversible() bool {
+	return o.Kind == TransformEncrypt || o.Kind == TransformTokenize
+}
 
-// Transform applies one method through the unified interface. Encryption is
-// remote and reversible; the other methods are local and irreversible.
+// Transform applies one method through the unified interface. Encryption
+// and tokenization are reversible; masking, redaction, and
+// pseudonymization are local and irreversible.
 func (c *Client) Transform(ns, key string, plaintext, aad []byte, method TransformMethod, pseudonymKey []byte) (TransformOutput, error) {
 	switch method.Kind {
 	case TransformEncrypt:
@@ -204,6 +211,12 @@ func (c *Client) Transform(ns, key string, plaintext, aad []byte, method Transfo
 			return TransformOutput{}, fmt.Errorf("masking transforms require UTF-8 plaintext")
 		}
 		value, err := Pseudonymize(pseudonymKey, method.Context, string(plaintext))
+		return TransformOutput{Kind: method.Kind, Value: value}, err
+	case TransformTokenize:
+		if !utf8.Valid(plaintext) {
+			return TransformOutput{}, fmt.Errorf("tokenize transform requires UTF-8 plaintext")
+		}
+		value, err := c.Tokenize(ns, key, string(plaintext), aad)
 		return TransformOutput{Kind: method.Kind, Value: value}, err
 	default:
 		return TransformOutput{}, fmt.Errorf("unknown transform kind %q", method.Kind)
@@ -353,7 +366,9 @@ func (g *SyntheticData) next() uint64 {
 	return z ^ (z >> 31)
 }
 
-func (g *SyntheticData) Email() string { return fmt.Sprintf("user%d@example.invalid", g.next()%1_000_000) }
+func (g *SyntheticData) Email() string {
+	return fmt.Sprintf("user%d@example.invalid", g.next()%1_000_000)
+}
 
 func (g *SyntheticData) PersonName() string {
 	return syntheticFirst[g.next()%8] + " " + syntheticLast[g.next()%8]
@@ -554,6 +569,49 @@ func openLocal(dek []byte, ns, key string, sealed, aad []byte) ([]byte, error) {
 		return nil, fmt.Errorf("sealed payload too short")
 	}
 	return gcm.Open(nil, sealed[:nsLen], sealed[nsLen:], localAAD(ns, key, aad))
+}
+
+func envelopeToToken(envelope string) (string, error) {
+	rest, ok := strings.CutPrefix(envelope, LocalEnvelopePrefix)
+	if !ok {
+		return "", fmt.Errorf("not a tcsdk:v1 envelope")
+	}
+	return TokenPrefix + rest, nil
+}
+
+func tokenToEnvelope(token string) (string, error) {
+	rest, ok := strings.CutPrefix(token, TokenPrefix)
+	if !ok {
+		return "", fmt.Errorf("not a tctok:v1 token")
+	}
+	return LocalEnvelopePrefix + rest, nil
+}
+
+// Tokenize returns a tctok:v1: token backed by local envelope encryption.
+// Random nonces make repeated tokenization of the same value distinct.
+func (c *Client) Tokenize(ns, key, value string, aad []byte) (string, error) {
+	envelope, err := c.EncryptLocal(ns, key, []byte(value), aad)
+	if err != nil {
+		return "", err
+	}
+	return envelopeToToken(envelope)
+}
+
+// Detokenize reverses Tokenize. Gate it with the same vault policy
+// discipline as decrypt; tokens are not anonymous.
+func (c *Client) Detokenize(ns, key, token string, aad []byte) (string, error) {
+	envelope, err := tokenToEnvelope(token)
+	if err != nil {
+		return "", err
+	}
+	plaintext, err := c.DecryptLocal(ns, key, envelope, aad)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(plaintext) {
+		return "", fmt.Errorf("detokenized value is not valid UTF-8")
+	}
+	return string(plaintext), nil
 }
 
 // EncryptLocal encrypts locally under a cached vault data key.

@@ -158,6 +158,53 @@ func TestTransformJSONWithSchemaValidatesFirst(t *testing.T) {
 	}
 }
 
+func TestTokenizeDetokenizeRoundTrip(t *testing.T) {
+	if got, err := envelopeToToken("tcsdk:v1:1:dGVzdA:c2VhbGVk"); err != nil || got != "tctok:v1:1:dGVzdA:c2VhbGVk" {
+		t.Fatalf("conversion: %q %v", got, err)
+	}
+	if _, err := envelopeToToken("tctok:v1:x"); err == nil {
+		t.Fatal("foreign envelope must fail")
+	}
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = 7
+	}
+	c.cachePut(cacheID("ns", "k", []byte("ctx")), cachedDEK{plaintext: dek, wrapped: "tc:v1:fake", version: 3, expiresAt: time.Now().Add(time.Minute)})
+	token, err := c.Tokenize("ns", "k", "4111111111111111", []byte("ctx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(token, TokenPrefix+"3:") {
+		t.Fatalf("bad token: %s", token)
+	}
+	other, err := c.Tokenize("ns", "k", "4111111111111111", []byte("ctx"))
+	if err != nil || other == token {
+		t.Fatalf("repeated tokenization must be distinct: %q %q %v", token, other, err)
+	}
+	back, err := c.Detokenize("ns", "k", token, []byte("ctx"))
+	if err != nil || back != "4111111111111111" {
+		t.Fatalf("detokenize: %q %v", back, err)
+	}
+	if _, err := c.Detokenize("ns", "k", token, []byte("wrong")); err == nil {
+		t.Fatal("wrong aad must fail")
+	}
+	out, err := c.Transform("ns", "k", []byte("4111111111111111"), []byte("ctx"), TransformMethod{Kind: TransformTokenize}, nil)
+	if err != nil || !out.Reversible() || !strings.HasPrefix(out.Value, TokenPrefix) {
+		t.Fatalf("transform tokenize: %+v %v", out, err)
+	}
+	if !(TransformMethod{Kind: TransformTokenize}).Reversible() {
+		t.Fatal("tokenize method must be reversible")
+	}
+}
+
+func TestDetokenizeRejectsForeignWithoutNetwork(t *testing.T) {
+	c := New(Config{BaseURL: "http://127.0.0.1:1"})
+	if _, err := c.Detokenize("ns", "k", "tcsdk:v1:1:dGVzdA:c2VhbGVk", nil); err == nil || !strings.Contains(err.Error(), "tctok:v1") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestCacheExpiryAndEviction(t *testing.T) {
 	c := New(Config{BaseURL: "http://127.0.0.1:1", DEKCacheMaxItems: 1})
 	c.cachePut("a", cachedDEK{plaintext: make([]byte, 32), wrapped: "w-a", expiresAt: time.Now().Add(time.Minute)})
