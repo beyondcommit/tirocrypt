@@ -578,6 +578,45 @@ def classify_schema(schema) -> list[SchemaClassification]:
     return sorted(out, key=lambda c: c.path)
 
 
+def inventory_database_schema(document) -> list[SchemaClassification]:
+    """DISC-002 database field inventory (advisory, metadata only).
+
+    Classifies column names from caller-supplied database schema
+    metadata such as ``{"tables": [{"name": "users", "columns":
+    [{"name": "email_address", "type": "varchar"}]}]}`` and never
+    inspects any data. Name-only confidence is advisory 0.7, because a
+    column name is weaker evidence than its value; verify with content
+    scanning before acting on a classification. Malformed shapes are
+    skipped, never raised.
+    """
+    if not isinstance(document, dict):
+        return []
+    tables = document.get("tables")
+    if not isinstance(tables, list):
+        return []
+    out: list[SchemaClassification] = []
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        table_name = table.get("name")
+        if not isinstance(table_name, str):
+            continue
+        columns = table.get("columns")
+        if not isinstance(columns, list):
+            continue
+        for column in columns:
+            if not isinstance(column, dict):
+                continue
+            column_name = column.get("name")
+            if not isinstance(column_name, str):
+                continue
+            kind = classify_field_name(column_name)
+            if kind is not None:
+                out.append(SchemaClassification(
+                    f"{table_name}.{column_name}", kind, 0.7, "name"))
+    return sorted(out, key=lambda c: c.path)
+
+
 def _luhn_valid(digits: list[int]) -> bool:
     if not digits:
         return False

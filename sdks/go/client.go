@@ -872,6 +872,62 @@ func ClassifySchema(schema any) []SchemaClassification {
 	return out
 }
 
+// InventoryDatabaseSchema provides DISC-002 database field inventory
+// from caller-supplied metadata. The caller exports database schema
+// metadata (for example from information_schema) in the shape
+// {"tables":[{"name":"users","columns":[{"name":"email_address","type":"varchar"}]}]}
+// and passes it here; this function reads no database and no values —
+// metadata only, so it needs minimal access. Each column name is
+// classified with ClassifyFieldName, and classifying columns are
+// emitted as SchemaClassification{Path: table+"."+column, Kind,
+// Confidence 0.7, Basis "name"}, sorted by Path. These are advisory
+// name-based hints at 0.7 confidence, so verify with content scanning
+// before acting. Malformed shapes (a non-map document, missing or
+// non-array tables or columns, and non-string names) are skipped,
+// never errors.
+func InventoryDatabaseSchema(document any) []SchemaClassification {
+	root, ok := document.(map[string]any)
+	if !ok {
+		return nil
+	}
+	tables, ok := root["tables"].([]any)
+	if !ok {
+		return nil
+	}
+	var out []SchemaClassification
+	for _, tableRaw := range tables {
+		table, ok := tableRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		tableName, ok := table["name"].(string)
+		if !ok || tableName == "" {
+			continue
+		}
+		columns, ok := table["columns"].([]any)
+		if !ok {
+			continue
+		}
+		for _, columnRaw := range columns {
+			column, ok := columnRaw.(map[string]any)
+			if !ok {
+				continue
+			}
+			columnName, ok := column["name"].(string)
+			if !ok || columnName == "" {
+				continue
+			}
+			kind, ok := ClassifyFieldName(columnName)
+			if !ok {
+				continue
+			}
+			out = append(out, SchemaClassification{Path: tableName + "." + columnName, Kind: kind, Confidence: 0.7, Basis: "name"})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
 func luhnValid(digits []byte) bool {
 	if len(digits) == 0 {
 		return false

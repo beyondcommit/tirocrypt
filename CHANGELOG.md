@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added database field inventory (`inventory_database_schema`) to all SDKs: classifies column names from caller-supplied schema metadata, reading no database and no values.
+
 - Added protection evaluation (`evaluate_protection`) to all SDKs: aggregates missed entities and policy-left-exposed findings with recall over caller-labeled synthetic fixtures.
 
 - Added training-dataset protection (`protect_json_dataset`) to all SDKs: applies the prompt-protection policy to every string in structured records with dataset-consistent pseudonyms and per-field findings, without mutating the input.

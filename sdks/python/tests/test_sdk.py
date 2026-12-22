@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -207,6 +207,54 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual(classify_schema("not a schema"), [])
         self.assertEqual(classify_schema(None), [])
         self.assertEqual(classify_schema([]), [])
+
+    def test_inventory_database_schema(self):
+        document = {"tables": [
+            {"name": "users", "columns": [
+                {"name": "email_address", "type": "varchar"},
+                {"name": "id", "type": "integer"},
+                {"name": "card_number", "type": "varchar"},
+            ]},
+            {"name": "orders", "columns": [
+                {"name": "phone", "type": "varchar"},
+                {"name": "total", "type": "numeric"},
+            ]},
+        ]}
+        got = inventory_database_schema(document)
+        self.assertEqual(got, [
+            SchemaClassification("orders.phone", PiiKind.PHONE, 0.7, "name"),
+            SchemaClassification("users.card_number", PiiKind.CREDIT_CARD, 0.7, "name"),
+            SchemaClassification("users.email_address", PiiKind.EMAIL, 0.7, "name"),
+        ])
+        self.assertEqual([(c.path, c.kind, c.confidence, c.basis) for c in got], [
+            ("orders.phone", PiiKind.PHONE, 0.7, "name"),
+            ("users.card_number", PiiKind.CREDIT_CARD, 0.7, "name"),
+            ("users.email_address", PiiKind.EMAIL, 0.7, "name"),
+        ])
+
+    def test_inventory_database_schema_malformed(self):
+        malformed = [
+            None, [], "schema", 42, {},
+            {"tables": None},
+            {"tables": {}},
+            {"tables": "users"},
+            {"tables": [None, "x", [], {"name": 1, "columns": []},
+                        {"name": "t"}, {"name": "t", "columns": {}},
+                        {"name": "t", "columns": [
+                            None, "x", {}, {"name": 1}, {"name": None}]}]},
+        ]
+        for bad in malformed:
+            self.assertEqual(inventory_database_schema(bad), [], msg=repr(bad))
+        mixed = {"tables": [
+            {"name": "users", "columns": [
+                {"name": "email_address"}, "bad", {}]},
+            "junk",
+            {"name": "orders", "columns": [{"name": "phone"}]},
+        ]}
+        self.assertEqual(inventory_database_schema(mixed), [
+            SchemaClassification("orders.phone", PiiKind.PHONE, 0.7, "name"),
+            SchemaClassification("users.email_address", PiiKind.EMAIL, 0.7, "name"),
+        ])
 
     def test_protect_text_prompt_policy(self):
         text = ("Email ada@example.com, card 4111 1111 1111 1111, "

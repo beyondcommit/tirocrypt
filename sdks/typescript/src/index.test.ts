@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -592,6 +592,55 @@ test("classifySchema DISC-001", () => {
   assert.deepEqual(classifySchema(null), []);
   assert.deepEqual(classifySchema([]), []);
   assert.deepEqual(classifySchema(42), []);
+});
+
+test("inventoryDatabaseSchema DISC-002", () => {
+  const document = {
+    tables: [
+      {
+        name: "users",
+        columns: [
+          { name: "email_address", type: "varchar" },
+          { name: "id", type: "bigint" },
+          { name: "card_number", type: "varchar" },
+        ],
+      },
+      {
+        name: "orders",
+        columns: [
+          { name: "phone", type: "text" },
+          { name: "total", type: "numeric" },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(inventoryDatabaseSchema(document), [
+    { path: "orders.phone", kind: "phone", confidence: 0.7, basis: "name" },
+    { path: "users.card_number", kind: "credit_card", confidence: 0.7, basis: "name" },
+    { path: "users.email_address", kind: "email", confidence: 0.7, basis: "name" },
+  ]);
+  assert.deepEqual(inventoryDatabaseSchema(null), []);
+  assert.deepEqual(inventoryDatabaseSchema({ tables: {} }), []);
+  assert.deepEqual(
+    inventoryDatabaseSchema({
+      tables: [{ name: "users", columns: [{ type: "varchar" }] }],
+    }),
+    [],
+  );
+  // Malformed entries are skipped while valid columns are still reported.
+  assert.deepEqual(
+    inventoryDatabaseSchema({
+      tables: [
+        { name: "users", columns: [{ name: "email_address" }, "bad", {}] },
+        "junk",
+        { name: "orders", columns: [{ name: "phone" }] },
+      ],
+    }),
+    [
+      { path: "orders.phone", kind: "phone", confidence: 0.7, basis: "name" },
+      { path: "users.email_address", kind: "email", confidence: 0.7, basis: "name" },
+    ],
+  );
 });
 
 test("decryptLocal rejects foreign and malformed envelopes without network", async () => {

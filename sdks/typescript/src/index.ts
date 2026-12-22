@@ -626,6 +626,35 @@ export function classifySchema(schema: unknown): SchemaClassification[] {
   return out;
 }
 
+/** DISC-002 database field inventory from caller-supplied database schema
+ * metadata, shaped like `{"tables":[{"name":"users","columns":[{"name":"email_address","type":"varchar"}]}]}`.
+ * Metadata only — reads no database and no values. Each column name is
+ * classified with `classifyFieldName` and emitted as
+ * `{path: table + "." + column, kind, confidence: 0.7, basis: "name"}`,
+ * sorted by path. These are advisory 0.7 name hints, weaker than content
+ * evidence, so verify with content scanning before acting. Malformed
+ * shapes are skipped, never errors. */
+export function inventoryDatabaseSchema(document: unknown): SchemaClassification[] {
+  if (!isPlainObject(document)) return [];
+  if (!Array.isArray(document.tables)) return [];
+  const out: SchemaClassification[] = [];
+  for (const table of document.tables) {
+    if (!isPlainObject(table)) continue;
+    if (typeof table.name !== "string") continue;
+    if (!Array.isArray(table.columns)) continue;
+    for (const column of table.columns) {
+      if (!isPlainObject(column)) continue;
+      if (typeof column.name !== "string") continue;
+      const kind = classifyFieldName(column.name);
+      if (kind !== null) {
+        out.push({ path: `${table.name}.${column.name}`, kind, confidence: 0.7, basis: "name" });
+      }
+    }
+  }
+  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
+
 interface ScanChar { ch: string; byte: number }
 
 function scanChars(text: string): ScanChar[] {

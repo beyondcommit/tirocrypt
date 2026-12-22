@@ -329,6 +329,61 @@ func TestClassifySchema(t *testing.T) {
 	}
 }
 
+func TestInventoryDatabaseSchema(t *testing.T) {
+	document := map[string]any{
+		"tables": []any{
+			map[string]any{
+				"name": "users",
+				"columns": []any{
+					map[string]any{"name": "email_address", "type": "varchar"},
+					map[string]any{"name": "id", "type": "bigint"},
+					map[string]any{"name": "card_number", "type": "varchar"},
+				},
+			},
+			map[string]any{
+				"name": "orders",
+				"columns": []any{
+					map[string]any{"name": "phone", "type": "varchar"},
+					map[string]any{"name": "total", "type": "numeric"},
+				},
+			},
+		},
+	}
+	got := InventoryDatabaseSchema(document)
+	want := []SchemaClassification{
+		{Path: "orders.phone", Kind: PiiPhone, Confidence: 0.7, Basis: "name"},
+		{Path: "users.card_number", Kind: PiiCreditCard, Confidence: 0.7, Basis: "name"},
+		{Path: "users.email_address", Kind: PiiEmail, Confidence: 0.7, Basis: "name"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("InventoryDatabaseSchema: got %+v want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("entry %d: got %+v want %+v", i, got[i], want[i])
+		}
+	}
+	if got := InventoryDatabaseSchema(nil); len(got) != 0 {
+		t.Fatalf("nil document must return empty: %+v", got)
+	}
+	if got := InventoryDatabaseSchema(map[string]any{"tables": map[string]any{}}); len(got) != 0 {
+		t.Fatalf("non-array tables must return empty: %+v", got)
+	}
+	withoutName := map[string]any{
+		"tables": []any{
+			map[string]any{
+				"name": "users",
+				"columns": []any{
+					map[string]any{"type": "varchar"},
+				},
+			},
+		},
+	}
+	if got := InventoryDatabaseSchema(withoutName); len(got) != 0 {
+		t.Fatalf("column without name must be skipped: %+v", got)
+	}
+}
+
 func TestProtectTextPromptPolicy(t *testing.T) {
 	text := "Email ada@example.com, card 4111 1111 1111 1111, SSN 078-05-1120, call (415) 555-0132."
 	key := make([]byte, 32)

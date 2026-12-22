@@ -507,6 +507,56 @@ pub fn classify_schema(schema: &serde_json::Value) -> Vec<SchemaClassification> 
     out
 }
 
+/// Inventory PII-bearing fields from caller-supplied database schema
+/// metadata (DISC-002), shaped like an `information_schema` export:
+/// `{"tables": [{"name": "users", "columns": [{"name": "email", "type": "text"}]}]}`.
+/// Each column name is classified with `classify_field_name` at 0.7
+/// confidence (`basis: name`), reported as `table.column`, sorted by
+/// path. This reads metadata only — no database, no values — and the
+/// hints are advisory: verify with content scanning (`scan_json` /
+/// `scan_text`) before acting. Malformed shapes are skipped, never
+/// errors.
+pub fn inventory_database_schema(document: &serde_json::Value) -> Vec<SchemaClassification> {
+    let mut out = Vec::new();
+    let Some(tables) = document
+        .as_object()
+        .and_then(|d| d.get("tables"))
+        .and_then(|t| t.as_array())
+    else {
+        return out;
+    };
+    for table in tables {
+        let Some(table_obj) = table.as_object() else {
+            continue;
+        };
+        let (Some(table_name), Some(columns)) = (
+            table_obj.get("name").and_then(|n| n.as_str()),
+            table_obj.get("columns").and_then(|c| c.as_array()),
+        ) else {
+            continue;
+        };
+        for column in columns {
+            let Some(column_name) = column
+                .as_object()
+                .and_then(|c| c.get("name"))
+                .and_then(|n| n.as_str())
+            else {
+                continue;
+            };
+            if let Some(kind) = classify_field_name(column_name) {
+                out.push(SchemaClassification {
+                    path: format!("{table_name}.{column_name}"),
+                    kind,
+                    confidence: 0.7,
+                    basis: ClassificationBasis::Name,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
 /// One labeled case for scanner evaluation. `expected` is the ground
 /// truth kind multiset for `text` — use synthetic or authorized
 /// fixtures only, never real customer data.
@@ -2481,6 +2531,38 @@ mod tests {
             .inspect_tokens("ns", "k", &[&future, "not-a-token"], b"ctx")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn inventory_database_schema_classifies_columns() {
+        let doc = serde_json::json!({"tables": [
+            {"name": "users", "columns": [
+                {"name": "email_address", "type": "varchar"},
+                {"name": "id", "type": "bigint"},
+                {"name": "card_number", "type": "varchar"}
+            ]},
+            {"name": "orders", "columns": [
+                {"name": "phone", "type": "text"},
+                {"name": "total", "type": "numeric"}
+            ]},
+            {"name": "broken"},
+            "junk"
+        ]});
+        let inventory = inventory_database_schema(&doc);
+        let got: Vec<(&str, PiiKind)> = inventory
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("orders.phone", PiiKind::Phone),
+                ("users.card_number", PiiKind::CreditCard),
+                ("users.email_address", PiiKind::Email),
+            ]
+        );
+        assert!(inventory_database_schema(&serde_json::json!({"tables": {}})).is_empty());
+        assert!(inventory_database_schema(&serde_json::json!(null)).is_empty());
     }
 
     #[test]
