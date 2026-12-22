@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `tirocrypt-cli transform csv`: bounded CSV file transformation (RFC 4180 subset, normalized quoting) sharing the JSON transform's atomic output and fail-closed behavior.
+
 - Added `tirocrypt-cli transform json`: bounded JSON file transformation that encrypts or decrypts one selected field across every record, fails closed on missing or non-string fields before any transform call, and writes output atomically without changing existing file permissions.
 
 - Documented an offline (air-gapped) upgrade procedure in `docs/releases.md`: verify on a connected machine, transfer images by digest, re-verify after transfer, and upgrade with digest-pinned Helm or verified binary archives.
