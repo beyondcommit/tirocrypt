@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added Rust SDK JSON Schema subset validation before structured field transforms.
+
 - Mirrored the deterministic synthetic data generator across the Go, TypeScript, and Python SDKs.
 
 - Added a deterministic Rust SDK synthetic data generator for non-production fixtures.

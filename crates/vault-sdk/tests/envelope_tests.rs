@@ -142,6 +142,69 @@ async fn transform_json_protects_selected_field_and_rejects_unsafe_selectors() {
 }
 
 #[tokio::test]
+async fn transform_json_with_schema_validates_before_transform() {
+    let client = Client::new(ClientConfig {
+        base_url: "http://127.0.0.1:1".into(),
+        ..ClientConfig::default()
+    })
+    .unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["customer"],
+        "properties": {
+            "customer": {
+                "type": "object",
+                "required": ["email"],
+                "properties": {"email": {"type": "string"}}
+            },
+            "amount": {"type": "integer"}
+        }
+    });
+    let request = |path: &'static str| TransformJsonRequest {
+        namespace: "ns",
+        key: "k",
+        path,
+        aad: b"",
+        method: &TransformMethod::Redact,
+        pseudonym_key: None,
+    };
+
+    let mut document = serde_json::json!({"customer": {"email": "a@example.com"}, "amount": 42});
+    client
+        .transform_json_with_schema(&mut document, &schema, request("customer.email"))
+        .await
+        .unwrap();
+    assert_eq!(document["customer"]["email"], "***");
+
+    // Missing required property and type mismatch fail without mutation.
+    for bad in [
+        serde_json::json!({"customer": {}, "amount": 42}),
+        serde_json::json!({"customer": {"email": 7}, "amount": 42}),
+        serde_json::json!({"customer": {"email": "a@example.com"}, "amount": "42"}),
+    ] {
+        let mut doc = bad.clone();
+        let err = client
+            .transform_json_with_schema(&mut doc, &schema, request("customer.email"))
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(doc, bad);
+    }
+
+    // Unsupported schema types fail closed.
+    let mut doc = serde_json::json!({"customer": {"email": "a@example.com"}});
+    let err = client
+        .transform_json_with_schema(
+            &mut doc,
+            &serde_json::json!({"type": "date-time"}),
+            request("customer.email"),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported"), "got: {err}");
+}
+
+#[tokio::test]
 async fn decrypt_local_rejects_malformed_envelope() {
     let client = Client::new(ClientConfig::default()).unwrap();
     let err = client

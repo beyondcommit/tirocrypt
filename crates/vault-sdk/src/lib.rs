@@ -523,6 +523,20 @@ impl Client {
         Ok(output)
     }
 
+    /// Validate `document` against a JSON Schema subset, then protect the
+    /// selected field. Supported keywords: `type` (`object`, `string`,
+    /// `number`, `integer`, `boolean`, `array`), `required`, and nested
+    /// `properties`. Unsupported types fail closed.
+    pub async fn transform_json_with_schema(
+        &self,
+        document: &mut serde_json::Value,
+        schema: &serde_json::Value,
+        request: TransformJsonRequest<'_>,
+    ) -> Result<TransformOutput> {
+        validate_json_schema(document, schema, "$")?;
+        self.transform_json(document, request).await
+    }
+
     /// Fetch (or reuse) a data key for local envelope encryption.
     async fn data_key(
         &self,
@@ -657,6 +671,75 @@ impl Client {
         };
         open_local(&dek, namespace, key, &sealed, aad)
     }
+}
+
+/// Validate a value against the supported JSON Schema subset (see
+/// `Client::transform_json_with_schema`). Fails closed on unsupported
+/// schema types and on any type/required mismatch.
+pub fn validate_json_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+    path: &str,
+) -> Result<()> {
+    let schema_obj = schema.as_object().ok_or_else(|| {
+        SdkError::InvalidInput(format!("schema at {path} must be an object"))
+    })?;
+    if let Some(kind) = schema_obj.get("type") {
+        let kind = kind.as_str().ok_or_else(|| {
+            SdkError::InvalidInput(format!("schema type at {path} must be a string"))
+        })?;
+        let matches = match kind {
+            "object" => value.is_object(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "array" => value.is_array(),
+            "null" => value.is_null(),
+            other => {
+                return Err(SdkError::InvalidInput(format!(
+                    "unsupported JSON Schema type '{other}' at {path}"
+                )))
+            }
+        };
+        if !matches {
+            return Err(SdkError::InvalidInput(format!(
+                "value at {path} does not match schema type '{kind}'"
+            )));
+        }
+    }
+    if value.is_object() {
+        if let Some(required) = schema_obj.get("required") {
+            let required = required.as_array().ok_or_else(|| {
+                SdkError::InvalidInput(format!("schema required at {path} must be an array"))
+            })?;
+            for name in required {
+                let name = name.as_str().ok_or_else(|| {
+                    SdkError::InvalidInput(format!(
+                        "schema required entry at {path} must be a string"
+                    ))
+                })?;
+                if value.get(name).is_none() {
+                    return Err(SdkError::InvalidInput(format!(
+                        "value at {path} is missing required property '{name}'"
+                    )));
+                }
+            }
+        }
+        if let Some(properties) = schema_obj.get("properties") {
+            let properties = properties.as_object().ok_or_else(|| {
+                SdkError::InvalidInput(format!(
+                    "schema properties at {path} must be an object"
+                ))
+            })?;
+            for (name, sub_schema) in properties {
+                if let Some(sub_value) = value.get(name) {
+                    validate_json_schema(sub_value, sub_schema, &format!("{path}.{name}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn seal_local(
