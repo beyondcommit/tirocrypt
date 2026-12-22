@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `tirocrypt-cli transform json`: bounded JSON file transformation that encrypts or decrypts one selected field across every record, fails closed on missing or non-string fields before any transform call, and writes output atomically without changing existing file permissions.
+
 - Documented an offline (air-gapped) upgrade procedure in `docs/releases.md`: verify on a connected machine, transfer images by digest, re-verify after transfer, and upgrade with digest-pinned Helm or verified binary archives.
 
 - Added data lineage (`data_lineage`) to all SDKs: maps each PII-bearing field to its kind, evidence basis, and recommended transform from non-sensitive metadata, omitting already-protected fields.

@@ -260,7 +260,7 @@ flowchart TD
 
 ### Connector sequence
 
-1. JSON and CSV command-line/file transformations; bounded streaming and recoverable output.
+1. JSON and CSV command-line/file transformations; bounded streaming and recoverable output. (JSON ships as `tirocrypt-cli transform json`: dotted-selector encrypt/decrypt across records, `--max-records`/`--max-bytes` bounds with a bounded read, fail-closed per-record validation before any transform call, and atomic temp-file-plus-rename output that preserves existing permissions; CSV and true streaming do not ship yet.)
 2. PostgreSQL as the relational reference integration.
 3. Kafka and Kafka Connect as the event reference integration.
 4. Object storage and Parquet batch transforms.

@@ -127,6 +127,11 @@ pub enum Command {
     Decrypt(DecryptArgs),
     /// Rewrap ciphertext to the current key version.
     Rewrap(RewrapArgs),
+    /// Transform structured files (G6 connector sequence, JSON first).
+    Transform {
+        #[command(subcommand)]
+        cmd: TransformCommand,
+    },
     /// Generate or decrypt envelope data keys.
     Datakey {
         #[command(subcommand)]
@@ -235,6 +240,48 @@ pub enum NsCommand {
     },
     /// Get namespace details.
     Get { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TransformCommand {
+    /// Encrypt (default) or decrypt (--decrypt) one selected string
+    /// field across every record of a JSON file. The document is a
+    /// record object or an array of record objects; the selector is a
+    /// dotted field path relative to each record. Fails closed when
+    /// any record lacks the field or it is not a string. Output is
+    /// written atomically (temp file + rename) only on full success.
+    Json(TransformJsonArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TransformJsonArgs {
+    /// Key specification name used for every record.
+    #[arg(long)]
+    pub key: String,
+    /// Dotted field selector, e.g. `user.email`.
+    #[arg(long)]
+    pub selector: String,
+    /// Decrypt the selected field instead of encrypting it.
+    #[arg(long)]
+    pub decrypt: bool,
+    /// Input JSON file.
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Output JSON file (replaced atomically on success).
+    #[arg(long)]
+    pub output: PathBuf,
+    /// UTF-8 Additional Authenticated Data.
+    #[arg(long)]
+    pub aad: Option<String>,
+    /// Base64-encoded Additional Authenticated Data.
+    #[arg(long)]
+    pub aad_b64: Option<String>,
+    /// Maximum number of records (root array length, or 1).
+    #[arg(long, default_value_t = 10_000)]
+    pub max_records: usize,
+    /// Maximum input size in bytes.
+    #[arg(long, default_value_t = 16 * 1024 * 1024)]
+    pub max_bytes: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -930,6 +977,164 @@ fn build_key_posture(
         "by_state": by_state,
         "finding_count": findings.len(),
         "findings": findings,
+    })
+}
+
+/// Parse a dotted field selector for `transform json`. Segments must
+/// be non-empty and may not contain array syntax or whitespace.
+fn parse_json_selector(selector: &str) -> Result<Vec<String>, String> {
+    let segments: Vec<String> = selector.split('.').map(str::to_string).collect();
+    if segments.iter().any(|s| {
+        s.is_empty()
+            || s.chars()
+                .any(|c| c.is_whitespace() || matches!(c, '[' | ']'))
+    }) {
+        return Err(format!(
+            "invalid selector '{selector}': expected dotted field names like 'user.email'"
+        ));
+    }
+    Ok(segments)
+}
+
+fn json_records(document: &Value, max_records: usize) -> Result<Vec<&Value>, String> {
+    let records: Vec<&Value> = match document {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![document],
+        _ => return Err("JSON document must be an object or an array of objects".into()),
+    };
+    if records.len() > max_records {
+        return Err(format!(
+            "document has {} records, exceeding --max-records {max_records}",
+            records.len()
+        ));
+    }
+    if records.iter().any(|r| !r.is_object()) {
+        return Err("every JSON record must be an object".into());
+    }
+    Ok(records)
+}
+
+fn navigate<'a>(record: &'a Value, selector: &[String]) -> Option<&'a Value> {
+    let mut current = record;
+    for segment in selector {
+        current = current.as_object()?.get(segment)?;
+    }
+    Some(current)
+}
+
+/// Collect the selected string from every record, in record order.
+/// Fails closed before any transform call when a record lacks the
+/// field or it is not a string.
+fn collect_json_targets(
+    document: &Value,
+    selector: &[String],
+    max_records: usize,
+) -> Result<Vec<String>, String> {
+    let mut targets = Vec::new();
+    for (index, record) in json_records(document, max_records)?.iter().enumerate() {
+        let leaf = navigate(record, selector).ok_or_else(|| {
+            format!("record {index} has no field at selector '{}'", selector.join("."))
+        })?;
+        let text = leaf.as_str().ok_or_else(|| {
+            format!(
+                "record {index} field at selector '{}' is not a string",
+                selector.join(".")
+            )
+        })?;
+        targets.push(text.to_string());
+    }
+    Ok(targets)
+}
+
+/// Write transformed outputs back into the document at the selector,
+/// in the same record order `collect_json_targets` used.
+fn apply_json_targets(
+    document: &mut Value,
+    selector: &[String],
+    outputs: &[String],
+    max_records: usize,
+) -> Result<(), String> {
+    // Re-collect via mutable navigation; lengths must match exactly.
+    fn navigate_mut<'a>(record: &'a mut Value, selector: &[String]) -> Option<&'a mut Value> {
+        let mut current = record;
+        for segment in selector {
+            current = current.as_object_mut()?.get_mut(segment)?;
+        }
+        Some(current)
+    }
+    let mut records: Vec<&mut Value> = match document {
+        Value::Array(items) => items.iter_mut().collect(),
+        Value::Object(_) => vec![document],
+        _ => return Err("JSON document must be an object or an array of objects".into()),
+    };
+    if records.len() > max_records || records.len() != outputs.len() {
+        return Err(format!(
+            "transform output count {} does not match record count {}",
+            outputs.len(),
+            records.len()
+        ));
+    }
+    for (index, (record, output)) in records.iter_mut().zip(outputs).enumerate() {
+        let leaf = navigate_mut(record, selector).ok_or_else(|| {
+            format!("record {index} has no field at selector '{}'", selector.join("."))
+        })?;
+        *leaf = Value::String(output.clone());
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` atomically: an exclusively created
+/// temp file (random name, never following symlinks or truncating an
+/// existing file) in the same directory, synced, given the existing
+/// output's permissions when there is one, then renamed. On failure
+/// the previous output is untouched and the temp file is removed.
+fn write_file_atomic(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut tmp = std::path::PathBuf::new();
+    let mut file = None;
+    for _ in 0..16 {
+        tmp = std::path::PathBuf::from(format!(
+            "{}.tmp-{}",
+            path.display(),
+            Uuid::new_v4().simple()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temporary output '{}': {e}",
+                    tmp.display()
+                ))
+            }
+        }
+    }
+    let mut file = file.ok_or("failed to create a unique temporary output file")?;
+    let write_result = file
+        .write_all(contents)
+        .and_then(|()| file.sync_all());
+    if let Err(e) = write_result {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to write temporary output '{}': {e}",
+            tmp.display()
+        ));
+    }
+    if let Ok(existing) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, existing.permissions());
+    }
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to replace output '{}': {e}", path.display())
     })
 }
 
@@ -2167,6 +2372,112 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 .await?;
             print_json(&res)
         }
+        Command::Transform { cmd } => match cmd {
+            TransformCommand::Json(args) => {
+                let selector = parse_json_selector(&args.selector)?;
+                let metadata = std::fs::metadata(&args.input).map_err(|e| {
+                    format!("failed to read input '{}': {e}", args.input.display())
+                })?;
+                if metadata.len() > args.max_bytes {
+                    return Err(format!(
+                        "input '{}' is {} bytes, exceeding --max-bytes {}",
+                        args.input.display(),
+                        metadata.len(),
+                        args.max_bytes
+                    ));
+                }
+                // Bounded read: the metadata check above is a fast
+                // path only; the actual byte count is enforced here so
+                // a growing or special file cannot bypass the bound.
+                let mut raw = String::new();
+                let read = std::fs::File::open(&args.input)
+                    .map_err(|e| {
+                        format!("failed to read input '{}': {e}", args.input.display())
+                    })?
+                    .take(args.max_bytes + 1)
+                    .read_to_string(&mut raw)
+                    .map_err(|e| {
+                        format!("failed to read input '{}': {e}", args.input.display())
+                    })?;
+                if read as u64 > args.max_bytes {
+                    return Err(format!(
+                        "input '{}' exceeds --max-bytes {}",
+                        args.input.display(),
+                        args.max_bytes
+                    ));
+                }
+                let mut document: Value = serde_json::from_str(&raw).map_err(|e| {
+                    format!("invalid JSON in '{}': {e}", args.input.display())
+                })?;
+                // Validate every record before any transform call.
+                let targets = collect_json_targets(&document, &selector, args.max_records)?;
+                let aad = resolve_aad_b64(args.aad, args.aad_b64)?;
+                let mut outputs = Vec::with_capacity(targets.len());
+                for (index, target) in targets.iter().enumerate() {
+                    let output = if args.decrypt {
+                        let mut body = json!({ "ciphertext": target });
+                        if let Some(a) = &aad {
+                            body["aad"] = json!(a);
+                        }
+                        let res = client
+                            .post_json(
+                                &format!(
+                                    "/v1/namespaces/{namespace}/keys/{}/decrypt",
+                                    args.key
+                                ),
+                                &body,
+                                true,
+                            )
+                            .await
+                            .map_err(|e| format!("record {index} decrypt failed: {e}"))?;
+                        let b64 = res.get("plaintext").and_then(Value::as_str).ok_or_else(|| {
+                            format!("record {index}: missing plaintext in decrypt response")
+                        })?;
+                        let decoded = STANDARD.decode(b64).map_err(|e| {
+                            format!("record {index}: invalid base64 in decrypt response: {e}")
+                        })?;
+                        String::from_utf8(decoded).map_err(|_| {
+                            format!("record {index} decrypted value is not valid UTF-8")
+                        })?
+                    } else {
+                        let mut body = json!({ "plaintext": STANDARD.encode(target.as_bytes()) });
+                        if let Some(a) = &aad {
+                            body["aad"] = json!(a);
+                        }
+                        let res = client
+                            .post_json(
+                                &format!(
+                                    "/v1/namespaces/{namespace}/keys/{}/encrypt",
+                                    args.key
+                                ),
+                                &body,
+                                true,
+                            )
+                            .await
+                            .map_err(|e| format!("record {index} encrypt failed: {e}"))?;
+                        res.get("ciphertext")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                format!("record {index}: missing ciphertext in encrypt response")
+                            })?
+                            .to_string()
+                    };
+                    outputs.push(output);
+                }
+                apply_json_targets(&mut document, &selector, &outputs, args.max_records)?;
+                let mut serialized = serde_json::to_string(&document)
+                    .map_err(|e| format!("failed to serialize transformed document: {e}"))?;
+                serialized.push('\n');
+                write_file_atomic(&args.output, serialized.as_bytes())?;
+                print_json(&json!({
+                    "input": args.input.display().to_string(),
+                    "output": args.output.display().to_string(),
+                    "selector": args.selector,
+                    "mode": if args.decrypt { "decrypt" } else { "encrypt" },
+                    "records": outputs.len(),
+                }))
+            }
+        },
         Command::Datakey { cmd } => match cmd {
             DatakeyCommand::Generate {
                 key_spec,
@@ -2405,6 +2716,73 @@ mod tests {
             policy_apply_action(Some(&json!({ "rules": [] })), &rules),
             PolicyApplyAction::Update
         );
+    }
+
+    #[test]
+    fn json_transform_collect_apply_and_bounds() {
+        let selector = parse_json_selector("user.email").unwrap();
+        assert!(parse_json_selector("").is_err());
+        assert!(parse_json_selector("a..b").is_err());
+        assert!(parse_json_selector("a[0]").is_err());
+        let doc = json!([
+            {"user": {"email": "a@example.com"}},
+            {"user": {"email": "b@example.com"}}
+        ]);
+        assert_eq!(
+            collect_json_targets(&doc, &selector, 10).unwrap(),
+            vec!["a@example.com".to_string(), "b@example.com".to_string()]
+        );
+        let mut out = doc.clone();
+        apply_json_targets(
+            &mut out,
+            &selector,
+            &["tc:v1:x".into(), "tc:v1:y".into()],
+            10,
+        )
+        .unwrap();
+        assert_eq!(out[0]["user"]["email"], "tc:v1:x");
+        assert_eq!(out[1]["user"]["email"], "tc:v1:y");
+        // Single-object document and fail-closed record checks.
+        let single = json!({"user": {"email": "a@example.com"}});
+        assert_eq!(collect_json_targets(&single, &selector, 1).unwrap().len(), 1);
+        assert!(collect_json_targets(&json!([{"user": {}}]), &selector, 10)
+            .unwrap_err()
+            .contains("record 0"));
+        assert!(collect_json_targets(&json!([{"user": {"email": 3}}]), &selector, 10)
+            .unwrap_err()
+            .contains("not a string"));
+        assert!(collect_json_targets(&doc, &selector, 1)
+            .unwrap_err()
+            .contains("max-records"));
+        assert!(collect_json_targets(&json!(42), &selector, 10).is_err());
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_and_preserves_permissions() {
+        let dir = std::env::temp_dir().join(format!("tc-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.json");
+        std::fs::write(&out, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        write_file_atomic(&out, b"new-contents").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new-contents");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "existing permissions must be preserved");
+        }
+        // No temp residue remains in the directory.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["out.json".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
