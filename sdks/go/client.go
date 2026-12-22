@@ -1376,6 +1376,83 @@ func ProtectText(text string, policy PromptPolicy, pseudonymKey []byte, context 
 	return ProtectedText{Text: output, Findings: findings}, nil
 }
 
+// ProtectedDataset is the result of ProtectJSONDataset: the transformed
+// document plus every finding, whose paths and spans mirror ScanJSON.
+type ProtectedDataset struct {
+	Document any
+	Findings []PiiFieldFinding
+}
+
+// ProtectJSONDataset applies training-dataset masking/pseudonymization
+// (AI-006) to a JSON document: it deep-copies the document and runs
+// ProtectText on every string value in the copy, so the input document
+// is never mutated. One context covers the whole dataset, so passing
+// the same context for a dataset gives consistent pseudonyms for the
+// same value across records. Object keys are walked in sorted order,
+// matching ScanJSON, so findings are deterministic; each finding's
+// Path is the dotted path ScanJSON would report ("a.b", "a[0].b") and
+// its span and confidence are relative to the string it was found in.
+// Detection cannot guarantee complete privacy: recognizers miss
+// values (for example unformatted phone numbers and free-form
+// secrets), so findings are not proof the output is free of sensitive
+// data. This transforms data; it does not approve any export or other
+// use of the protected dataset.
+func ProtectJSONDataset(document any, policy PromptPolicy, pseudonymKey []byte, context string) (ProtectedDataset, error) {
+	var findings []PiiFieldFinding
+	var walk func(v any, path string) (any, error)
+	walk = func(v any, path string) (any, error) {
+		switch node := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(node))
+			for k := range node {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			out := make(map[string]any, len(node))
+			for _, k := range keys {
+				child := k
+				if path != "" {
+					child = path + "." + k
+				}
+				sub, err := walk(node[k], child)
+				if err != nil {
+					return nil, err
+				}
+				out[k] = sub
+			}
+			return out, nil
+		case []any:
+			out := make([]any, len(node))
+			for i, item := range node {
+				sub, err := walk(item, fmt.Sprintf("%s[%d]", path, i))
+				if err != nil {
+					return nil, err
+				}
+				out[i] = sub
+			}
+			return out, nil
+		case string:
+			protected, err := ProtectText(node, policy, pseudonymKey, context)
+			if err != nil {
+				return nil, err
+			}
+			for _, f := range protected.Findings {
+				findings = append(findings, PiiFieldFinding{
+					Path: path, Kind: f.Kind, Start: f.Start, End: f.End, Confidence: f.Confidence,
+				})
+			}
+			return protected.Text, nil
+		default:
+			return v, nil
+		}
+	}
+	transformed, err := walk(document, "")
+	if err != nil {
+		return ProtectedDataset{}, err
+	}
+	return ProtectedDataset{Document: transformed, Findings: findings}, nil
+}
+
 // TransformJSON protects one selected string field in a JSON document.
 // The dotted selector traverses objects only and rejects wildcards,
 // indexes, empty segments, and control characters.

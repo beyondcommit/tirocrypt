@@ -820,6 +820,90 @@ pub fn reidentify_text(text: &str, mapping: &[(&str, &str)]) -> String {
     output
 }
 
+/// Result of `protect_json_dataset`: the transformed document plus
+/// every finding (paths and spans mirror `scan_json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtectedDataset {
+    pub document: serde_json::Value,
+    pub findings: Vec<PiiFieldFinding>,
+}
+
+/// Protect a structured dataset (e.g. training records) by applying
+/// `protect_text` to every string value (AI-006). The input is never
+/// mutated. One `context` covers the whole dataset, so the same value
+/// pseudonymizes consistently across records. This transforms data;
+/// it does not approve any export, and detection cannot guarantee
+/// complete privacy: recognizers miss values (unformatted phone
+/// numbers, free-form secrets), so review findings before use.
+pub fn protect_json_dataset(
+    document: &serde_json::Value,
+    policy: &PromptPolicy,
+    pseudonym_key: Option<&[u8]>,
+    context: &str,
+) -> Result<ProtectedDataset> {
+    fn walk(
+        value: &serde_json::Value,
+        path: String,
+        policy: &PromptPolicy,
+        key: Option<&[u8]>,
+        context: &str,
+        findings: &mut Vec<PiiFieldFinding>,
+    ) -> Result<serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (name, sub) in map {
+                    let child = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    out.insert(name.clone(), walk(sub, child, policy, key, context, findings)?);
+                }
+                Ok(serde_json::Value::Object(out))
+            }
+            serde_json::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for (index, sub) in items.iter().enumerate() {
+                    out.push(walk(
+                        sub,
+                        format!("{path}[{index}]"),
+                        policy,
+                        key,
+                        context,
+                        findings,
+                    )?);
+                }
+                Ok(serde_json::Value::Array(out))
+            }
+            serde_json::Value::String(text) => {
+                let protected = protect_text(text, policy, key, context)?;
+                for finding in &protected.findings {
+                    findings.push(PiiFieldFinding {
+                        path: path.clone(),
+                        kind: finding.kind,
+                        start: finding.start,
+                        end: finding.end,
+                        confidence: finding.confidence,
+                    });
+                }
+                Ok(serde_json::Value::String(protected.text))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+    let mut findings = Vec::new();
+    let document = walk(
+        document,
+        String::new(),
+        policy,
+        pseudonym_key,
+        context,
+        &mut findings,
+    )?;
+    Ok(ProtectedDataset { document, findings })
+}
+
 #[derive(Debug)]
 pub enum SdkError {
     Http(String),
@@ -2341,6 +2425,34 @@ mod tests {
             .inspect_tokens("ns", "k", &[&future, "not-a-token"], b"ctx")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn protect_json_dataset_transforms_strings_and_reports_paths() {
+        let key = [3u8; 32];
+        let input = serde_json::json!([
+            {"email": "a@example.com", "note": "call 212-555-0147"},
+            {"email": "a@example.com"}
+        ]);
+        let original = input.clone();
+        let out = protect_json_dataset(&input, &PromptPolicy::default(), Some(&key), "training")
+            .unwrap();
+        assert_eq!(input, original, "input must not be mutated");
+        let first = out.document[0]["email"].as_str().unwrap();
+        let second = out.document[1]["email"].as_str().unwrap();
+        assert_eq!(first, second, "same value must pseudonymize consistently");
+        assert!(first.starts_with("tcpseudo:v1:"), "got: {first}");
+        assert_eq!(out.document[0]["note"], "call ********0147");
+        let paths: Vec<(&str, PiiKind)> = out
+            .findings
+            .iter()
+            .map(|f| (f.path.as_str(), f.kind))
+            .collect();
+        assert!(paths.contains(&("[0].email", PiiKind::Email)));
+        assert!(paths.contains(&("[0].note", PiiKind::Phone)));
+        assert!(paths.contains(&("[1].email", PiiKind::Email)));
+        // Pseudonymize without a key fails closed.
+        assert!(protect_json_dataset(&input, &PromptPolicy::default(), None, "training").is_err());
     }
 
     #[test]

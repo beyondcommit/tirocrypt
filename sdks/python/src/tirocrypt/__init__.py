@@ -6,6 +6,7 @@ DEK cache. Byte-compatible with the Rust SDK's ``tcsdk:v1:`` envelopes.
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 import re
@@ -906,6 +907,51 @@ def protect_text(text: str, policy: PromptPolicy | None = None,
                   + encoded[finding.end:]).decode()
         applied_from = finding.start
     return ProtectedText(output, findings)
+
+
+@dataclass(frozen=True)
+class ProtectedDataset:
+    document: object
+    findings: list
+
+
+def protect_json_dataset(document, policy: PromptPolicy | None = None,
+                         pseudonym_key: bytes | None = None,
+                         context: str = "") -> ProtectedDataset:
+    """AI-006 training-dataset masking/pseudonymization.
+
+    Deep-copies ``document`` and applies ``protect_text`` to every
+    string in the copy, so the caller's document is never mutated.
+    Pseudonyms are scoped by ``context`` (see ``protect_text``), so
+    the same context yields consistent pseudonyms for the same value
+    across records, which preserves joinability within a dataset
+    without restoring the raw value. Detection cannot guarantee
+    complete privacy: recognizers miss unformatted values and
+    free-form secrets, so findings are not proof that the output is
+    free of sensitive data. This transforms data; it does not approve
+    export or any other use of the protected dataset.
+    """
+    protected = copy.deepcopy(document)
+    findings: list = []
+
+    def walk(node, path: str):
+        if isinstance(node, dict):
+            for key, sub in node.items():
+                node[key] = walk(sub, f"{path}.{key}" if path else key)
+            return node
+        if isinstance(node, list):
+            for index, sub in enumerate(node):
+                node[index] = walk(sub, f"{path}[{index}]")
+            return node
+        if isinstance(node, str):
+            result = protect_text(node, policy, pseudonym_key, context)
+            for f in result.findings:
+                findings.append(
+                    PiiFieldFinding(path, f.kind, f.start, f.end, f.confidence))
+            return result.text
+        return node
+
+    return ProtectedDataset(walk(protected, ""), findings)
 
 
 class TransformKind:

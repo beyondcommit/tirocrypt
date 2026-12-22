@@ -295,7 +295,7 @@ Each connector must declare supported modes, metadata storage, consistency guara
 - [ ] AI-003: Open-source prompt gateway with workload/agent identities, narrowly scoped reveal permissions and provider-independent routing.
 - [ ] AI-004 (partial — all SDKs ship response re-identification via `reidentify_text` over protected output text, and model output can be inspected with the same `protect_text` pipeline as prompts; protected tool-call inputs/outputs do not): Model-output inspection, response re-identification and protected tool-call inputs/outputs.
 - [ ] AI-005: RAG ingestion and retrieval policy enforcement, vector database authorization and sensitive embedding risk assessment.
-- [ ] AI-006: Training dataset masking/pseudonymization and approved data export.
+- [ ] AI-006 (partial — all SDKs ship `protect_json_dataset`, which applies the prompt-protection pipeline to every string in structured training records with dataset-consistent pseudonyms and returns per-field findings without mutating the input; approved data export workflows do not ship, and the transform itself does not approve export): Training dataset masking/pseudonymization and approved data export.
 - [ ] AI-007: Redacted event tracking and evaluation of missed entities, malicious prompts, malicious documents, compromised agents and model-generated content.
 
 **Gate:** Security/IP review, synthetic evaluations for leakage and false negatives, trusted authorization outside the model, no arbitrary model-directed plaintext reveal. Explicitly document that pseudonymization and detection cannot guarantee complete privacy or prevent all disclosure.

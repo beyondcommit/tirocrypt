@@ -972,6 +972,54 @@ export async function protectText(
   return { text: output, findings };
 }
 
+export interface ProtectedJsonDataset {
+  document: unknown;
+  findings: PiiFieldFinding[];
+}
+
+/** AI-006 training-dataset masking/pseudonymization: return a deep copy
+ * of a JSON dataset with every string field transformed by `protectText`
+ * under `policy`, plus the findings (paths in `scanJson` style, never
+ * values beyond what `protectText` reports). The input is never mutated.
+ * Reusing the same `context` (and key) gives consistent pseudonyms for
+ * the same value across records, so joins and deduplication still work;
+ * a different context yields different pseudonyms. Detection cannot
+ * guarantee complete privacy: recognizers miss unformatted phones,
+ * free-form secrets, and other unrecognized sensitive data, so a clean
+ * result is not proof the dataset is anonymous. This transforms data;
+ * it does not approve export or any other use of the result. */
+export async function protectJsonDataset(
+  document: unknown,
+  policy: PromptPolicy,
+  pseudonymKey: Uint8Array | null = null,
+  context = "",
+): Promise<ProtectedJsonDataset> {
+  const findings: PiiFieldFinding[] = [];
+  const walk = async (node: unknown, path: string): Promise<unknown> => {
+    if (Array.isArray(node)) {
+      const copy: unknown[] = [];
+      for (const [i, item] of node.entries()) {
+        copy.push(await walk(item, `${path}[${i}]`));
+      }
+      return copy;
+    }
+    if (node && typeof node === "object") {
+      const copy: Record<string, unknown> = {};
+      for (const [key, sub] of Object.entries(node as Record<string, unknown>)) {
+        copy[key] = await walk(sub, path ? `${path}.${key}` : key);
+      }
+      return copy;
+    }
+    if (typeof node === "string") {
+      const protectedText = await protectText(node, policy, pseudonymKey ?? undefined, context);
+      for (const f of protectedText.findings) findings.push({ path, ...f });
+      return protectedText.text;
+    }
+    return node;
+  };
+  return { document: await walk(document, ""), findings };
+}
+
 /** Controlled re-identification for model output: restore only the
  * caller-supplied [pseudonym, original] pairs in `text`. The caller
  * holds the mapping only where re-identification is authorized.

@@ -377,6 +377,96 @@ func TestProtectTextPromptPolicy(t *testing.T) {
 	}
 }
 
+func TestProtectJSONDatasetTrainingRecords(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	records := []any{
+		map[string]any{"email": "a@example.com", "note": "call 212-555-0147"},
+		map[string]any{"email": "a@example.com"},
+	}
+	out, err := ProtectJSONDataset(records, DefaultPromptPolicy(), key, "training")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The input document is never mutated.
+	if records[0].(map[string]any)["email"] != "a@example.com" ||
+		records[0].(map[string]any)["note"] != "call 212-555-0147" ||
+		records[1].(map[string]any)["email"] != "a@example.com" {
+		t.Fatalf("input mutated: %v", records)
+	}
+	transformed, ok := out.Document.([]any)
+	if !ok || len(transformed) != 2 {
+		t.Fatalf("document: %T %v", out.Document, out.Document)
+	}
+	firstEmail := transformed[0].(map[string]any)["email"].(string)
+	secondEmail := transformed[1].(map[string]any)["email"].(string)
+	if firstEmail == "a@example.com" {
+		t.Fatalf("email not transformed: %q", firstEmail)
+	}
+	if !strings.HasPrefix(firstEmail, PseudonymPrefix) {
+		t.Fatalf("email not pseudonymized: %q", firstEmail)
+	}
+	if firstEmail != secondEmail {
+		t.Fatalf("same value must share one pseudonym: %q vs %q", firstEmail, secondEmail)
+	}
+	// ProtectText scopes pseudonyms "{context}:{kind}", so the shared
+	// pseudonym is the "training:email" one, not the "customer.email"
+	// vector asserted for Pseudonymize directly.
+	if expected, _ := Pseudonymize(key, "training:email", "a@example.com"); firstEmail != expected {
+		t.Fatalf("scoped pseudonym: got %q want %q", firstEmail, expected)
+	}
+	if got := transformed[0].(map[string]any)["note"]; got != "call ********0147" {
+		t.Fatalf("note: %q", got)
+	}
+	wantFindings := []struct {
+		path string
+		kind PiiKind
+	}{
+		{"[0].email", PiiEmail},
+		{"[0].note", PiiPhone},
+		{"[1].email", PiiEmail},
+	}
+	if len(out.Findings) != len(wantFindings) {
+		t.Fatalf("findings: %+v", out.Findings)
+	}
+	for i, want := range wantFindings {
+		if out.Findings[i].Path != want.path || out.Findings[i].Kind != want.kind {
+			t.Fatalf("finding %d: got %+v want %s/%s", i, out.Findings[i], want.path, want.kind)
+		}
+	}
+	// Spans are relative to the string the finding came from.
+	if f := out.Findings[0]; f.Start != 0 || f.End != len("a@example.com") {
+		t.Fatalf("email span: %+v", f)
+	}
+	// Pseudonymizing without a key fails closed.
+	if _, err := ProtectJSONDataset(records, DefaultPromptPolicy(), nil, "training"); err == nil {
+		t.Fatal("missing pseudonym key must fail")
+	}
+	// A Leave policy leaves text unchanged but still reports findings,
+	// mirroring ProtectText.
+	leaveAll := PromptPolicy{Email: PromptLeave, CreditCard: PromptLeave, SSN: PromptLeave, Phone: PromptLeave}
+	left, err := ProtectJSONDataset(records, leaveAll, nil, "training")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftDoc := left.Document.([]any)
+	if leftDoc[0].(map[string]any)["email"] != "a@example.com" ||
+		leftDoc[0].(map[string]any)["note"] != "call 212-555-0147" ||
+		leftDoc[1].(map[string]any)["email"] != "a@example.com" {
+		t.Fatalf("leave must not transform: %v", leftDoc)
+	}
+	if len(left.Findings) != len(wantFindings) {
+		t.Fatalf("leave findings: %+v", left.Findings)
+	}
+	for i, want := range wantFindings {
+		if left.Findings[i].Path != want.path || left.Findings[i].Kind != want.kind {
+			t.Fatalf("leave finding %d: got %+v want %s/%s", i, left.Findings[i], want.path, want.kind)
+		}
+	}
+}
+
 func TestPostureAndRemediationPlan(t *testing.T) {
 	doc := map[string]any{
 		"amount":   42,

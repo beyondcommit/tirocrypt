@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -179,6 +179,35 @@ test("protect text applies prompt policy", async () => {
   const clean = await protectText("nothing sensitive", defaultPromptPolicy(), undefined, "c");
   assert.equal(clean.text, "nothing sensitive");
   assert.deepEqual(clean.findings, []);
+});
+
+test("protectJsonDataset AI-006 training dataset", async () => {
+  const records = [
+    { email: "a@example.com", note: "call 212-555-0147" },
+    { email: "a@example.com" },
+  ];
+  const original = [
+    { email: "a@example.com", note: "call 212-555-0147" },
+    { email: "a@example.com" },
+  ];
+  const key = new Uint8Array(32).fill(3);
+  const { document: protectedDoc, findings } = await protectJsonDataset(
+    records, defaultPromptPolicy(), key, "training-dataset-v1",
+  );
+  const out = protectedDoc as [{ email: string; note: string }, { email: string }];
+  assert.notEqual(out[0].email, "a@example.com");
+  assert.equal(out[0].email, out[1].email);
+  assert.equal(out[0].email, await pseudonymize(key, "training-dataset-v1:email", "a@example.com"));
+  assert.deepEqual(
+    findings.filter((f) => f.kind === "email").map((f) => f.path),
+    ["[0].email", "[1].email"],
+  );
+  assert.ok(findings.some((f) => f.path === "[0].note" && f.kind === "phone"));
+  assert.equal(out[0].note, "call ********0147");
+  assert.ok(!out[0].note.includes("212-555"));
+  assert.deepEqual(records, original);
+  assert.notEqual(protectedDoc, records);
+  assert.notEqual(out[0], records[0]);
 });
 
 test("posture and remediation plan shared fixture", () => {

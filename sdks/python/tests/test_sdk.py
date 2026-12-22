@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -234,6 +234,35 @@ class EnvelopeTests(unittest.TestCase):
         clean = protect_text("nothing sensitive", context="c")
         self.assertEqual(clean.text, "nothing sensitive")
         self.assertEqual(clean.findings, [])
+
+    def test_protect_json_dataset_training_records(self):
+        import copy
+
+        records = [{"email": "a@example.com", "note": "call 212-555-0147"},
+                   {"email": "a@example.com"}]
+        before = copy.deepcopy(records)
+        key = bytes([3]) * 32
+        result = protect_json_dataset(records, PromptPolicy(), key, "training-v1")
+        self.assertIsInstance(result, ProtectedDataset)
+        self.assertEqual(records, before)
+        self.assertIsNot(result.document, records)
+        self.assertIsNot(result.document[0], records[0])
+        first_email = result.document[0]["email"]
+        self.assertNotEqual(first_email, "a@example.com")
+        self.assertEqual(first_email, result.document[1]["email"])
+        self.assertEqual(
+            first_email,
+            pseudonymize(key, "training-v1:email", "a@example.com"))
+        self.assertNotIn("212-555-0147", result.document[0]["note"])
+        self.assertEqual(result.document[0]["note"], "call ********0147")
+        email_findings = [f for f in result.findings if f.kind == PiiKind.EMAIL]
+        self.assertEqual([f.path for f in email_findings],
+                         ["[0].email", "[1].email"])
+        self.assertEqual([(f.start, f.end) for f in email_findings],
+                         [(0, len("a@example.com"))] * 2)
+        phone_findings = [f for f in result.findings if f.kind == PiiKind.PHONE]
+        self.assertEqual([(f.path, f.start, f.end) for f in phone_findings],
+                         [("[0].note", 5, len("call 212-555-0147"))])
 
     def test_posture_and_remediation_plan(self):
         document = {
