@@ -129,8 +129,42 @@ class SyntheticData:
                 "card": self.test_card(), "token": self.token()}
 
 
+def _schema_non_neg_int(schema: dict, key: str, path: str):
+    if key not in schema:
+        return None
+    raw = schema[key]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"schema {key} at {path} must be a non-negative integer")
+    return raw
+
+
+def _schema_number(schema: dict, key: str, path: str):
+    if key not in schema:
+        return None
+    raw = schema[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"schema {key} at {path} must be a number")
+    return raw
+
+
+def _json_equal(a, b) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return type(a) is type(b) and a == b
+
+
 def validate_json_schema(value, schema, path: str = "$") -> None:
-    """Validate the supported JSON Schema subset; unsupported types fail closed."""
+    """Validate the supported JSON Schema subset: type, required,
+    properties, additionalProperties, min/maxProperties, enum, const,
+    min/maxLength, minimum, maximum, numeric exclusiveMinimum/
+    exclusiveMaximum, min/maxItems, and items. Unsupported types and
+    malformed keyword values fail closed."""
     if not isinstance(schema, dict):
         raise ValueError(f"schema at {path} must be an object")
     if "type" in schema:
@@ -150,7 +184,61 @@ def validate_json_schema(value, schema, path: str = "$") -> None:
             raise ValueError(f"unsupported JSON Schema type {kind!r} at {path}")
         if not matches[kind]:
             raise ValueError(f"value at {path} does not match schema type {kind!r}")
+    # Keyword forms fail closed even when not applicable to this type.
+    for _key in ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"):
+        _schema_non_neg_int(schema, _key, path)
+    for _key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        _schema_number(schema, _key, path)
+    if "items" in schema and not isinstance(schema["items"], dict):
+        raise ValueError(f"schema items at {path} must be an object")
+    if "additionalProperties" in schema and not isinstance(schema["additionalProperties"], (bool, dict)):
+        raise ValueError(f"schema additionalProperties at {path} must be a boolean or object")
+    if "enum" in schema:
+        allowed = schema["enum"]
+        if not isinstance(allowed, list) or not allowed:
+            raise ValueError(f"schema enum at {path} must be a non-empty array")
+        if not any(_json_equal(candidate, value) for candidate in allowed):
+            raise ValueError(f"value at {path} is not one of the schema enum values")
+    if "const" in schema and not _json_equal(schema["const"], value):
+        raise ValueError(f"value at {path} does not match schema const")
+    if isinstance(value, str):
+        length = len(value)
+        minimum_len = _schema_non_neg_int(schema, "minLength", path)
+        if minimum_len is not None and length < minimum_len:
+            raise ValueError(f"value at {path} is shorter than schema minLength {minimum_len}")
+        maximum_len = _schema_non_neg_int(schema, "maxLength", path)
+        if maximum_len is not None and length > maximum_len:
+            raise ValueError(f"value at {path} is longer than schema maxLength {maximum_len}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = _schema_number(schema, "minimum", path)
+        if minimum is not None and value < minimum:
+            raise ValueError(f"value at {path} is below schema minimum {minimum}")
+        maximum = _schema_number(schema, "maximum", path)
+        if maximum is not None and value > maximum:
+            raise ValueError(f"value at {path} is above schema maximum {maximum}")
+        exclusive_minimum = _schema_number(schema, "exclusiveMinimum", path)
+        if exclusive_minimum is not None and value <= exclusive_minimum:
+            raise ValueError(f"value at {path} is not above schema exclusiveMinimum {exclusive_minimum}")
+        exclusive_maximum = _schema_number(schema, "exclusiveMaximum", path)
+        if exclusive_maximum is not None and value >= exclusive_maximum:
+            raise ValueError(f"value at {path} is not below schema exclusiveMaximum {exclusive_maximum}")
+    if isinstance(value, list):
+        min_items = _schema_non_neg_int(schema, "minItems", path)
+        if min_items is not None and len(value) < min_items:
+            raise ValueError(f"value at {path} has fewer than schema minItems {min_items}")
+        max_items = _schema_non_neg_int(schema, "maxItems", path)
+        if max_items is not None and len(value) > max_items:
+            raise ValueError(f"value at {path} has more than schema maxItems {max_items}")
+        if "items" in schema:
+            for index, item in enumerate(value):
+                validate_json_schema(item, schema["items"], f"{path}[{index}]")
     if isinstance(value, dict):
+        min_properties = _schema_non_neg_int(schema, "minProperties", path)
+        if min_properties is not None and len(value) < min_properties:
+            raise ValueError(f"value at {path} has fewer than schema minProperties {min_properties}")
+        max_properties = _schema_non_neg_int(schema, "maxProperties", path)
+        if max_properties is not None and len(value) > max_properties:
+            raise ValueError(f"value at {path} has more than schema maxProperties {max_properties}")
         required = schema.get("required")
         if required is not None:
             if not isinstance(required, list):
@@ -161,12 +249,23 @@ def validate_json_schema(value, schema, path: str = "$") -> None:
                 if name not in value:
                     raise ValueError(f"value at {path} is missing required property {name!r}")
         properties = schema.get("properties")
+        declared = properties if isinstance(properties, dict) else None
         if properties is not None:
             if not isinstance(properties, dict):
                 raise ValueError(f"schema properties at {path} must be an object")
             for name, sub_schema in properties.items():
                 if name in value:
                     validate_json_schema(value[name], sub_schema, f"{path}.{name}")
+        additional = schema.get("additionalProperties")
+        if additional is False:
+            for name in value:
+                if declared is None or name not in declared:
+                    raise ValueError(
+                        f"value at {path} has additional property {name!r} not allowed by schema")
+        elif isinstance(additional, dict):
+            for name, sub_value in value.items():
+                if declared is None or name not in declared:
+                    validate_json_schema(sub_value, additional, f"{path}.{name}")
 
 
 class TransformKind:

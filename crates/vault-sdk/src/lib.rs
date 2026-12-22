@@ -554,8 +554,12 @@ impl Client {
 
     /// Validate `document` against a JSON Schema subset, then protect the
     /// selected field. Supported keywords: `type` (`object`, `string`,
-    /// `number`, `integer`, `boolean`, `array`), `required`, and nested
-    /// `properties`. Unsupported types fail closed.
+    /// `number`, `integer`, `boolean`, `array`, `null`), `required`,
+    /// nested `properties`, `additionalProperties`, `minProperties`,
+    /// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`,
+    /// `minimum`, `maximum`, numeric `exclusiveMinimum`/`exclusiveMaximum`,
+    /// `minItems`, `maxItems`, and `items`. Unsupported types and
+    /// malformed keyword values fail closed.
     pub async fn transform_json_with_schema(
         &self,
         document: &mut serde_json::Value,
@@ -731,9 +735,41 @@ impl Client {
     }
 }
 
+fn schema_non_negative_int(
+    schema_obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<u64>> {
+    match schema_obj.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            SdkError::InvalidInput(format!(
+                "schema {key} at {path} must be a non-negative integer"
+            ))
+        }),
+    }
+}
+
+fn schema_number(
+    schema_obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<f64>> {
+    match schema_obj.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+            SdkError::InvalidInput(format!("schema {key} at {path} must be a number"))
+        }),
+    }
+}
+
 /// Validate a value against the supported JSON Schema subset (see
-/// `Client::transform_json_with_schema`). Fails closed on unsupported
-/// schema types and on any type/required mismatch.
+/// `Client::transform_json_with_schema`). Supported keywords: `type`,
+/// `required`, `properties`, `additionalProperties`, `minProperties`,
+/// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`, `minimum`,
+/// `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numeric form),
+/// `minItems`, `maxItems`, and `items`. Fails closed on unsupported
+/// schema types, malformed keyword values, and any mismatch.
 pub fn validate_json_schema(
     value: &serde_json::Value,
     schema: &serde_json::Value,
@@ -766,7 +802,151 @@ pub fn validate_json_schema(
             )));
         }
     }
-    if value.is_object() {
+    // Keyword forms are checked fail-closed even when the keyword does
+    // not apply to this value's type, so malformed schemas never pass.
+    for key in [
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+    ] {
+        schema_non_negative_int(schema_obj, key, path)?;
+    }
+    for key in [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    ] {
+        schema_number(schema_obj, key, path)?;
+    }
+    if let Some(items) = schema_obj.get("items") {
+        if !items.is_object() {
+            return Err(SdkError::InvalidInput(format!(
+                "schema items at {path} must be an object"
+            )));
+        }
+    }
+    if let Some(additional) = schema_obj.get("additionalProperties") {
+        if !additional.is_boolean() && !additional.is_object() {
+            return Err(SdkError::InvalidInput(format!(
+                "schema additionalProperties at {path} must be a boolean or object"
+            )));
+        }
+    }
+    if let Some(allowed) = schema_obj.get("enum") {
+        let allowed = allowed.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
+            SdkError::InvalidInput(format!(
+                "schema enum at {path} must be a non-empty array"
+            ))
+        })?;
+        if !allowed.iter().any(|candidate| candidate == value) {
+            return Err(SdkError::InvalidInput(format!(
+                "value at {path} is not one of the schema enum values"
+            )));
+        }
+    }
+    if let Some(expected) = schema_obj.get("const") {
+        if expected != value {
+            return Err(SdkError::InvalidInput(format!(
+                "value at {path} does not match schema const"
+            )));
+        }
+    }
+    if let Some(text) = value.as_str() {
+        let len = text.chars().count() as u64;
+        if let Some(min) = schema_non_negative_int(schema_obj, "minLength", path)? {
+            if len < min {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} is shorter than schema minLength {min}"
+                )));
+            }
+        }
+        if let Some(max) = schema_non_negative_int(schema_obj, "maxLength", path)? {
+            if len > max {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} is longer than schema maxLength {max}"
+                )));
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if value.is_number() {
+            if let Some(min) = schema_number(schema_obj, "minimum", path)? {
+                if number < min {
+                    return Err(SdkError::InvalidInput(format!(
+                        "value at {path} is below schema minimum {min}"
+                    )));
+                }
+            }
+            if let Some(max) = schema_number(schema_obj, "maximum", path)? {
+                if number > max {
+                    return Err(SdkError::InvalidInput(format!(
+                        "value at {path} is above schema maximum {max}"
+                    )));
+                }
+            }
+            if let Some(min) = schema_number(schema_obj, "exclusiveMinimum", path)? {
+                if number <= min {
+                    return Err(SdkError::InvalidInput(format!(
+                        "value at {path} is not above schema exclusiveMinimum {min}"
+                    )));
+                }
+            }
+            if let Some(max) = schema_number(schema_obj, "exclusiveMaximum", path)? {
+                if number >= max {
+                    return Err(SdkError::InvalidInput(format!(
+                        "value at {path} is not below schema exclusiveMaximum {max}"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        let len = array.len() as u64;
+        if let Some(min) = schema_non_negative_int(schema_obj, "minItems", path)? {
+            if len < min {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} has fewer than schema minItems {min}"
+                )));
+            }
+        }
+        if let Some(max) = schema_non_negative_int(schema_obj, "maxItems", path)? {
+            if len > max {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} has more than schema maxItems {max}"
+                )));
+            }
+        }
+        if let Some(items) = schema_obj.get("items") {
+            if !items.is_object() {
+                return Err(SdkError::InvalidInput(format!(
+                    "schema items at {path} must be an object"
+                )));
+            }
+            for (index, item) in array.iter().enumerate() {
+                validate_json_schema(item, items, &format!("{path}[{index}]"))?;
+            }
+        }
+    }
+    if let Some(object) = value.as_object() {
+        let property_count = object.len() as u64;
+        if let Some(min) = schema_non_negative_int(schema_obj, "minProperties", path)? {
+            if property_count < min {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} has fewer than schema minProperties {min}"
+                )));
+            }
+        }
+        if let Some(max) = schema_non_negative_int(schema_obj, "maxProperties", path)? {
+            if property_count > max {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} has more than schema maxProperties {max}"
+                )));
+            }
+        }
         if let Some(required) = schema_obj.get("required") {
             let required = required.as_array().ok_or_else(|| {
                 SdkError::InvalidInput(format!("schema required at {path} must be an array"))
@@ -784,6 +964,7 @@ pub fn validate_json_schema(
                 }
             }
         }
+        let mut declared: Option<&serde_json::Map<String, serde_json::Value>> = None;
         if let Some(properties) = schema_obj.get("properties") {
             let properties = properties.as_object().ok_or_else(|| {
                 SdkError::InvalidInput(format!(
@@ -793,6 +974,37 @@ pub fn validate_json_schema(
             for (name, sub_schema) in properties {
                 if let Some(sub_value) = value.get(name) {
                     validate_json_schema(sub_value, sub_schema, &format!("{path}.{name}"))?;
+                }
+            }
+            declared = Some(properties);
+        }
+        if let Some(additional) = schema_obj.get("additionalProperties") {
+            match additional {
+                serde_json::Value::Bool(true) => {}
+                serde_json::Value::Bool(false) => {
+                    for name in object.keys() {
+                        if declared.is_none_or(|props| !props.contains_key(name)) {
+                            return Err(SdkError::InvalidInput(format!(
+                                "value at {path} has additional property '{name}' not allowed by schema"
+                            )));
+                        }
+                    }
+                }
+                serde_json::Value::Object(_) => {
+                    for (name, sub_value) in object {
+                        if declared.is_none_or(|props| !props.contains_key(name)) {
+                            validate_json_schema(
+                                sub_value,
+                                additional,
+                                &format!("{path}.{name}"),
+                            )?;
+                        }
+                    }
+                }
+                _ => {
+                    return Err(SdkError::InvalidInput(format!(
+                        "schema additionalProperties at {path} must be a boolean or object"
+                    )));
                 }
             }
         }

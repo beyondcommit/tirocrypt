@@ -165,7 +165,41 @@ export function tokenToEnvelope(token: string): string {
   return `${LOCAL_ENVELOPE_PREFIX}${token.slice(TOKEN_PREFIX.length)}`;
 }
 
-/** Validate the supported JSON Schema subset; unsupported types fail closed. */
+function schemaNonNegInt(obj: Record<string, unknown>, key: string, path: string): number | undefined {
+  if (!(key in obj)) return undefined;
+  const raw = obj[key];
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    throw new Error(`schema ${key} at ${path} must be a non-negative integer`);
+  }
+  return raw;
+}
+
+function schemaNumberValue(obj: Record<string, unknown>, key: string, path: string): number | undefined {
+  if (!(key in obj)) return undefined;
+  const raw = obj[key];
+  if (typeof raw !== "number") throw new Error(`schema ${key} at ${path} must be a number`);
+  return raw;
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const aKeys = Object.keys(a as Record<string, unknown>);
+    const bKeys = Object.keys(b as Record<string, unknown>);
+    return aKeys.length === bKeys.length
+      && aKeys.every((k) => k in (b as Record<string, unknown>) && jsonEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+  }
+  return false;
+}
+
+/** Validate the supported JSON Schema subset: type, required, properties,
+ * additionalProperties, min/maxProperties, enum, const, min/maxLength,
+ * minimum, maximum, numeric exclusiveMinimum/exclusiveMaximum,
+ * min/maxItems, and items. Unsupported types and malformed keyword
+ * values fail closed. */
 export function validateJsonSchema(value: unknown, schema: unknown, path = "$"): void {
   if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
     throw new Error(`schema at ${path} must be an object`);
@@ -187,8 +221,75 @@ export function validateJsonSchema(value: unknown, schema: unknown, path = "$"):
     }
     if (!matches) throw new Error(`value at ${path} does not match schema type '${kind}'`);
   }
+  // Keyword forms fail closed even when not applicable to this type.
+  for (const key of ["minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"]) {
+    schemaNonNegInt(obj, key, path);
+  }
+  for (const key of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
+    schemaNumberValue(obj, key, path);
+  }
+  if ("items" in obj && (!obj.items || typeof obj.items !== "object" || Array.isArray(obj.items))) {
+    throw new Error(`schema items at ${path} must be an object`);
+  }
+  if ("additionalProperties" in obj && typeof obj.additionalProperties !== "boolean"
+      && (!obj.additionalProperties || typeof obj.additionalProperties !== "object" || Array.isArray(obj.additionalProperties))) {
+    throw new Error(`schema additionalProperties at ${path} must be a boolean or object`);
+  }
+  if ("enum" in obj) {
+    if (!Array.isArray(obj.enum) || obj.enum.length === 0) {
+      throw new Error(`schema enum at ${path} must be a non-empty array`);
+    }
+    if (!obj.enum.some((candidate) => jsonEqual(candidate, value))) {
+      throw new Error(`value at ${path} is not one of the schema enum values`);
+    }
+  }
+  if ("const" in obj && !jsonEqual(obj.const, value)) {
+    throw new Error(`value at ${path} does not match schema const`);
+  }
+  if (typeof value === "string") {
+    const length = Array.from(value).length;
+    const min = schemaNonNegInt(obj, "minLength", path);
+    if (min !== undefined && length < min) throw new Error(`value at ${path} is shorter than schema minLength ${min}`);
+    const max = schemaNonNegInt(obj, "maxLength", path);
+    if (max !== undefined && length > max) throw new Error(`value at ${path} is longer than schema maxLength ${max}`);
+  }
+  if (typeof value === "number") {
+    const minimum = schemaNumberValue(obj, "minimum", path);
+    if (minimum !== undefined && value < minimum) throw new Error(`value at ${path} is below schema minimum ${minimum}`);
+    const maximum = schemaNumberValue(obj, "maximum", path);
+    if (maximum !== undefined && value > maximum) throw new Error(`value at ${path} is above schema maximum ${maximum}`);
+    const exclusiveMinimum = schemaNumberValue(obj, "exclusiveMinimum", path);
+    if (exclusiveMinimum !== undefined && value <= exclusiveMinimum) {
+      throw new Error(`value at ${path} is not above schema exclusiveMinimum ${exclusiveMinimum}`);
+    }
+    const exclusiveMaximum = schemaNumberValue(obj, "exclusiveMaximum", path);
+    if (exclusiveMaximum !== undefined && value >= exclusiveMaximum) {
+      throw new Error(`value at ${path} is not below schema exclusiveMaximum ${exclusiveMaximum}`);
+    }
+  }
+  if (Array.isArray(value)) {
+    const minItems = schemaNonNegInt(obj, "minItems", path);
+    if (minItems !== undefined && value.length < minItems) {
+      throw new Error(`value at ${path} has fewer than schema minItems ${minItems}`);
+    }
+    const maxItems = schemaNonNegInt(obj, "maxItems", path);
+    if (maxItems !== undefined && value.length > maxItems) {
+      throw new Error(`value at ${path} has more than schema maxItems ${maxItems}`);
+    }
+    if ("items" in obj) {
+      value.forEach((item, i) => validateJsonSchema(item, obj.items, `${path}[${i}]`));
+    }
+  }
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const record = value as Record<string, unknown>;
+  const minProperties = schemaNonNegInt(obj, "minProperties", path);
+  if (minProperties !== undefined && Object.keys(record).length < minProperties) {
+    throw new Error(`value at ${path} has fewer than schema minProperties ${minProperties}`);
+  }
+  const maxProperties = schemaNonNegInt(obj, "maxProperties", path);
+  if (maxProperties !== undefined && Object.keys(record).length > maxProperties) {
+    throw new Error(`value at ${path} has more than schema maxProperties ${maxProperties}`);
+  }
   if ("required" in obj) {
     if (!Array.isArray(obj.required)) throw new Error(`schema required at ${path} must be an array`);
     for (const name of obj.required) {
@@ -196,13 +297,29 @@ export function validateJsonSchema(value: unknown, schema: unknown, path = "$"):
       if (!(name in record)) throw new Error(`value at ${path} is missing required property '${name}'`);
     }
   }
+  let declared: Record<string, unknown> | undefined;
   if ("properties" in obj) {
     const props = obj.properties;
     if (!props || typeof props !== "object" || Array.isArray(props)) {
       throw new Error(`schema properties at ${path} must be an object`);
     }
-    for (const [name, subSchema] of Object.entries(props as Record<string, unknown>)) {
+    declared = props as Record<string, unknown>;
+    for (const [name, subSchema] of Object.entries(declared)) {
       if (name in record) validateJsonSchema(record[name], subSchema, `${path}.${name}`);
+    }
+  }
+  if ("additionalProperties" in obj) {
+    const additional = obj.additionalProperties;
+    if (additional === false) {
+      for (const name of Object.keys(record)) {
+        if (!declared || !(name in declared)) {
+          throw new Error(`value at ${path} has additional property '${name}' not allowed by schema`);
+        }
+      }
+    } else if (additional && typeof additional === "object") {
+      for (const [name, subValue] of Object.entries(record)) {
+        if (!declared || !(name in declared)) validateJsonSchema(subValue, additional, `${path}.${name}`);
+      }
     }
   }
 }

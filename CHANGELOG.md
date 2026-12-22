@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expanded the SDK JSON Schema subset across Rust, Go, TypeScript, and Python with length, numeric-range, enum/const, items, and additionalProperties validation.
+
 - Mirrored reversible `tctok:v1:` tokenization across the Go, TypeScript, and Python SDKs, including the unified transform interface.
 
 - Added Rust SDK reversible `tctok:v1:` tokenization backed by local envelope encryption.

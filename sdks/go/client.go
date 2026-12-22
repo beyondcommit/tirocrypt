@@ -223,8 +223,97 @@ func (c *Client) Transform(ns, key string, plaintext, aad []byte, method Transfo
 	}
 }
 
+func schemaNonNegInt(obj map[string]any, key, path string) (int64, bool, error) {
+	raw, present := obj[key]
+	if !present {
+		return 0, false, nil
+	}
+	switch v := raw.(type) {
+	case int:
+		if v >= 0 {
+			return int64(v), true, nil
+		}
+	case int64:
+		if v >= 0 {
+			return v, true, nil
+		}
+	case uint64:
+		if v <= uint64(^uint64(0)>>1) {
+			return int64(v), true, nil
+		}
+	case float64:
+		if v >= 0 && v == float64(int64(v)) {
+			return int64(v), true, nil
+		}
+	}
+	return 0, false, fmt.Errorf("schema %s at %s must be a non-negative integer", key, path)
+}
+
+func schemaNumberValue(obj map[string]any, key, path string) (float64, bool, error) {
+	raw, present := obj[key]
+	if !present {
+		return 0, false, nil
+	}
+	if f, ok := jsonNumber(raw); ok {
+		return f, true, nil
+	}
+	return 0, false, fmt.Errorf("schema %s at %s must be a number", key, path)
+}
+
+func jsonNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	}
+	return 0, false
+}
+
+func jsonEqual(a, b any) bool {
+	if af, ok := jsonNumber(a); ok {
+		bf, bok := jsonNumber(b)
+		return bok && af == bf
+	}
+	switch av := a.(type) {
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for k, sub := range av {
+			other, exists := bv[k]
+			if !exists || !jsonEqual(sub, other) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if !jsonEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return a == b
+}
+
 // ValidateJSONSchema validates the supported subset: type, required,
-// and nested properties. Unsupported types fail closed.
+// properties, additionalProperties, min/maxProperties, enum, const,
+// min/maxLength, minimum, maximum, numeric exclusiveMinimum/
+// exclusiveMaximum, min/maxItems, and items. Unsupported types and
+// malformed keyword values fail closed.
 func ValidateJSONSchema(value any, schema any, path string) error {
 	obj, ok := schema.(map[string]any)
 	if !ok {
@@ -266,9 +355,116 @@ func ValidateJSONSchema(value any, schema any, path string) error {
 			return fmt.Errorf("value at %s does not match schema type %q", path, kind)
 		}
 	}
+	// Keyword forms fail closed even when not applicable to this type.
+	for _, key := range []string{"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"} {
+		if _, _, err := schemaNonNegInt(obj, key, path); err != nil {
+			return err
+		}
+	}
+	for _, key := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"} {
+		if _, _, err := schemaNumberValue(obj, key, path); err != nil {
+			return err
+		}
+	}
+	if rawItems, present := obj["items"]; present {
+		if _, ok := rawItems.(map[string]any); !ok {
+			return fmt.Errorf("schema items at %s must be an object", path)
+		}
+	}
+	if rawAdditional, present := obj["additionalProperties"]; present {
+		switch rawAdditional.(type) {
+		case bool, map[string]any:
+		default:
+			return fmt.Errorf("schema additionalProperties at %s must be a boolean or object", path)
+		}
+	}
+	if rawEnum, present := obj["enum"]; present {
+		allowed, ok := rawEnum.([]any)
+		if !ok || len(allowed) == 0 {
+			return fmt.Errorf("schema enum at %s must be a non-empty array", path)
+		}
+		found := false
+		for _, candidate := range allowed {
+			if jsonEqual(candidate, value) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("value at %s is not one of the schema enum values", path)
+		}
+	}
+	if expected, present := obj["const"]; present && !jsonEqual(expected, value) {
+		return fmt.Errorf("value at %s does not match schema const", path)
+	}
+	if text, ok := value.(string); ok {
+		length := int64(len([]rune(text)))
+		if min, present, err := schemaNonNegInt(obj, "minLength", path); err != nil {
+			return err
+		} else if present && length < min {
+			return fmt.Errorf("value at %s is shorter than schema minLength %d", path, min)
+		}
+		if max, present, err := schemaNonNegInt(obj, "maxLength", path); err != nil {
+			return err
+		} else if present && length > max {
+			return fmt.Errorf("value at %s is longer than schema maxLength %d", path, max)
+		}
+	}
+	if number, ok := jsonNumber(value); ok {
+		if min, present, err := schemaNumberValue(obj, "minimum", path); err != nil {
+			return err
+		} else if present && number < min {
+			return fmt.Errorf("value at %s is below schema minimum %v", path, min)
+		}
+		if max, present, err := schemaNumberValue(obj, "maximum", path); err != nil {
+			return err
+		} else if present && number > max {
+			return fmt.Errorf("value at %s is above schema maximum %v", path, max)
+		}
+		if min, present, err := schemaNumberValue(obj, "exclusiveMinimum", path); err != nil {
+			return err
+		} else if present && number <= min {
+			return fmt.Errorf("value at %s is not above schema exclusiveMinimum %v", path, min)
+		}
+		if max, present, err := schemaNumberValue(obj, "exclusiveMaximum", path); err != nil {
+			return err
+		} else if present && number >= max {
+			return fmt.Errorf("value at %s is not below schema exclusiveMaximum %v", path, max)
+		}
+	}
+	if array, ok := value.([]any); ok {
+		length := int64(len(array))
+		if min, present, err := schemaNonNegInt(obj, "minItems", path); err != nil {
+			return err
+		} else if present && length < min {
+			return fmt.Errorf("value at %s has fewer than schema minItems %d", path, min)
+		}
+		if max, present, err := schemaNonNegInt(obj, "maxItems", path); err != nil {
+			return err
+		} else if present && length > max {
+			return fmt.Errorf("value at %s has more than schema maxItems %d", path, max)
+		}
+		if rawItems, present := obj["items"]; present {
+			for i, item := range array {
+				if err := ValidateJSONSchema(item, rawItems, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	object, isObject := value.(map[string]any)
 	if !isObject {
 		return nil
+	}
+	if min, present, err := schemaNonNegInt(obj, "minProperties", path); err != nil {
+		return err
+	} else if present && int64(len(object)) < min {
+		return fmt.Errorf("value at %s has fewer than schema minProperties %d", path, min)
+	}
+	if max, present, err := schemaNonNegInt(obj, "maxProperties", path); err != nil {
+		return err
+	} else if present && int64(len(object)) > max {
+		return fmt.Errorf("value at %s has more than schema maxProperties %d", path, max)
 	}
 	if rawRequired, present := obj["required"]; present {
 		required, ok := rawRequired.([]any)
@@ -285,15 +481,37 @@ func ValidateJSONSchema(value any, schema any, path string) error {
 			}
 		}
 	}
+	var declared map[string]any
 	if rawProps, present := obj["properties"]; present {
 		props, ok := rawProps.(map[string]any)
 		if !ok {
 			return fmt.Errorf("schema properties at %s must be an object", path)
 		}
+		declared = props
 		for name, subSchema := range props {
 			if subValue, exists := object[name]; exists {
 				if err := ValidateJSONSchema(subValue, subSchema, path+"."+name); err != nil {
 					return err
+				}
+			}
+		}
+	}
+	if rawAdditional, present := obj["additionalProperties"]; present {
+		switch additional := rawAdditional.(type) {
+		case bool:
+			if !additional {
+				for name := range object {
+					if _, ok := declared[name]; !ok {
+						return fmt.Errorf("value at %s has additional property %q not allowed by schema", path, name)
+					}
+				}
+			}
+		case map[string]any:
+			for name, subValue := range object {
+				if _, ok := declared[name]; !ok {
+					if err := ValidateJSONSchema(subValue, additional, path+"."+name); err != nil {
+						return err
+					}
 				}
 			}
 		}

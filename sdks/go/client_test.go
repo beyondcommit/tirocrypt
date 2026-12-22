@@ -158,6 +158,71 @@ func TestTransformJSONWithSchemaValidatesFirst(t *testing.T) {
 	}
 }
 
+func TestJSONSchemaSubsetV2Keywords(t *testing.T) {
+	schema := map[string]any{
+		"type": "object", "required": []any{"customer", "tags"},
+		"minProperties": 2, "maxProperties": 3, "additionalProperties": false,
+		"properties": map[string]any{
+			"customer": map[string]any{
+				"type": "object", "required": []any{"email", "plan"}, "additionalProperties": false,
+				"properties": map[string]any{
+					"email": map[string]any{"type": "string", "minLength": 3, "maxLength": 30},
+					"plan":  map[string]any{"enum": []any{"free", "pro"}},
+					"age":   map[string]any{"type": "integer", "minimum": 18, "maximum": 130},
+					"score": map[string]any{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 100},
+				},
+			},
+			"tags":   map[string]any{"type": "array", "minItems": 1, "maxItems": 3, "items": map[string]any{"type": "string", "minLength": 2}},
+			"amount": map[string]any{"const": 42},
+		},
+	}
+	valid := func() map[string]any {
+		return map[string]any{
+			"customer": map[string]any{"email": "a@example.com", "plan": "pro", "age": 33, "score": 50.5},
+			"tags":     []any{"ok"},
+			"amount":   42,
+		}
+	}
+	if err := ValidateJSONSchema(valid(), schema, "$"); err != nil {
+		t.Fatal(err)
+	}
+	customer := func(doc map[string]any) map[string]any { return doc["customer"].(map[string]any) }
+	violations := []map[string]any{}
+	mutate := func(fn func(map[string]any)) {
+		doc := valid()
+		fn(doc)
+		violations = append(violations, doc)
+	}
+	mutate(func(d map[string]any) { customer(d)["email"] = "ab" })
+	mutate(func(d map[string]any) { customer(d)["plan"] = "enterprise" })
+	mutate(func(d map[string]any) { customer(d)["age"] = 17 })
+	mutate(func(d map[string]any) { customer(d)["age"] = 131 })
+	mutate(func(d map[string]any) { customer(d)["score"] = 0 })
+	mutate(func(d map[string]any) { customer(d)["score"] = 100 })
+	mutate(func(d map[string]any) { customer(d)["extra"] = 1 })
+	mutate(func(d map[string]any) { d["tags"] = []any{} })
+	mutate(func(d map[string]any) { d["tags"] = []any{"a"} })
+	mutate(func(d map[string]any) { d["amount"] = 41 })
+	mutate(func(d map[string]any) { d["extra"] = 1 })
+	for i, bad := range violations {
+		if err := ValidateJSONSchema(bad, schema, "$"); err == nil {
+			t.Fatalf("violation %d must fail: %v", i, bad)
+		}
+	}
+	for _, badSchema := range []map[string]any{
+		{"minLength": -1},
+		{"minimum": "0"},
+		{"enum": []any{}},
+		{"exclusiveMinimum": true},
+		{"items": []any{map[string]any{"type": "string"}}},
+		{"additionalProperties": "no"},
+	} {
+		if err := ValidateJSONSchema(valid(), badSchema, "$"); err == nil {
+			t.Fatalf("malformed schema must fail closed: %v", badSchema)
+		}
+	}
+}
+
 func TestTokenizeDetokenizeRoundTrip(t *testing.T) {
 	if got, err := envelopeToToken("tcsdk:v1:1:dGVzdA:c2VhbGVk"); err != nil || got != "tctok:v1:1:dGVzdA:c2VhbGVk" {
 		t.Fatalf("conversion: %q %v", got, err)

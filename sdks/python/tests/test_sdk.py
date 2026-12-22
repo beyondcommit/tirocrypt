@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, envelope_to_token, mask_last, open_local, pseudonymize, redact, seal_local, token_to_envelope  # noqa: E402
+from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, envelope_to_token, mask_last, open_local, pseudonymize, redact, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -109,6 +109,59 @@ class EnvelopeTests(unittest.TestCase):
             c.transform_json_with_schema(document, {"type": "date-time"},
                                          "customer.email", "ns", "k",
                                          method=TransformMethod(TransformKind.REDACT))
+
+    def test_json_schema_subset_v2_keywords(self):
+        import copy
+
+        schema = {
+            "type": "object", "required": ["customer", "tags"],
+            "minProperties": 2, "maxProperties": 3, "additionalProperties": False,
+            "properties": {
+                "customer": {
+                    "type": "object", "required": ["email", "plan"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "email": {"type": "string", "minLength": 3, "maxLength": 30},
+                        "plan": {"enum": ["free", "pro"]},
+                        "age": {"type": "integer", "minimum": 18, "maximum": 130},
+                        "score": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 100},
+                    },
+                },
+                "tags": {"type": "array", "minItems": 1, "maxItems": 3,
+                         "items": {"type": "string", "minLength": 2}},
+                "amount": {"const": 42},
+            },
+        }
+        valid = {"customer": {"email": "a@example.com", "plan": "pro", "age": 33, "score": 50.5},
+                 "tags": ["ok"], "amount": 42}
+        validate_json_schema(valid, schema)
+
+        def mutated(fn):
+            doc = copy.deepcopy(valid)
+            fn(doc)
+            return doc
+
+        violations = [
+            mutated(lambda d: d["customer"].update(email="ab")),
+            mutated(lambda d: d["customer"].update(plan="enterprise")),
+            mutated(lambda d: d["customer"].update(age=17)),
+            mutated(lambda d: d["customer"].update(age=131)),
+            mutated(lambda d: d["customer"].update(score=0)),
+            mutated(lambda d: d["customer"].update(score=100)),
+            mutated(lambda d: d["customer"].update(extra=1)),
+            mutated(lambda d: d.update(tags=[])),
+            mutated(lambda d: d.update(tags=["a"])),
+            mutated(lambda d: d.update(amount=41)),
+            mutated(lambda d: d.update(extra=1)),
+        ]
+        for bad in violations:
+            with self.assertRaises(ValueError, msg=f"must reject {bad}"):
+                validate_json_schema(bad, schema)
+        for bad_schema in [{"minLength": -1}, {"minimum": "0"}, {"enum": []},
+                           {"exclusiveMinimum": True}, {"items": [{"type": "string"}]},
+                           {"additionalProperties": "no"}]:
+            with self.assertRaises(ValueError, msg=f"must fail closed {bad_schema}"):
+                validate_json_schema(valid, bad_schema)
 
     def test_tokenize_detokenize_round_trip(self):
         self.assertEqual(envelope_to_token("tcsdk:v1:1:dGVzdA:c2VhbGVk"),

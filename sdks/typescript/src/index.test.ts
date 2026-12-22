@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, envelopeToToken, maskLast, openLocal, pseudonymize, redact, sealLocal, tokenToEnvelope, transformReversible } from "./index.ts";
+import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, envelopeToToken, maskLast, openLocal, pseudonymize, redact, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -95,6 +95,53 @@ test("transformJsonWithSchema validates before transform", async () => {
     () => c.transformJsonWithSchema(document, { type: "date-time" }, "customer.email", "ns", "k", new Uint8Array(), { type: "redact" }),
     /unsupported/,
   );
+});
+
+test("JSON Schema subset v2 keywords", () => {
+  const schema = {
+    type: "object", required: ["customer", "tags"], minProperties: 2, maxProperties: 3,
+    additionalProperties: false,
+    properties: {
+      customer: {
+        type: "object", required: ["email", "plan"], additionalProperties: false,
+        properties: {
+          email: { type: "string", minLength: 3, maxLength: 30 },
+          plan: { enum: ["free", "pro"] },
+          age: { type: "integer", minimum: 18, maximum: 130 },
+          score: { type: "number", exclusiveMinimum: 0, exclusiveMaximum: 100 },
+        },
+      },
+      tags: { type: "array", minItems: 1, maxItems: 3, items: { type: "string", minLength: 2 } },
+      amount: { const: 42 },
+    },
+  } as Record<string, unknown>;
+  const valid = () => ({
+    customer: { email: "a@example.com", plan: "pro", age: 33, score: 50.5 },
+    tags: ["ok"], amount: 42,
+  });
+  validateJsonSchema(valid(), schema);
+  const violations: Record<string, unknown>[] = [];
+  const mutate = (fn: (doc: ReturnType<typeof valid>) => void) => {
+    const doc = valid(); fn(doc); violations.push(doc);
+  };
+  mutate((d) => { d.customer.email = "ab"; });
+  mutate((d) => { d.customer.plan = "enterprise"; });
+  mutate((d) => { d.customer.age = 17; });
+  mutate((d) => { d.customer.age = 131; });
+  mutate((d) => { d.customer.score = 0; });
+  mutate((d) => { d.customer.score = 100; });
+  mutate((d) => { (d.customer as Record<string, unknown>).extra = 1; });
+  mutate((d) => { d.tags = [] as unknown as string[]; });
+  mutate((d) => { d.tags = ["a"]; });
+  mutate((d) => { d.amount = 41; });
+  mutate((d) => { (d as Record<string, unknown>).extra = 1; });
+  for (const bad of violations) assert.throws(() => validateJsonSchema(bad, schema));
+  for (const badSchema of [
+    { minLength: -1 }, { minimum: "0" }, { enum: [] }, { exclusiveMinimum: true },
+    { items: [{ type: "string" }] }, { additionalProperties: "no" },
+  ]) {
+    assert.throws(() => validateJsonSchema(valid(), badSchema));
+  }
 });
 
 test("tokenize/detokenize round-trip via cached DEK", async () => {

@@ -5,8 +5,8 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    Client, ClientConfig, TransformJsonRequest, TransformMethod, TransformOutput,
-    LOCAL_ENVELOPE_PREFIX,
+    validate_json_schema, Client, ClientConfig, TransformJsonRequest, TransformMethod,
+    TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -202,6 +202,94 @@ async fn transform_json_with_schema_validates_before_transform() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsupported"), "got: {err}");
+}
+
+#[test]
+fn json_schema_subset_v2_keywords() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "required": ["customer", "tags"],
+        "minProperties": 2,
+        "maxProperties": 3,
+        "additionalProperties": false,
+        "properties": {
+            "customer": {
+                "type": "object",
+                "required": ["email", "plan"],
+                "additionalProperties": false,
+                "properties": {
+                    "email": {"type": "string", "minLength": 3, "maxLength": 30},
+                    "plan": {"enum": ["free", "pro"]},
+                    "age": {"type": "integer", "minimum": 18, "maximum": 130},
+                    "score": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 100}
+                }
+            },
+            "tags": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "minLength": 2}},
+            "amount": {"const": 42}
+        }
+    });
+    let valid = serde_json::json!({
+        "customer": {"email": "a@example.com", "plan": "pro", "age": 33, "score": 50.5},
+        "tags": ["ok"],
+        "amount": 42
+    });
+    validate_json_schema(&valid, &schema, "$").unwrap();
+
+    let mut violations = Vec::new();
+    let mut doc = valid.clone();
+    doc["customer"]["email"] = serde_json::json!("ab");
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["customer"]["plan"] = serde_json::json!("enterprise");
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["customer"]["age"] = serde_json::json!(17);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["customer"]["age"] = serde_json::json!(131);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["customer"]["score"] = serde_json::json!(0);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["customer"]["score"] = serde_json::json!(100);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["customer"]["extra"] = serde_json::json!(1);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["tags"] = serde_json::json!([]);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["tags"] = serde_json::json!(["a"]);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["amount"] = serde_json::json!(41);
+    violations.push(doc);
+    let mut doc = valid.clone();
+    doc["extra"] = serde_json::json!(1);
+    violations.push(doc);
+    for bad in &violations {
+        assert!(
+            validate_json_schema(bad, &schema, "$").is_err(),
+            "must reject: {bad}"
+        );
+    }
+
+    // Malformed keyword values fail closed instead of being ignored.
+    for bad_schema in [
+        serde_json::json!({"minLength": -1}),
+        serde_json::json!({"minimum": "0"}),
+        serde_json::json!({"enum": []}),
+        serde_json::json!({"exclusiveMinimum": true}),
+        serde_json::json!({"items": [{"type": "string"}]}),
+        serde_json::json!({"additionalProperties": "no"}),
+    ] {
+        assert!(
+            validate_json_schema(&valid, &bad_schema, "$").is_err(),
+            "must fail closed: {bad_schema}"
+        );
+    }
 }
 
 #[tokio::test]
