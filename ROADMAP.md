@@ -219,7 +219,7 @@ flowchart TD
 - [ ] MIG-004: Legacy FF3/FF3-1 and proprietary source data via authorized provider interfaces; no new legacy encryption and no unapproved native implementation.
 - [ ] MIG-005: Dry-run, resumable batch jobs, checkpointing, bounded retries, idempotency, reconciliation and secure error quarantine without plaintext.
 - [ ] MIG-006: Coordinated migration of related records, uniqueness constraints and client metadata. Verify rollback and retirement policies.
-- [ ] MIG-007 (partial — Vault/OpenBao Transit compatibility layer shipped; vendor-exit migration limits documented in the Transit design): Document vendor exit and migration compatibility limits; use external authorized decrypt/re-encrypt rather than assuming equivalent FPE schemes interoperate.
+- [ ] MIG-007 (partial — Vault/OpenBao Transit compatibility layer shipped; vendor-exit migration limits and an authorized decrypt/re-encrypt exit/entry procedure now ship in `docs/vendor-exit.md`, including FF1 tweak/version metadata and non-exportable wrapped keys; rehearsed migration drills against a foreign system do not ship): Document vendor exit and migration compatibility limits; use external authorized decrypt/re-encrypt rather than assuming equivalent FPE schemes interoperate.
 
 ### Operations and management
 
