@@ -54,3 +54,64 @@ gh attestation verify "oci://$image" --repo "$repo"
 Use `ghcr.io/beyondcommit/tirocrypt-portal` for the Portal image. A valid
 signature establishes the workflow identity. It does not certify that a build
 is free of defects.
+
+## Offline (air-gapped) upgrade
+
+Release assets are self-contained: per-architecture binary archives
+(`tirocrypt-linux-{amd64,arm64}.tar.gz`, plus the PKCS#11 helper archive),
+their SPDX SBOMs, the Helm chart package, and `SHA256SUMS` with its cosign
+bundle (`SHA256SUMS.bundle`). No step below needs network access on the
+air-gapped host. Building from source offline is not supported by the
+release assets — deploy the prebuilt, verified artifacts.
+
+1. **Verify on a connected machine.** Download the release and run the
+   full verification above (cosign bundle, `sha256sum --check`, and
+   attestations where the plan persisted them). Record the verified image
+   index digest for each image. Pull each image **by that digest**, verify
+   it with cosign, and export it for transfer:
+
+   ```bash
+   docker pull "ghcr.io/beyondcommit/tirocrypt@$DIGEST"
+   cosign verify --certificate-identity "$identity" \
+     --certificate-oidc-issuer "$issuer" "ghcr.io/beyondcommit/tirocrypt@$DIGEST"
+   docker save "ghcr.io/beyondcommit/tirocrypt@$DIGEST" -o tirocrypt-image.tar
+   sha256sum tirocrypt-image.tar >> TRANSFER-SHA256SUMS
+   ```
+
+   Add the release assets and `TRANSFER-SHA256SUMS` to the same approved
+   transfer media. Bring the `cosign` and `sha256sum` tool binaries through
+   the same verified transfer if the air-gapped host lacks them; never
+   download tooling on the air-gapped host.
+
+2. **Re-verify after transfer.** On the air-gapped host, before installing
+   anything: `sha256sum --check SHA256SUMS` for the release assets and
+   `sha256sum --check TRANSFER-SHA256SUMS` for the image archives. Load
+   each image (`docker load -i tirocrypt-image.tar`) and confirm the
+   loaded image digest equals the digest recorded in step 1
+   (`docker image inspect`). A mismatch stops the upgrade.
+
+3. **Back up first.** Follow the backup procedure in the
+   [operator guide](guide.md) for the deployment's storage backend, and
+   keep the previous release's verified assets available for rollback.
+
+4. **Upgrade.** For Helm, install the transferred chart package with the
+   image pinned by digest (`image.repository` plus `image.digest` from
+   step 1, `image.tag` empty) so the cluster never resolves a tag. For
+   binary installs, replace `tirocryptd`/`tirocrypt-cli` (and
+   `tirocrypt-pkcs11` where used) from the verified archive. With
+   `replicas >= 2`, upgrade one replica at a time and confirm `/health`
+   and `/ready` plus a key list on each before continuing; single-node
+   deployments restart once and are re-unsealed (or auto-unsealed) as
+   usual. Check the release notes for storage-migration compatibility
+   before upgrading; migrations so far are additive, but do not assume
+   an older binary can read a store already migrated by a newer one —
+   that is what the step-3 backup is for.
+
+5. **Verify and retain.** Run `tirocrypt-cli key list` and
+   `tirocrypt-cli key posture` against the upgraded node, and confirm the
+   audit chain still verifies. Rollback is redeploying the previous
+   verified digest or binary archive — keep those assets, plus this
+   release's, until the upgraded deployment has passed its own backup
+   cycle. Report the deployed version and digest through whatever
+   change record the air-gapped environment uses; the artifacts carry
+   no telemetry and phone nothing home.
