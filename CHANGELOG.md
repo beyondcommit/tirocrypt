@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added dry-run PII discovery to the Rust SDK: configurable email, card, SSN, and phone recognizers over text and JSON with span and confidence findings that never include matched values.
+
 - Added a scoped `tcidx:v1:` HMAC blind-index helper for exact-match lookup research to all SDKs, with documented leakage properties.
 
 - Added a synthetic-data environment-policy guard to all SDKs, rejecting undeclared and recognized production environment names.

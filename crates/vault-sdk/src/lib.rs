@@ -119,6 +119,259 @@ pub fn blind_index(key: &[u8], context: &str, value: &str) -> Result<String> {
     ))
 }
 
+/// Recognizer kinds for PII discovery (DISC-001). Detection is
+/// dry-run only: findings report kind, byte span and confidence,
+/// never the matched value, and scanning never transforms data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiiKind {
+    Email,
+    CreditCard,
+    Ssn,
+    Phone,
+}
+
+impl PiiKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::CreditCard => "credit_card",
+            Self::Ssn => "ssn",
+            Self::Phone => "phone",
+        }
+    }
+}
+
+/// One detected span in a text value. `start`/`end` are byte offsets
+/// into the scanned string.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiiFinding {
+    pub kind: PiiKind,
+    pub start: usize,
+    pub end: usize,
+    pub confidence: f32,
+}
+
+/// One detected span in a structured JSON document. `path` is a
+/// dotted object selector with `[index]` array segments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PiiFieldFinding {
+    pub path: String,
+    pub kind: PiiKind,
+    pub start: usize,
+    pub end: usize,
+    pub confidence: f32,
+}
+
+const ALL_PII_KINDS: [PiiKind; 4] = [
+    PiiKind::Email,
+    PiiKind::CreditCard,
+    PiiKind::Ssn,
+    PiiKind::Phone,
+];
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    if digits.is_empty() {
+        return false;
+    }
+    let mut sum = 0u32;
+    for (i, d) in digits.iter().rev().enumerate() {
+        let mut v = (*d - b'0') as u32;
+        if i % 2 == 1 {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn scan_emails(chars: &[(usize, char)], out: &mut Vec<PiiFinding>) {
+    let is_local = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-');
+    let is_domain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    for (at, _) in chars.iter().enumerate().filter(|(_, (_, c))| *c == '@') {
+        let mut start = at;
+        while start > 0 && is_local(chars[start - 1].1) {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < chars.len() && is_domain(chars[end].1) {
+            end += 1;
+        }
+        while end > at + 1 && chars[end - 1].1 == '.' {
+            end -= 1;
+        }
+        let local: String = chars[start..at].iter().map(|(_, c)| c).collect();
+        let domain: String = chars[at + 1..end].iter().map(|(_, c)| c).collect();
+        let labels: Vec<&str> = domain.split('.').collect();
+        let valid = !local.is_empty()
+            && !local.starts_with('.')
+            && !local.ends_with('.')
+            && !local.contains("..")
+            && labels.len() >= 2
+            && labels.iter().all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+            && labels[labels.len() - 1].len() >= 2
+            && labels[labels.len() - 1].chars().all(|c| c.is_ascii_alphabetic());
+        if valid {
+            out.push(PiiFinding {
+                kind: PiiKind::Email,
+                start: chars[start].0,
+                end: if end < chars.len() {
+                    chars[end].0
+                } else {
+                    chars[chars.len() - 1].0 + chars[chars.len() - 1].1.len_utf8()
+                },
+                confidence: 0.95,
+            });
+        }
+    }
+}
+
+fn classify_digit_run(run: &str, digits: &[u8]) -> Option<(PiiKind, f32)> {
+    // SSN: strict ###-##-#### shape with reserved ranges excluded.
+    if run.len() == 11 && run.as_bytes()[3] == b'-' && run.as_bytes()[6] == b'-' && digits.len() == 9 {
+        let area = &digits[0..3];
+        let group = &digits[3..5];
+        let serial = &digits[5..9];
+        let area_num = (area[0] - b'0') as u32 * 100 + (area[1] - b'0') as u32 * 10 + (area[2] - b'0') as u32;
+        if area_num != 0 && area_num != 666 && area_num < 900 && group != b"00" && serial != b"0000" {
+            return Some((PiiKind::Ssn, 0.85));
+        }
+        return None;
+    }
+    // Credit card: 13-19 digits, digits/spaces/dashes only, Luhn-valid.
+    if (13..=19).contains(&digits.len())
+        && run.chars().all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+        && luhn_valid(digits)
+    {
+        return Some((PiiKind::CreditCard, 0.95));
+    }
+    // Phone: formatted 10-digit NANP, optionally with a leading 1.
+    let formatted = run.contains([' ', '-', '(', ')', '.']);
+    if formatted && (digits.len() == 10 || (digits.len() == 11 && digits[0] == b'1')) {
+        return Some((PiiKind::Phone, 0.6));
+    }
+    None
+}
+
+fn scan_digit_runs(chars: &[(usize, char)], out: &mut Vec<PiiFinding>) {
+    let is_run_char = |c: char| c.is_ascii_digit() || matches!(c, ' ' | '-' | '(' | ')' | '.');
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].1.is_ascii_digit() && chars[i].1 != '(' {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        let mut last_digit = None;
+        let mut j = i;
+        while j < chars.len() && is_run_char(chars[j].1) {
+            if chars[j].1.is_ascii_digit() {
+                last_digit = Some(j);
+            }
+            j += 1;
+        }
+        if let Some(last) = last_digit {
+            // Trim leading separators so the span starts at a digit.
+            let mut first = run_start;
+            while first <= last && !chars[first].1.is_ascii_digit() {
+                first += 1;
+            }
+            if first <= last {
+                let run_text: String = chars[first..=last].iter().map(|(_, c)| c).collect();
+                let digits: Vec<u8> = run_text.bytes().filter(|b| b.is_ascii_digit()).collect();
+                if digits.len() >= 7 {
+                    if let Some((kind, confidence)) = classify_digit_run(&run_text, &digits) {
+                        out.push(PiiFinding {
+                            kind,
+                            start: chars[first].0,
+                            end: chars[last].0 + 1,
+                            confidence,
+                        });
+                    }
+                }
+            }
+        }
+        i = j.max(i + 1);
+    }
+}
+
+/// Scan free text with every recognizer. Dry-run only.
+pub fn scan_text(text: &str) -> Vec<PiiFinding> {
+    scan_text_kinds(text, &ALL_PII_KINDS)
+}
+
+/// Scan free text with a configured subset of recognizers.
+pub fn scan_text_kinds(text: &str, kinds: &[PiiKind]) -> Vec<PiiFinding> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    if kinds.contains(&PiiKind::Email) {
+        scan_emails(&chars, &mut out);
+    }
+    if kinds.iter().any(|k| matches!(k, PiiKind::CreditCard | PiiKind::Ssn | PiiKind::Phone)) {
+        let mut digit_findings = Vec::new();
+        scan_digit_runs(&chars, &mut digit_findings);
+        out.extend(digit_findings.into_iter().filter(|f| kinds.contains(&f.kind)));
+    }
+    out.sort_by_key(|f| (f.start, f.end));
+    out
+}
+
+/// Scan a structured JSON document with every recognizer. Only string
+/// values are inspected; the document is never modified.
+pub fn scan_json(value: &serde_json::Value) -> Vec<PiiFieldFinding> {
+    scan_json_kinds(value, &ALL_PII_KINDS)
+}
+
+/// Scan a structured JSON document with a configured recognizer subset.
+pub fn scan_json_kinds(value: &serde_json::Value, kinds: &[PiiKind]) -> Vec<PiiFieldFinding> {
+    fn walk(
+        value: &serde_json::Value,
+        path: String,
+        kinds: &[PiiKind],
+        out: &mut Vec<PiiFieldFinding>,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, sub) in map {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(sub, child, kinds, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, sub) in items.iter().enumerate() {
+                    walk(sub, format!("{path}[{index}]"), kinds, out);
+                }
+            }
+            serde_json::Value::String(text) => {
+                for finding in scan_text_kinds(text, kinds) {
+                    out.push(PiiFieldFinding {
+                        path: path.clone(),
+                        kind: finding.kind,
+                        start: finding.start,
+                        end: finding.end,
+                        confidence: finding.confidence,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, String::new(), kinds, &mut out);
+    out
+}
+
 #[derive(Debug)]
 pub enum SdkError {
     Http(String),

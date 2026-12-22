@@ -273,11 +273,11 @@ Each connector must declare supported modes, metadata storage, consistency guara
 
 ## 11. G7: Data discovery, privacy and posture
 
-**Status (2026-12-21):** SDK-side research support ships for SEARCH-001 (blind index with documented leakage). Discovery, posture, and server-deployed lookup (DISC/POST items, SEARCH-002) do not ship yet.
+**Status (2026-12-21):** The Rust SDK ships dry-run PII scanning (email/card/SSN/phone recognizers over text and JSON) and SDK-side research support for SEARCH-001 (blind index with documented leakage). Discovery in the other SDKs, database inventory, posture reports, human-review workflows, and server-deployed lookup (POST items, SEARCH-002) do not ship yet.
 
-- [ ] DISC-001: Integrate a license-approved PII recognition provider such as Presidio; regex, configurable recognizers, confidence and schema-based classification.
-- [ ] DISC-002: Structured, unstructured and database field inventory with minimal access.
-- [ ] DISC-003: Dry-run detection, false-positive/negative evaluation, human review and recommended policies. No automatic destructive transformation.
+- [ ] DISC-001 (partial — the Rust SDK ships built-in email, credit-card (Luhn-checked), SSN (reserved ranges excluded), and NANP phone recognizers with configurable recognizer subsets and per-finding confidence over free text and JSON; an external license-approved provider such as Presidio and schema-based classification do not): Integrate a license-approved PII recognition provider such as Presidio; regex, configurable recognizers, confidence and schema-based classification.
+- [ ] DISC-002 (partial — the Rust SDK inventories PII-bearing fields in structured JSON documents and free text with paths, kinds, spans, and confidence, returning no matched values; database field inventory does not): Structured, unstructured and database field inventory with minimal access.
+- [ ] DISC-003 (partial — SDK scanning is dry-run only, never mutates or transforms input, and is tested against synthetic fixtures including Luhn-invalid and date false-positive controls; measured false-positive/negative evaluation, human review, and recommended policies do not): Dry-run detection, false-positive/negative evaluation, human review and recommended policies. No automatic destructive transformation.
 - [ ] POST-001: Encryption coverage, unprotected field inventory, stale keys, policy drift and deprecated algorithms.
 - [ ] POST-002: Auditable remediation plans and data-lineage/field-policy mapping using non-sensitive metadata.
 - [ ] SEARCH-001 (partial — Rust, Go, TypeScript, and Python SDKs ship a scoped `tcidx:v1:` HMAC blind-index helper with a dedicated >=32-byte key, shared test vector, and documented equality/frequency/chosen-input/cross-tenant leakage; no server-side lookup endpoint, index rotation/rebuild, or query-permission enforcement ships, which remains the SEARCH-002 gate): Research scoped HMAC blind-index exact-match lookup; document equality, frequency, chosen-input and cross-tenant leakage.

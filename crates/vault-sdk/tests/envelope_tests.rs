@@ -5,8 +5,9 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    blind_index, pseudonymize, validate_json_schema, Client, ClientConfig, SyntheticData,
-    TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
+    blind_index, pseudonymize, scan_json, scan_json_kinds, scan_text, scan_text_kinds,
+    validate_json_schema, Client, ClientConfig, PiiKind, SyntheticData, TransformJsonRequest,
+    TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -202,6 +203,59 @@ async fn transform_json_with_schema_validates_before_transform() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsupported"), "got: {err}");
+}
+
+#[test]
+fn pii_scan_text_detects_synthetic_fixtures() {
+    let text = "Contact Ada at ada@example.com or call (415) 555-0132. \
+                Card 4111 1111 1111 1111, backup 4111-1111-1111-1112, \
+                SSN 078-05-1120, noted 2026-12-20.";
+    let findings = scan_text(text);
+    let kinds: Vec<PiiKind> = findings.iter().map(|f| f.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![PiiKind::Email, PiiKind::Phone, PiiKind::CreditCard, PiiKind::Ssn],
+        "findings: {findings:?}"
+    );
+    // Spans slice back to the detected synthetic values.
+    assert_eq!(&text[findings[0].start..findings[0].end], "ada@example.com");
+    assert_eq!(&text[findings[2].start..findings[2].end], "4111 1111 1111 1111");
+    assert_eq!(&text[findings[3].start..findings[3].end], "078-05-1120");
+    assert!(findings.iter().all(|f| f.confidence > 0.0 && f.confidence <= 1.0));
+    // The Luhn-invalid backup card and the date produce no findings.
+    assert_eq!(findings.iter().filter(|f| f.kind == PiiKind::CreditCard).count(), 1);
+
+    // Configured subsets restrict recognizers.
+    let emails = scan_text_kinds(text, &[PiiKind::Email]);
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].kind, PiiKind::Email);
+    assert!(scan_text_kinds(text, &[]).is_empty());
+    assert!(scan_text("no identifiers here").is_empty());
+    assert!(scan_text("bad@x, a@b.c, plain").is_empty());
+}
+
+#[test]
+fn pii_scan_json_inventories_fields_without_mutation() {
+    let document = serde_json::json!({
+        "customer": {"contact": {"email": "ada@example.com", "name": "Ada"}},
+        "cards": ["4111111111111111"],
+        "amount": 42
+    });
+    let before = document.clone();
+    let findings = scan_json(&document);
+    assert_eq!(document, before, "scanning must never mutate");
+    let paths: Vec<(&str, PiiKind)> = findings.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+    // serde_json object iteration is key-sorted, so findings are too.
+    assert_eq!(
+        paths,
+        vec![
+            ("cards[0]", PiiKind::CreditCard),
+            ("customer.contact.email", PiiKind::Email),
+        ]
+    );
+    let cards_only = scan_json_kinds(&document, &[PiiKind::CreditCard]);
+    assert_eq!(cards_only.len(), 1);
+    assert_eq!(cards_only[0].path, "cards[0]");
 }
 
 #[test]
