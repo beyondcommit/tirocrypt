@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a scoped `tcidx:v1:` HMAC blind-index helper for exact-match lookup research to all SDKs, with documented leakage properties.
+
 - Added a synthetic-data environment-policy guard to all SDKs, rejecting undeclared and recognized production environment names.
 
 - Expanded the SDK JSON Schema subset across Rust, Go, TypeScript, and Python with length, numeric-range, enum/const, items, and additionalProperties validation.

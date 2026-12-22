@@ -4,8 +4,10 @@
 export const LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:";
 export const PSEUDONYM_PREFIX = "tcpseudo:v1:";
 export const TOKEN_PREFIX = "tctok:v1:";
+export const BLIND_INDEX_PREFIX = "tcidx:v1:";
 const DOMAIN = new TextEncoder().encode("tirocrypt-sdk:v1");
 const PSEUDONYM_DOMAIN = new TextEncoder().encode("tirocrypt-pseudonym:v1");
+const BLIND_INDEX_DOMAIN = new TextEncoder().encode("tirocrypt-blind-index:v1");
 
 export function redact(_value: string): string {
   return "***";
@@ -29,6 +31,26 @@ export async function pseudonymize(key: Uint8Array, context: string, value: stri
   for (const p of parts) { msg.set(p, off); off += p.length; }
   const mac = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, msg as BufferSource));
   return `${PSEUDONYM_PREFIX}${b64url(mac)}`;
+}
+
+/** Scoped HMAC-SHA256 blind index for exact-match lookup over encrypted
+ * values. Determinism leaks equality and frequency, and low-entropy
+ * values can be dictionary-attacked by key holders or oracle callers.
+ * Use a dedicated index key separate from encryption and pseudonym keys,
+ * and scope context by tenant, field, and purpose: indexes compare only
+ * within the same key and context. Not encryption or anonymization;
+ * exact match only — never range, ordering, or substring search. */
+export async function blindIndex(key: Uint8Array, context: string, value: string): Promise<string> {
+  if (key.length < 32) throw new Error("blind index key must be at least 32 bytes");
+  if (!context.trim()) throw new Error("blind index context must not be empty");
+  const cryptoKey = await crypto.subtle.importKey("raw", key as BufferSource, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const enc = new TextEncoder();
+  const parts = [BLIND_INDEX_DOMAIN, Uint8Array.of(0), enc.encode(context), Uint8Array.of(0), enc.encode(value)];
+  const msg = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let off = 0;
+  for (const p of parts) { msg.set(p, off); off += p.length; }
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, msg as BufferSource));
+  return `${BLIND_INDEX_PREFIX}${b64url(mac)}`;
 }
 
 export interface ClientConfig {

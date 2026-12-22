@@ -5,8 +5,8 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    validate_json_schema, Client, ClientConfig, SyntheticData, TransformJsonRequest,
-    TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
+    blind_index, pseudonymize, validate_json_schema, Client, ClientConfig, SyntheticData,
+    TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -202,6 +202,40 @@ async fn transform_json_with_schema_validates_before_transform() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsupported"), "got: {err}");
+}
+
+#[test]
+fn blind_index_shared_vector_and_scoping() {
+    let key = [3u8; 32];
+    let index = blind_index(&key, "tenant-a:customer.email", "a@example.com").unwrap();
+    assert_eq!(
+        index,
+        "tcidx:v1:hb-ptRcgyMTQCEbYnIQA061P83XXqEyDBsK-JqSfr34"
+    );
+    // Deterministic within scope; separated by context, value, and key.
+    assert_eq!(
+        index,
+        blind_index(&key, "tenant-a:customer.email", "a@example.com").unwrap()
+    );
+    assert_ne!(
+        index,
+        blind_index(&key, "tenant-b:customer.email", "a@example.com").unwrap()
+    );
+    assert_ne!(
+        index,
+        blind_index(&key, "tenant-a:customer.email", "b@example.com").unwrap()
+    );
+    assert_ne!(
+        index,
+        blind_index(&[4u8; 32], "tenant-a:customer.email", "a@example.com").unwrap()
+    );
+    // Domain-separated from pseudonyms even with identical inputs.
+    assert_ne!(
+        index,
+        pseudonymize(&key, "tenant-a:customer.email", "a@example.com").unwrap()
+    );
+    assert!(blind_index(&[3u8; 31], "tenant-a:customer.email", "a@example.com").is_err());
+    assert!(blind_index(&key, "  ", "a@example.com").is_err());
 }
 
 #[test]

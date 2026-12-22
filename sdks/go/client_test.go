@@ -158,6 +158,53 @@ func TestTransformJSONWithSchemaValidatesFirst(t *testing.T) {
 	}
 }
 
+func TestBlindIndexSharedVectorAndScoping(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 3
+	}
+	index, err := BlindIndex(key, "tenant-a:customer.email", "a@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index != "tcidx:v1:hb-ptRcgyMTQCEbYnIQA061P83XXqEyDBsK-JqSfr34" {
+		t.Fatalf("vector mismatch: %s", index)
+	}
+	again, _ := BlindIndex(key, "tenant-a:customer.email", "a@example.com")
+	if again != index {
+		t.Fatal("blind index must be deterministic within scope")
+	}
+	for _, other := range []struct {
+		key     []byte
+		context string
+		value   string
+	}{
+		{key, "tenant-b:customer.email", "a@example.com"},
+		{key, "tenant-a:customer.email", "b@example.com"},
+	} {
+		got, err := BlindIndex(other.key, other.context, other.value)
+		if err != nil || got == index {
+			t.Fatalf("scope separation failed: %q %v", got, err)
+		}
+	}
+	otherKey := make([]byte, 32)
+	for i := range otherKey {
+		otherKey[i] = 4
+	}
+	if got, _ := BlindIndex(otherKey, "tenant-a:customer.email", "a@example.com"); got == index {
+		t.Fatal("different key must produce a different index")
+	}
+	if pseudo, _ := Pseudonymize(key, "tenant-a:customer.email", "a@example.com"); pseudo == index {
+		t.Fatal("blind index must be domain-separated from pseudonyms")
+	}
+	if _, err := BlindIndex(make([]byte, 31), "tenant-a:customer.email", "a@example.com"); err == nil {
+		t.Fatal("short key must fail")
+	}
+	if _, err := BlindIndex(key, "  ", "a@example.com"); err == nil {
+		t.Fatal("empty context must fail")
+	}
+}
+
 func TestSyntheticDataEnvironmentPolicy(t *testing.T) {
 	want := map[string]string{
 		"name":  "Edsger Hopper",

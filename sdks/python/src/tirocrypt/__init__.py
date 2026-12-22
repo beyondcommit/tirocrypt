@@ -18,8 +18,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 LOCAL_ENVELOPE_PREFIX = "tcsdk:v1:"
 PSEUDONYM_PREFIX = "tcpseudo:v1:"
 TOKEN_PREFIX = "tctok:v1:"
+BLIND_INDEX_PREFIX = "tcidx:v1:"
 _DOMAIN = b"tirocrypt-sdk:v1"
 _PSEUDONYM_DOMAIN = b"tirocrypt-pseudonym:v1"
+_BLIND_INDEX_DOMAIN = b"tirocrypt-blind-index:v1"
 
 
 def redact(_value: str) -> str:
@@ -45,6 +47,25 @@ def pseudonymize(key: bytes, context: str, value: str) -> str:
     msg = _PSEUDONYM_DOMAIN + b"\x00" + context.encode() + b"\x00" + value.encode()
     mac = hmac.new(key, msg, hashlib.sha256).digest()
     return PSEUDONYM_PREFIX + _b64url(mac)
+
+
+def blind_index(key: bytes, context: str, value: str) -> str:
+    """Scoped HMAC-SHA256 blind index for exact-match lookup over
+    encrypted values. Determinism leaks equality and frequency, and
+    low-entropy values can be dictionary-attacked by key holders or
+    oracle callers. Use a dedicated index key separate from encryption
+    and pseudonym keys, and scope context by tenant, field, and
+    purpose: indexes compare only within the same key and context.
+    Not encryption or anonymization; exact match only."""
+    import hashlib
+    import hmac
+
+    if len(key) < 32:
+        raise ValueError("blind index key must be at least 32 bytes")
+    if not context.strip():
+        raise ValueError("blind index context must not be empty")
+    msg = _BLIND_INDEX_DOMAIN + b"\x00" + context.encode() + b"\x00" + value.encode()
+    return BLIND_INDEX_PREFIX + _b64url(hmac.new(key, msg, hashlib.sha256).digest())
 
 
 def _b64(b: bytes) -> str:

@@ -21,8 +21,10 @@ use zeroize::Zeroizing;
 pub const LOCAL_ENVELOPE_PREFIX: &str = "tcsdk:v1:";
 pub const PSEUDONYM_PREFIX: &str = "tcpseudo:v1:";
 pub const TOKEN_PREFIX: &str = "tctok:v1:";
+pub const BLIND_INDEX_PREFIX: &str = "tcidx:v1:";
 const LOCAL_AAD_DOMAIN: &[u8] = b"tirocrypt-sdk:v1";
 const PSEUDONYM_DOMAIN: &[u8] = b"tirocrypt-pseudonym:v1";
+const BLIND_INDEX_DOMAIN: &[u8] = b"tirocrypt-blind-index:v1";
 
 /// Fully redact a value for display or logging.
 pub fn redact(_value: &str) -> &'static str {
@@ -71,6 +73,48 @@ pub fn pseudonymize(key: &[u8], context: &str, value: &str) -> Result<String> {
     mac.update(value.as_bytes());
     Ok(format!(
         "{PSEUDONYM_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    ))
+}
+
+/// Scoped HMAC-SHA256 blind index for exact-match lookup over values
+/// that are stored encrypted (research support for SEARCH-001).
+///
+/// The same key, context and value always produce the same index, which
+/// is what makes exact-match lookup possible — and what leaks it:
+/// equal values have equal indexes, so equality and frequency patterns
+/// are visible to anyone who can read the index column, and
+/// low-entropy values can be dictionary-attacked by anyone holding the
+/// index key or able to query an index oracle. Use a dedicated index
+/// key separate from encryption and pseudonym keys, and scope
+/// `context` by tenant, field and purpose (for example
+/// `tenant-a:customer.email`): indexes are comparable only within the
+/// same key and context, so cross-tenant matching requires deliberately
+/// sharing both. This is not encryption and not anonymization, and it
+/// must not be used for range, ordering or substring search.
+pub fn blind_index(key: &[u8], context: &str, value: &str) -> Result<String> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    if key.len() < 32 {
+        return Err(SdkError::InvalidInput(
+            "blind index key must be at least 32 bytes".into(),
+        ));
+    }
+    if context.trim().is_empty() {
+        return Err(SdkError::InvalidInput(
+            "blind index context must not be empty".into(),
+        ));
+    }
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .map_err(|e| SdkError::Crypto(e.to_string()))?;
+    mac.update(BLIND_INDEX_DOMAIN);
+    mac.update(b"\0");
+    mac.update(context.as_bytes());
+    mac.update(b"\0");
+    mac.update(value.as_bytes());
+    Ok(format!(
+        "{BLIND_INDEX_PREFIX}{}",
         URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
     ))
 }

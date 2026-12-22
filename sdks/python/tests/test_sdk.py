@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, envelope_to_token, mask_last, open_local, pseudonymize, redact, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, SyntheticData, TransformKind, TransformMethod, _CachedDek, blind_index, envelope_to_token, mask_last, open_local, pseudonymize, redact, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -109,6 +109,21 @@ class EnvelopeTests(unittest.TestCase):
             c.transform_json_with_schema(document, {"type": "date-time"},
                                          "customer.email", "ns", "k",
                                          method=TransformMethod(TransformKind.REDACT))
+
+    def test_blind_index_shared_vector_and_scoping(self):
+        key = bytes([3]) * 32
+        index = blind_index(key, "tenant-a:customer.email", "a@example.com")
+        self.assertEqual(index, "tcidx:v1:hb-ptRcgyMTQCEbYnIQA061P83XXqEyDBsK-JqSfr34")
+        self.assertEqual(blind_index(key, "tenant-a:customer.email", "a@example.com"), index)
+        self.assertNotEqual(blind_index(key, "tenant-b:customer.email", "a@example.com"), index)
+        self.assertNotEqual(blind_index(key, "tenant-a:customer.email", "b@example.com"), index)
+        self.assertNotEqual(
+            blind_index(bytes([4]) * 32, "tenant-a:customer.email", "a@example.com"), index)
+        self.assertNotEqual(pseudonymize(key, "tenant-a:customer.email", "a@example.com"), index)
+        with self.assertRaisesRegex(ValueError, "32 bytes"):
+            blind_index(bytes([3]) * 31, "tenant-a:customer.email", "a@example.com")
+        with self.assertRaisesRegex(ValueError, "context"):
+            blind_index(key, "  ", "a@example.com")
 
     def test_synthetic_data_environment_policy(self):
         want = {

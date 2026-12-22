@@ -25,8 +25,10 @@ import (
 const LocalEnvelopePrefix = "tcsdk:v1:"
 const PseudonymPrefix = "tcpseudo:v1:"
 const TokenPrefix = "tctok:v1:"
+const BlindIndexPrefix = "tcidx:v1:"
 
 var pseudonymDomain = []byte("tirocrypt-pseudonym:v1")
+var blindIndexDomain = []byte("tirocrypt-blind-index:v1")
 
 // Redact fully hides a value for display or logging.
 func Redact(_ string) string { return "***" }
@@ -59,6 +61,30 @@ func Pseudonymize(key []byte, context, value string) (string, error) {
 	mac.Write([]byte{0})
 	mac.Write([]byte(value))
 	return PseudonymPrefix + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// BlindIndex returns a scoped HMAC-SHA256 blind index for exact-match
+// lookup over encrypted values. Determinism leaks equality and
+// frequency, and low-entropy values can be dictionary-attacked by key
+// holders or oracle callers. Use a dedicated index key separate from
+// encryption and pseudonym keys, and scope context by tenant, field,
+// and purpose: indexes compare only within the same key and context.
+// It is not encryption or anonymization, and it supports exact match
+// only — never range, ordering, or substring search.
+func BlindIndex(key []byte, context, value string) (string, error) {
+	if len(key) < 32 {
+		return "", fmt.Errorf("blind index key must be at least 32 bytes")
+	}
+	if strings.TrimSpace(context) == "" {
+		return "", fmt.Errorf("blind index context must not be empty")
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(blindIndexDomain)
+	mac.Write([]byte{0})
+	mac.Write([]byte(context))
+	mac.Write([]byte{0})
+	mac.Write([]byte(value))
+	return BlindIndexPrefix + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 var localAADDomain = []byte("tirocrypt-sdk:v1")

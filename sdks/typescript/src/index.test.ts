@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, envelopeToToken, maskLast, openLocal, pseudonymize, redact, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, envelopeToToken, maskLast, openLocal, pseudonymize, redact, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -95,6 +95,19 @@ test("transformJsonWithSchema validates before transform", async () => {
     () => c.transformJsonWithSchema(document, { type: "date-time" }, "customer.email", "ns", "k", new Uint8Array(), { type: "redact" }),
     /unsupported/,
   );
+});
+
+test("blind index shared vector and scoping", async () => {
+  const key = new Uint8Array(32).fill(3);
+  const index = await blindIndex(key, "tenant-a:customer.email", "a@example.com");
+  assert.equal(index, "tcidx:v1:hb-ptRcgyMTQCEbYnIQA061P83XXqEyDBsK-JqSfr34");
+  assert.equal(await blindIndex(key, "tenant-a:customer.email", "a@example.com"), index);
+  assert.notEqual(await blindIndex(key, "tenant-b:customer.email", "a@example.com"), index);
+  assert.notEqual(await blindIndex(key, "tenant-a:customer.email", "b@example.com"), index);
+  assert.notEqual(await blindIndex(new Uint8Array(32).fill(4), "tenant-a:customer.email", "a@example.com"), index);
+  assert.notEqual(await pseudonymize(key, "tenant-a:customer.email", "a@example.com"), index);
+  await assert.rejects(() => blindIndex(new Uint8Array(31), "tenant-a:customer.email", "a@example.com"), /32 bytes/);
+  await assert.rejects(() => blindIndex(key, "  ", "a@example.com"), /context/);
 });
 
 test("synthetic data environment policy", () => {

@@ -273,14 +273,14 @@ Each connector must declare supported modes, metadata storage, consistency guara
 
 ## 11. G7: Data discovery, privacy and posture
 
-**Status (2026-12-21):** Not implemented.
+**Status (2026-12-21):** SDK-side research support ships for SEARCH-001 (blind index with documented leakage). Discovery, posture, and server-deployed lookup (DISC/POST items, SEARCH-002) do not ship yet.
 
 - [ ] DISC-001: Integrate a license-approved PII recognition provider such as Presidio; regex, configurable recognizers, confidence and schema-based classification.
 - [ ] DISC-002: Structured, unstructured and database field inventory with minimal access.
 - [ ] DISC-003: Dry-run detection, false-positive/negative evaluation, human review and recommended policies. No automatic destructive transformation.
 - [ ] POST-001: Encryption coverage, unprotected field inventory, stale keys, policy drift and deprecated algorithms.
 - [ ] POST-002: Auditable remediation plans and data-lineage/field-policy mapping using non-sensitive metadata.
-- [ ] SEARCH-001: Research scoped HMAC blind-index exact-match lookup; document equality, frequency, chosen-input and cross-tenant leakage.
+- [ ] SEARCH-001 (partial — Rust, Go, TypeScript, and Python SDKs ship a scoped `tcidx:v1:` HMAC blind-index helper with a dedicated >=32-byte key, shared test vector, and documented equality/frequency/chosen-input/cross-tenant leakage; no server-side lookup endpoint, index rotation/rebuild, or query-permission enforcement ships, which remains the SEARCH-002 gate): Research scoped HMAC blind-index exact-match lookup; document equality, frequency, chosen-input and cross-tenant leakage.
 - [ ] SEARCH-002: Deploy exact-match lookup only with an approved construction, independent cryptographic review and IP disposition. Separate index keys, rotate and rebuild indexes safely, enforce query permissions and document leakage.
 - [ ] SEARCH-003: Encrypted joins and cross-record matching require an explicit shared-domain authorization and leakage review. Range, ordering and full-text schemes remain research-only.
 
