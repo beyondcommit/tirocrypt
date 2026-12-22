@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added human review of scan findings (`review_scan_findings`) to all SDKs: applies one human decision per finding and returns only confirmed findings for remediation.
+
 - Added `tirocrypt-cli key posture`: server-side key inventory by algorithm and state with experimental-FF1, rotation-overdue, pending-deletion, malformed-metadata, and opt-in stale-key findings (metadata only).
 
 - Added database field inventory (`inventory_database_schema`) to all SDKs: classifies column names from caller-supplied schema metadata, reading no database and no values.

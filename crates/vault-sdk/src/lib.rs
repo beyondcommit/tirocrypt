@@ -671,6 +671,54 @@ pub fn evaluate_protection(
     })
 }
 
+/// A human reviewer's decision on one scan finding (DISC-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Confirm,
+    Reject,
+    Pending,
+}
+
+/// Outcome of applying human review to scan findings: the confirmed
+/// findings, ready to flow into remediation, plus decision counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScanReview {
+    pub confirmed: Vec<PiiFieldFinding>,
+    pub rejected: usize,
+    pub pending: usize,
+}
+
+/// Apply human review decisions to scan findings (DISC-003).
+/// `decisions` is parallel to `findings` — one decision per finding —
+/// and a length mismatch fails closed. Only confirmed findings are
+/// returned, in their original order. This records and applies human
+/// decisions; it makes none, and it never transforms data.
+pub fn review_scan_findings(
+    findings: &[PiiFieldFinding],
+    decisions: &[ReviewDecision],
+) -> Result<ScanReview> {
+    if findings.len() != decisions.len() {
+        return Err(SdkError::InvalidInput(format!(
+            "review decisions ({}) must match findings ({}) one-to-one",
+            decisions.len(),
+            findings.len()
+        )));
+    }
+    let mut review = ScanReview {
+        confirmed: Vec::new(),
+        rejected: 0,
+        pending: 0,
+    };
+    for (finding, decision) in findings.iter().zip(decisions) {
+        match decision {
+            ReviewDecision::Confirm => review.confirmed.push(finding.clone()),
+            ReviewDecision::Reject => review.rejected += 1,
+            ReviewDecision::Pending => review.pending += 1,
+        }
+    }
+    Ok(review)
+}
+
 /// Prefixes that mark a string field as already protected. The
 /// remote ciphertext prefix is matched literally because this crate
 /// treats `tc:v1:` envelopes as opaque.
@@ -2531,6 +2579,42 @@ mod tests {
             .inspect_tokens("ns", "k", &[&future, "not-a-token"], b"ctx")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn review_scan_findings_applies_parallel_decisions() {
+        let finding = |path: &str| PiiFieldFinding {
+            path: path.into(),
+            kind: PiiKind::Email,
+            start: 0,
+            end: 5,
+            confidence: 0.95,
+        };
+        let findings = vec![finding("a"), finding("b"), finding("c")];
+        let review = review_scan_findings(
+            &findings,
+            &[
+                ReviewDecision::Confirm,
+                ReviewDecision::Reject,
+                ReviewDecision::Pending,
+            ],
+        )
+        .unwrap();
+        assert_eq!(review.confirmed.len(), 1);
+        assert_eq!(review.confirmed[0].path, "a");
+        assert_eq!(review.rejected, 1);
+        assert_eq!(review.pending, 1);
+        assert_eq!(findings.len(), 3, "inputs are not consumed or mutated");
+        assert!(review_scan_findings(&findings, &[ReviewDecision::Confirm]).is_err());
+        let empty = review_scan_findings(&[], &[]).unwrap();
+        assert_eq!(
+            empty,
+            ScanReview {
+                confirmed: vec![],
+                rejected: 0,
+                pending: 0
+            }
+        );
     }
 
     #[test]

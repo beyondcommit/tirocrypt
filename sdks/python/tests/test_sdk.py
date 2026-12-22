@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -336,6 +336,25 @@ class EnvelopeTests(unittest.TestCase):
         empty = posture_json({"amount": 42})
         self.assertEqual((empty.string_fields, empty.protected_ratio), (0, 1.0))
         self.assertEqual(remediation_plan({"amount": 42}), [])
+
+    def test_review_scan_findings(self):
+        findings = [
+            PiiFieldFinding("a", PiiKind.EMAIL, 0, 5, 0.95),
+            PiiFieldFinding("b", PiiKind.PHONE, 0, 5, 0.6),
+            PiiFieldFinding("c", PiiKind.SSN, 0, 5, 0.85),
+        ]
+        review = review_scan_findings(
+            findings,
+            [ReviewDecision.CONFIRM, ReviewDecision.REJECT, ReviewDecision.PENDING])
+        self.assertEqual(review, ScanReview([findings[0]], 1, 1))
+        self.assertEqual(review.confirmed, [findings[0]])
+        self.assertIs(review.confirmed[0], findings[0])
+        self.assertEqual((review.rejected, review.pending), (1, 1))
+        with self.assertRaises(ValueError):
+            review_scan_findings(findings, [ReviewDecision.CONFIRM])
+        with self.assertRaises(ValueError):
+            review_scan_findings(findings, [ReviewDecision.CONFIRM, "reject", ReviewDecision.PENDING])
+        self.assertEqual(review_scan_findings([], []), ScanReview([], 0, 0))
 
     def test_evaluate_scan_shared_corpus(self):
         got = evaluate_scan([

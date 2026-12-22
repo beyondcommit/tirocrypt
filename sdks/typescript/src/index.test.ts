@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -647,4 +647,19 @@ test("decryptLocal rejects foreign and malformed envelopes without network", asy
   const c = new Client({ baseUrl: "http://127.0.0.1:1" });
   await assert.rejects(() => c.decryptLocal("ns", "k", "tc:v1:nope", new Uint8Array()), /tcsdk:v1/);
   await assert.rejects(() => c.decryptLocal("ns", "k", "tcsdk:v1:only-one", new Uint8Array()), /malformed/);
+});
+
+test("reviewScanFindings DISC-003 human review", () => {
+  const findings = [
+    { path: "a", kind: "email" as const, start: 0, end: 5, confidence: 0.95 },
+    { path: "b", kind: "email" as const, start: 0, end: 5, confidence: 0.95 },
+    { path: "c", kind: "email" as const, start: 0, end: 5, confidence: 0.95 },
+  ];
+  const decisions = ["confirm", "reject", "pending"] as const;
+  const review = reviewScanFindings(findings, [...decisions]);
+  assert.deepEqual(review, { confirmed: [findings[0]], rejected: 1, pending: 1 });
+  assert.equal(findings.length, 3);
+  assert.throws(() => reviewScanFindings(findings, ["confirm"]));
+  assert.throws(() => reviewScanFindings(findings, ["confirm", "reject", "bogus" as any]));
+  assert.deepEqual(reviewScanFindings([], []), { confirmed: [], rejected: 0, pending: 0 });
 });

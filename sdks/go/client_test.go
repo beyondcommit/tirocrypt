@@ -1135,3 +1135,41 @@ func TestDecryptLocalRejectsForeign(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestReviewScanFindings(t *testing.T) {
+	findings := []PiiFieldFinding{
+		{Path: "customer.email", Kind: PiiEmail, Start: 0, End: 15, Confidence: 0.9},
+		{Path: "customer.card_number", Kind: PiiCreditCard, Start: 0, End: 16, Confidence: 0.9},
+		{Path: "customer.phone", Kind: PiiPhone, Start: 0, End: 10, Confidence: 0.8},
+	}
+	decisions := []ReviewDecision{ReviewConfirm, ReviewReject, ReviewPending}
+	review, err := ReviewScanFindings(findings, decisions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(review.Confirmed) != 1 || review.Confirmed[0] != findings[0] {
+		t.Fatalf("confirmed: %+v", review.Confirmed)
+	}
+	if review.Rejected != 1 || review.Pending != 1 {
+		t.Fatalf("counts: %+v", review)
+	}
+	// Inputs must not be mutated.
+	if findings[0].Path != "customer.email" || decisions[0] != ReviewConfirm {
+		t.Fatalf("inputs mutated: %+v %+v", findings, decisions)
+	}
+
+	if _, err := ReviewScanFindings(findings, decisions[:2]); err == nil {
+		t.Fatal("length mismatch must fail")
+	}
+	if _, err := ReviewScanFindings(findings, []ReviewDecision{ReviewConfirm, ReviewDecision(99), ReviewPending}); err == nil {
+		t.Fatal("invalid decision must fail")
+	}
+
+	empty, err := ReviewScanFindings(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(empty.Confirmed) != 0 || empty.Rejected != 0 || empty.Pending != 0 {
+		t.Fatalf("empty: %+v", empty)
+	}
+}

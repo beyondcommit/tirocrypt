@@ -1344,6 +1344,55 @@ func RemediationPlan(value any) []RemediationAction {
 	return plan
 }
 
+// ReviewDecision is one human reviewer's decision on a scan finding
+// (DISC-003).
+type ReviewDecision int
+
+const (
+	ReviewConfirm ReviewDecision = iota
+	ReviewReject
+	ReviewPending
+)
+
+// ScanReview is the outcome of applying human review to scan findings:
+// the confirmed findings, plus counts of the rejected and pending ones.
+type ScanReview struct {
+	Confirmed []PiiFieldFinding
+	Rejected  int
+	Pending   int
+}
+
+// ReviewScanFindings applies human review decisions to scan findings
+// (DISC-003 human review). A human supplies one decision per finding:
+// decisions is parallel to findings, so decision i applies to finding
+// i, and a length mismatch is an error, as is any decision value
+// outside ReviewConfirm, ReviewReject, and ReviewPending. Only
+// confirmed findings should flow into remediation (e.g. a
+// RemediationPlan-style follow-up); they are returned in their
+// original order, while rejected and pending findings are reported as
+// counts only. This records and applies decisions — it does not make
+// them, and nothing is transformed automatically. It is a pure
+// function and does not mutate its inputs.
+func ReviewScanFindings(findings []PiiFieldFinding, decisions []ReviewDecision) (ScanReview, error) {
+	if len(findings) != len(decisions) {
+		return ScanReview{}, fmt.Errorf("review decisions (%d) must match findings (%d) one-to-one", len(decisions), len(findings))
+	}
+	review := ScanReview{Confirmed: make([]PiiFieldFinding, 0, len(findings))}
+	for i, decision := range decisions {
+		switch decision {
+		case ReviewConfirm:
+			review.Confirmed = append(review.Confirmed, findings[i])
+		case ReviewReject:
+			review.Rejected++
+		case ReviewPending:
+			review.Pending++
+		default:
+			return ScanReview{}, fmt.Errorf("invalid review decision %d at index %d", int(decision), i)
+		}
+	}
+	return review, nil
+}
+
 type PromptAction string
 
 const (

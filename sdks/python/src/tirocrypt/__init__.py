@@ -14,6 +14,7 @@ import time
 import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from enum import Enum
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -756,6 +757,43 @@ def scan_json(value, kinds=None) -> list[PiiFieldFinding]:
 
     walk(value, "")
     return out
+
+
+class ReviewDecision(Enum):
+    CONFIRM = "confirm"
+    REJECT = "reject"
+    PENDING = "pending"
+
+
+@dataclass(frozen=True)
+class ScanReview:
+    confirmed: list
+    rejected: int
+    pending: int
+
+
+def review_scan_findings(findings, decisions) -> ScanReview:
+    """DISC-003 human review; only confirmed findings flow to
+    remediation. This records/applies the caller's decisions, makes
+    none, and transforms nothing: confirmed findings are returned
+    unchanged and in their original order."""
+    findings = list(findings)
+    decisions = list(decisions)
+    if len(findings) != len(decisions):
+        raise ValueError("findings and decisions must have the same length")
+    confirmed = []
+    rejected = 0
+    pending = 0
+    for finding, decision in zip(findings, decisions):
+        if not isinstance(decision, ReviewDecision):
+            raise ValueError(f"invalid review decision {decision!r}")
+        if decision is ReviewDecision.CONFIRM:
+            confirmed.append(finding)
+        elif decision is ReviewDecision.REJECT:
+            rejected += 1
+        else:
+            pending += 1
+    return ScanReview(confirmed, rejected, pending)
 
 
 @dataclass(frozen=True)

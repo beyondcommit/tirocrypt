@@ -841,6 +841,46 @@ export function evaluateScan(cases: ScanCase[]): ScanEvaluation {
   };
 }
 
+export type ReviewDecision = "confirm" | "reject" | "pending";
+
+export interface ScanReview {
+  confirmed: PiiFieldFinding[];
+  rejected: number;
+  pending: number;
+}
+
+/** Apply human review decisions to scan findings (DISC-003 human
+ * review). `decisions` is parallel to `findings` — one decision per
+ * finding — and a length mismatch fails closed. Only confirmed findings
+ * are returned, in their original order, so only confirmed findings
+ * should flow to remediation. This records and applies human decisions;
+ * it makes none, and it transforms nothing. */
+export function reviewScanFindings(findings: PiiFieldFinding[], decisions: ReviewDecision[]): ScanReview {
+  if (findings.length !== decisions.length) {
+    throw new Error(`review decisions (${decisions.length}) must match findings (${findings.length}) one-to-one`);
+  }
+  const confirmed: PiiFieldFinding[] = [];
+  let rejected = 0;
+  let pending = 0;
+  for (let i = 0; i < findings.length; i++) {
+    const decision = decisions[i];
+    switch (decision) {
+      case "confirm":
+        confirmed.push(findings[i]);
+        break;
+      case "reject":
+        rejected++;
+        break;
+      case "pending":
+        pending++;
+        break;
+      default:
+        throw new Error(`unknown review decision '${String(decision)}'`);
+    }
+  }
+  return { confirmed, rejected, pending };
+}
+
 const PROTECTED_PREFIXES = [
   "tc:v1:", LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, EXPIRING_TOKEN_PREFIX,
   PSEUDONYM_PREFIX, BLIND_INDEX_PREFIX,
