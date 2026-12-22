@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added data-posture reports and remediation plans over JSON documents to all SDKs.
+
 - Added a scanner evaluation helper (`evaluate_scan`) with precision/recall against labeled synthetic corpora to all SDKs.
 
 - Added token version parsing and authenticated expiring tokens (`tctokexp:v1:`) to all SDKs.

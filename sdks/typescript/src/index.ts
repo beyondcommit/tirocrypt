@@ -617,6 +617,82 @@ export function evaluateScan(cases: ScanCase[]): ScanEvaluation {
   };
 }
 
+const PROTECTED_PREFIXES = [
+  "tc:v1:", LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, EXPIRING_TOKEN_PREFIX,
+  PSEUDONYM_PREFIX, BLIND_INDEX_PREFIX,
+];
+
+function isProtectedValue(text: string): boolean {
+  return PROTECTED_PREFIXES.some((prefix) => text.startsWith(prefix));
+}
+
+export interface PostureReport {
+  stringFields: number;
+  protectedFields: number;
+  unprotectedPii: PiiFieldFinding[];
+  protectedRatio: number;
+}
+
+/** Data posture over a caller-supplied JSON document: string field
+ * count, already-protected count and ratio, and plaintext PII findings
+ * (paths and kinds only, never values). Protected-form fields are not
+ * scanned, so ciphertext is never mistaken for plaintext PII.
+ * Server-side key/policy posture is out of scope here. */
+export function postureJson(value: unknown): PostureReport {
+  let stringFields = 0;
+  let protectedFields = 0;
+  const unprotectedPii: PiiFieldFinding[] = [];
+  const walk = (node: unknown, path: string): void => {
+    if (Array.isArray(node)) {
+      node.forEach((item, i) => walk(item, `${path}[${i}]`));
+    } else if (node && typeof node === "object") {
+      for (const [key, sub] of Object.entries(node as Record<string, unknown>)) {
+        walk(sub, path ? `${path}.${key}` : key);
+      }
+    } else if (typeof node === "string") {
+      stringFields++;
+      if (isProtectedValue(node)) {
+        protectedFields++;
+      } else {
+        for (const f of scanText(node)) unprotectedPii.push({ path, ...f });
+      }
+    }
+  };
+  walk(value, "");
+  return {
+    stringFields,
+    protectedFields,
+    unprotectedPii,
+    protectedRatio: stringFields === 0 ? 1 : protectedFields / stringFields,
+  };
+}
+
+export interface RemediationAction {
+  path: string;
+  kind: PiiKind;
+  action: string;
+  reversible: boolean;
+}
+
+function recommendedAction(kind: PiiKind): { action: string; reversible: boolean } {
+  switch (kind) {
+    case "credit_card": return { action: "tokenize", reversible: true };
+    case "ssn": return { action: "encrypt", reversible: true };
+    case "email": return { action: "pseudonymize", reversible: false };
+    case "phone": return { action: "mask", reversible: false };
+  }
+}
+
+/** Auditable remediation plan from a document's posture. Recommended
+ * defaults: cards tokenized, SSNs encrypted, emails pseudonymized,
+ * phones masked. Callers own the final policy decision; this is a
+ * plan, never an applied change. */
+export function remediationPlan(value: unknown): RemediationAction[] {
+  return postureJson(value).unprotectedPii.map((finding) => ({
+    path: finding.path, kind: finding.kind, ...recommendedAction(finding.kind),
+  }));
+}
+
 export class Client {
   private baseUrl: string;
   private token?: string;

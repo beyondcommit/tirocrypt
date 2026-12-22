@@ -431,6 +431,134 @@ pub fn evaluate_scan(cases: &[ScanCase]) -> ScanEvaluation {
     }
 }
 
+/// Prefixes that mark a string field as already protected. The
+/// remote ciphertext prefix is matched literally because this crate
+/// treats `tc:v1:` envelopes as opaque.
+const PROTECTED_PREFIXES: [&str; 6] = [
+    "tc:v1:",
+    LOCAL_ENVELOPE_PREFIX,
+    TOKEN_PREFIX,
+    EXPIRING_TOKEN_PREFIX,
+    PSEUDONYM_PREFIX,
+    BLIND_INDEX_PREFIX,
+];
+
+fn is_protected_value(text: &str) -> bool {
+    PROTECTED_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Data-posture report over a caller-supplied JSON document
+/// (POST-001, data side). Counts string fields, counts fields already
+/// carrying a protected form, and lists plaintext PII findings with
+/// paths and kinds only — never values. Server-side key/policy
+/// posture (stale keys, deprecated algorithms) is out of scope here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PostureReport {
+    pub string_fields: usize,
+    pub protected_fields: usize,
+    pub unprotected_pii: Vec<PiiFieldFinding>,
+}
+
+impl PostureReport {
+    /// Fraction of string fields already protected; 1.0 when the
+    /// document has no string fields.
+    pub fn protected_ratio(&self) -> f64 {
+        if self.string_fields == 0 {
+            1.0
+        } else {
+            self.protected_fields as f64 / self.string_fields as f64
+        }
+    }
+}
+
+/// Build a posture report for a JSON document. Protected-form fields
+/// are not scanned, so ciphertext is never mistaken for plaintext PII.
+pub fn posture_json(value: &serde_json::Value) -> PostureReport {
+    fn walk(value: &serde_json::Value, path: String, report: &mut PostureReport) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, sub) in map {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(sub, child, report);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, sub) in items.iter().enumerate() {
+                    walk(sub, format!("{path}[{index}]"), report);
+                }
+            }
+            serde_json::Value::String(text) => {
+                report.string_fields += 1;
+                if is_protected_value(text) {
+                    report.protected_fields += 1;
+                } else {
+                    for finding in scan_text(text) {
+                        report.unprotected_pii.push(PiiFieldFinding {
+                            path: path.clone(),
+                            kind: finding.kind,
+                            start: finding.start,
+                            end: finding.end,
+                            confidence: finding.confidence,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut report = PostureReport {
+        string_fields: 0,
+        protected_fields: 0,
+        unprotected_pii: Vec::new(),
+    };
+    walk(value, String::new(), &mut report);
+    report
+}
+
+/// One recommended remediation for an unprotected PII field
+/// (POST-002). Carries path, kind, and the recommended transform
+/// name only — never the field value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemediationAction {
+    pub path: String,
+    pub kind: PiiKind,
+    pub action: &'static str,
+    pub reversible: bool,
+}
+
+/// Recommended default transform per kind: cards are tokenized,
+/// SSNs encrypted, emails pseudonymized, phones masked. Callers own
+/// the final policy decision; this is a plan, never an applied change.
+fn recommended_action(kind: PiiKind) -> (&'static str, bool) {
+    match kind {
+        PiiKind::CreditCard => ("tokenize", true),
+        PiiKind::Ssn => ("encrypt", true),
+        PiiKind::Email => ("pseudonymize", false),
+        PiiKind::Phone => ("mask", false),
+    }
+}
+
+/// Build an auditable remediation plan from a document's posture.
+pub fn remediation_plan(value: &serde_json::Value) -> Vec<RemediationAction> {
+    posture_json(value)
+        .unprotected_pii
+        .iter()
+        .map(|finding| {
+            let (action, reversible) = recommended_action(finding.kind);
+            RemediationAction {
+                path: finding.path.clone(),
+                kind: finding.kind,
+                action,
+                reversible,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub enum SdkError {
     Http(String),

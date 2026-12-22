@@ -5,9 +5,9 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    blind_index, evaluate_scan, pseudonymize, scan_json, scan_json_kinds, scan_text,
-    scan_text_kinds, validate_json_schema, Client, ClientConfig, PiiKind, ScanCase,
-    SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput,
+    blind_index, evaluate_scan, posture_json, pseudonymize, remediation_plan, scan_json,
+    scan_json_kinds, scan_text, scan_text_kinds, validate_json_schema, Client, ClientConfig,
+    PiiKind, ScanCase, SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput,
     LOCAL_ENVELOPE_PREFIX,
 };
 
@@ -257,6 +257,57 @@ fn pii_scan_json_inventories_fields_without_mutation() {
     let cards_only = scan_json_kinds(&document, &[PiiKind::CreditCard]);
     assert_eq!(cards_only.len(), 1);
     assert_eq!(cards_only[0].path, "cards[0]");
+}
+
+#[test]
+fn posture_and_remediation_plan_shared_fixture() {
+    // Keys are written in sorted order so traversal order matches
+    // across SDKs.
+    let document = serde_json::json!({
+        "amount": 42,
+        "card": "4111111111111111",
+        "customer": {"email": "ada@example.com"},
+        "name": "Ada",
+        "note": "call (415) 555-0132",
+        "token": "tctok:v1:3:dGVzdA:c2VhbGVk",
+        "wrapped": "tcsdk:v1:3:dGVzdA:c2VhbGVk"
+    });
+    let report = posture_json(&document);
+    assert_eq!(report.string_fields, 6);
+    assert_eq!(report.protected_fields, 2);
+    assert!((report.protected_ratio() - (2.0 / 6.0)).abs() < 1e-9);
+    let unprotected: Vec<(&str, PiiKind)> = report
+        .unprotected_pii
+        .iter()
+        .map(|f| (f.path.as_str(), f.kind))
+        .collect();
+    assert_eq!(
+        unprotected,
+        vec![
+            ("card", PiiKind::CreditCard),
+            ("customer.email", PiiKind::Email),
+            ("note", PiiKind::Phone),
+        ]
+    );
+
+    let plan = remediation_plan(&document);
+    let actions: Vec<(&str, PiiKind, &str, bool)> = plan
+        .iter()
+        .map(|a| (a.path.as_str(), a.kind, a.action, a.reversible))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            ("card", PiiKind::CreditCard, "tokenize", true),
+            ("customer.email", PiiKind::Email, "pseudonymize", false),
+            ("note", PiiKind::Phone, "mask", false),
+        ]
+    );
+
+    let empty = posture_json(&serde_json::json!({"amount": 42}));
+    assert_eq!(empty.string_fields, 0);
+    assert_eq!(empty.protected_ratio(), 1.0);
+    assert!(remediation_plan(&serde_json::json!({"amount": 42})).is_empty());
 }
 
 #[test]

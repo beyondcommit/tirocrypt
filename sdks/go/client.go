@@ -887,6 +887,118 @@ func EvaluateScan(cases []ScanCase) ScanEvaluation {
 	}
 }
 
+var protectedPrefixes = []string{
+	"tc:v1:", LocalEnvelopePrefix, TokenPrefix, ExpiringTokenPrefix,
+	PseudonymPrefix, BlindIndexPrefix,
+}
+
+func isProtectedValue(text string) bool {
+	for _, prefix := range protectedPrefixes {
+		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// PostureReport is a data-posture summary over a caller-supplied JSON
+// document: string field count, already-protected count, and plaintext
+// PII findings (paths and kinds only, never values). Server-side
+// key/policy posture is out of scope here.
+type PostureReport struct {
+	StringFields    int
+	ProtectedFields int
+	UnprotectedPII  []PiiFieldFinding
+}
+
+// ProtectedRatio is the fraction of string fields already protected;
+// 1 when the document has no string fields.
+func (r PostureReport) ProtectedRatio() float64 {
+	if r.StringFields == 0 {
+		return 1
+	}
+	return float64(r.ProtectedFields) / float64(r.StringFields)
+}
+
+// PostureJSON builds a PostureReport. Protected-form fields are not
+// scanned, so ciphertext is never mistaken for plaintext PII.
+func PostureJSON(value any) PostureReport {
+	var report PostureReport
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch node := v.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(node))
+			for k := range node {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				child := k
+				if path != "" {
+					child = path + "." + k
+				}
+				walk(node[k], child)
+			}
+		case []any:
+			for i, item := range node {
+				walk(item, fmt.Sprintf("%s[%d]", path, i))
+			}
+		case string:
+			report.StringFields++
+			if isProtectedValue(node) {
+				report.ProtectedFields++
+			} else {
+				for _, f := range ScanText(node) {
+					report.UnprotectedPII = append(report.UnprotectedPII, PiiFieldFinding{
+						Path: path, Kind: f.Kind, Start: f.Start, End: f.End, Confidence: f.Confidence,
+					})
+				}
+			}
+		}
+	}
+	walk(value, "")
+	return report
+}
+
+// RemediationAction is one recommended remediation for an unprotected
+// PII field: path, kind, and transform name only, never the value.
+type RemediationAction struct {
+	Path       string
+	Kind       PiiKind
+	Action     string
+	Reversible bool
+}
+
+func recommendedAction(kind PiiKind) (string, bool) {
+	switch kind {
+	case PiiCreditCard:
+		return "tokenize", true
+	case PiiSSN:
+		return "encrypt", true
+	case PiiEmail:
+		return "pseudonymize", false
+	case PiiPhone:
+		return "mask", false
+	}
+	return "", false
+}
+
+// RemediationPlan builds an auditable plan from a document's posture.
+// Recommended defaults: cards tokenized, SSNs encrypted, emails
+// pseudonymized, phones masked. Callers own the final policy decision;
+// this is a plan, never an applied change.
+func RemediationPlan(value any) []RemediationAction {
+	var plan []RemediationAction
+	for _, finding := range PostureJSON(value).UnprotectedPII {
+		action, reversible := recommendedAction(finding.Kind)
+		plan = append(plan, RemediationAction{
+			Path: finding.Path, Kind: finding.Kind, Action: action, Reversible: reversible,
+		})
+	}
+	return plan
+}
+
 // TransformJSON protects one selected string field in a JSON document.
 // The dotted selector traverses objects only and rejects wildcards,
 // indexes, empty segments, and control characters.

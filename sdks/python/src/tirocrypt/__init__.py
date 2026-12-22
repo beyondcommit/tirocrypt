@@ -568,6 +568,86 @@ def evaluate_scan(cases) -> ScanEvaluation:
     )
 
 
+_PROTECTED_PREFIXES = (
+    "tc:v1:", LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, EXPIRING_TOKEN_PREFIX,
+    PSEUDONYM_PREFIX, BLIND_INDEX_PREFIX,
+)
+
+
+def _is_protected_value(text: str) -> bool:
+    return any(text.startswith(prefix) for prefix in _PROTECTED_PREFIXES)
+
+
+@dataclass
+class PostureReport:
+    """Data posture over a caller-supplied JSON document: string
+    field count, already-protected count, and plaintext PII findings
+    (paths and kinds only, never values). Server-side key/policy
+    posture is out of scope here."""
+
+    string_fields: int = 0
+    protected_fields: int = 0
+    unprotected_pii: list = field(default_factory=list)
+
+    @property
+    def protected_ratio(self) -> float:
+        if self.string_fields == 0:
+            return 1.0
+        return self.protected_fields / self.string_fields
+
+
+def posture_json(value) -> PostureReport:
+    """Build a PostureReport. Protected-form fields are not scanned,
+    so ciphertext is never mistaken for plaintext PII."""
+    report = PostureReport()
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for key, sub in node.items():
+                walk(sub, f"{path}.{key}" if path else key)
+        elif isinstance(node, list):
+            for index, sub in enumerate(node):
+                walk(sub, f"{path}[{index}]")
+        elif isinstance(node, str):
+            report.string_fields += 1
+            if _is_protected_value(node):
+                report.protected_fields += 1
+            else:
+                for f in scan_text(node):
+                    report.unprotected_pii.append(
+                        PiiFieldFinding(path, f.kind, f.start, f.end, f.confidence))
+
+    walk(value, "")
+    return report
+
+
+@dataclass(frozen=True)
+class RemediationAction:
+    path: str
+    kind: str
+    action: str
+    reversible: bool
+
+
+_RECOMMENDED_ACTIONS = {
+    PiiKind.CREDIT_CARD: ("tokenize", True),
+    PiiKind.SSN: ("encrypt", True),
+    PiiKind.EMAIL: ("pseudonymize", False),
+    PiiKind.PHONE: ("mask", False),
+}
+
+
+def remediation_plan(value) -> list:
+    """Auditable remediation plan from a document's posture.
+    Recommended defaults: cards tokenized, SSNs encrypted, emails
+    pseudonymized, phones masked. Callers own the final policy
+    decision; this is a plan, never an applied change."""
+    return [
+        RemediationAction(f.path, f.kind, *_RECOMMENDED_ACTIONS[f.kind])
+        for f in posture_json(value).unprotected_pii
+    ]
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"

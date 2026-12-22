@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, pseudonymize, redact, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, pseudonymize, redact, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -127,6 +127,36 @@ test("PII scan text and JSON with synthetic fixtures", () => {
     ["cards[0]", "credit_card"],
   ]);
   assert.deepEqual(scanJson(document, ["credit_card"]).map((f) => f.path), ["cards[0]"]);
+});
+
+test("posture and remediation plan shared fixture", () => {
+  const document = {
+    amount: 42,
+    card: "4111111111111111",
+    customer: { email: "ada@example.com" },
+    name: "Ada",
+    note: "call (415) 555-0132",
+    token: "tctok:v1:3:dGVzdA:c2VhbGVk",
+    wrapped: "tcsdk:v1:3:dGVzdA:c2VhbGVk",
+  };
+  const report = postureJson(document);
+  assert.equal(report.stringFields, 6);
+  assert.equal(report.protectedFields, 2);
+  assert.ok(Math.abs(report.protectedRatio - 2 / 6) < 1e-9);
+  assert.deepEqual(report.unprotectedPii.map((f) => [f.path, f.kind]), [
+    ["card", "credit_card"],
+    ["customer.email", "email"],
+    ["note", "phone"],
+  ]);
+  assert.deepEqual(remediationPlan(document), [
+    { path: "card", kind: "credit_card", action: "tokenize", reversible: true },
+    { path: "customer.email", kind: "email", action: "pseudonymize", reversible: false },
+    { path: "note", kind: "phone", action: "mask", reversible: false },
+  ]);
+  const empty = postureJson({ amount: 42 });
+  assert.equal(empty.stringFields, 0);
+  assert.equal(empty.protectedRatio, 1);
+  assert.deepEqual(remediationPlan({ amount: 42 }), []);
 });
 
 test("evaluate scan shared corpus", () => {

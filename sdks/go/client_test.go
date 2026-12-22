@@ -214,6 +214,59 @@ func TestPiiScanTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestPostureAndRemediationPlan(t *testing.T) {
+	doc := map[string]any{
+		"amount":   42,
+		"card":     "4111111111111111",
+		"customer": map[string]any{"email": "ada@example.com"},
+		"name":     "Ada",
+		"note":     "call (415) 555-0132",
+		"token":    "tctok:v1:3:dGVzdA:c2VhbGVk",
+		"wrapped":  "tcsdk:v1:3:dGVzdA:c2VhbGVk",
+	}
+	report := PostureJSON(doc)
+	if report.StringFields != 6 || report.ProtectedFields != 2 {
+		t.Fatalf("report: %+v", report)
+	}
+	if diff := report.ProtectedRatio() - 2.0/6.0; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("ratio: %v", report.ProtectedRatio())
+	}
+	wantPaths := []struct {
+		path string
+		kind PiiKind
+	}{
+		{"card", PiiCreditCard},
+		{"customer.email", PiiEmail},
+		{"note", PiiPhone},
+	}
+	if len(report.UnprotectedPII) != len(wantPaths) {
+		t.Fatalf("unprotected: %+v", report.UnprotectedPII)
+	}
+	for i, want := range wantPaths {
+		if report.UnprotectedPII[i].Path != want.path || report.UnprotectedPII[i].Kind != want.kind {
+			t.Fatalf("unprotected %d: %+v", i, report.UnprotectedPII[i])
+		}
+	}
+	plan := RemediationPlan(doc)
+	wantPlan := []RemediationAction{
+		{Path: "card", Kind: PiiCreditCard, Action: "tokenize", Reversible: true},
+		{Path: "customer.email", Kind: PiiEmail, Action: "pseudonymize", Reversible: false},
+		{Path: "note", Kind: PiiPhone, Action: "mask", Reversible: false},
+	}
+	if len(plan) != len(wantPlan) {
+		t.Fatalf("plan: %+v", plan)
+	}
+	for i, want := range wantPlan {
+		if plan[i] != want {
+			t.Fatalf("plan %d: got %+v want %+v", i, plan[i], want)
+		}
+	}
+	empty := PostureJSON(map[string]any{"amount": 42})
+	if empty.StringFields != 0 || empty.ProtectedRatio() != 1 || len(RemediationPlan(map[string]any{"amount": 42})) != 0 {
+		t.Fatalf("empty: %+v", empty)
+	}
+}
+
 func TestEvaluateScanSharedCorpus(t *testing.T) {
 	cases := []ScanCase{
 		{Text: "Contact ada@example.com", Expected: []PiiKind{PiiEmail}},

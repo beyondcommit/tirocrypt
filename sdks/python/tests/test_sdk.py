@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, ScanCase, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, pseudonymize, redact, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, ScanCase, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, pseudonymize, redact, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -137,6 +137,31 @@ class EnvelopeTests(unittest.TestCase):
                           ("cards[0]", PiiKind.CREDIT_CARD)])
         self.assertEqual([f.path for f in scan_json(document, [PiiKind.CREDIT_CARD])],
                          ["cards[0]"])
+
+    def test_posture_and_remediation_plan(self):
+        document = {
+            "amount": 42,
+            "card": "4111111111111111",
+            "customer": {"email": "ada@example.com"},
+            "name": "Ada",
+            "note": "call (415) 555-0132",
+            "token": "tctok:v1:3:dGVzdA:c2VhbGVk",
+            "wrapped": "tcsdk:v1:3:dGVzdA:c2VhbGVk",
+        }
+        report = posture_json(document)
+        self.assertEqual((report.string_fields, report.protected_fields), (6, 2))
+        self.assertAlmostEqual(report.protected_ratio, 2 / 6)
+        self.assertEqual([(f.path, f.kind) for f in report.unprotected_pii],
+                         [("card", PiiKind.CREDIT_CARD), ("customer.email", PiiKind.EMAIL),
+                          ("note", PiiKind.PHONE)])
+        self.assertEqual(
+            [(a.path, a.kind, a.action, a.reversible) for a in remediation_plan(document)],
+            [("card", PiiKind.CREDIT_CARD, "tokenize", True),
+             ("customer.email", PiiKind.EMAIL, "pseudonymize", False),
+             ("note", PiiKind.PHONE, "mask", False)])
+        empty = posture_json({"amount": 42})
+        self.assertEqual((empty.string_fields, empty.protected_ratio), (0, 1.0))
+        self.assertEqual(remediation_plan({"amount": 42}), [])
 
     def test_evaluate_scan_shared_corpus(self):
         got = evaluate_scan([
