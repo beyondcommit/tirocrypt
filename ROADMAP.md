@@ -42,7 +42,7 @@ NIST's FPE publication links to a revised Voltage Security letter of assurance d
 
 ### IP-001: Freedom-to-operate workflow
 
-- [ ] IP-001A: Document the intended implementation, target distribution jurisdictions, algorithms, dependencies and deployment models.
+- [ ] IP-001A (partial — the factual implementation, algorithm, dependency, deployment, and distribution scope is recorded in `docs/ip-001-scope.md`; target distribution jurisdictions remain an open maintainer decision that document records but cannot make): Document the intended implementation, target distribution jurisdictions, algorithms, dependencies and deployment models.
 - [ ] IP-001B: Identify potentially relevant patent families, claims, jurisdictional status, maintenance, continuations, ownership changes and license commitments. Begin with the NIST assurance and USPTO records.
 - [ ] IP-001C: Have qualified patent counsel determine whether proposed implementation and distribution are permitted, whether a license is required, and whether proposed license terms are compatible with unrestricted open-source redistribution.
 - [ ] IP-001D: Record the approved scope and evidence in the project's restricted legal decision system; publish a nonprivileged status and approved scope where appropriate.
