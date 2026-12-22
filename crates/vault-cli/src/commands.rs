@@ -753,16 +753,6 @@ enum PolicyApplyAction {
     Unchanged,
 }
 
-impl PolicyApplyAction {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Update => "update",
-            Self::Unchanged => "unchanged",
-        }
-    }
-}
-
 fn policy_apply_action(existing: Option<&Value>, desired_rules: &Value) -> PolicyApplyAction {
     match existing {
         None => PolicyApplyAction::Create,
@@ -771,6 +761,44 @@ fn policy_apply_action(existing: Option<&Value>, desired_rules: &Value) -> Polic
         }
         Some(_) => PolicyApplyAction::Update,
     }
+}
+
+/// One mutation already performed by `policy apply`, recorded so a
+/// later failure can roll the whole plan back (POL-002 atomic apply).
+/// This is compensating rollback, not a server-side transaction: if a
+/// rollback step itself fails, the caller reports which policies could
+/// not be restored instead of claiming atomicity.
+#[derive(Debug, PartialEq)]
+enum AppliedPolicy {
+    Created { name: String },
+    Updated { name: String, previous_rules: Value },
+    Unchanged { name: String },
+}
+
+#[derive(Debug, PartialEq)]
+enum RollbackStep {
+    Delete { name: String },
+    Restore { name: String, previous_rules: Value },
+}
+
+/// Rollback steps for `applied`, in reverse application order.
+/// `Unchanged` policies need no compensation.
+fn rollback_plan(applied: &[AppliedPolicy]) -> Vec<RollbackStep> {
+    applied
+        .iter()
+        .rev()
+        .filter_map(|applied| match applied {
+            AppliedPolicy::Created { name } => Some(RollbackStep::Delete { name: name.clone() }),
+            AppliedPolicy::Updated {
+                name,
+                previous_rules,
+            } => Some(RollbackStep::Restore {
+                name: name.clone(),
+                previous_rules: previous_rules.clone(),
+            }),
+            AppliedPolicy::Unchanged { .. } => None,
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1516,46 +1544,156 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                         })?;
                 }
                 let mut results = Vec::with_capacity(policies.len());
-                for policy in policies {
-                    let desired_rules = serde_json::to_value(&policy.rules)
-                        .map_err(|e| format!("failed to encode policy rules: {e}"))?;
-                    let policy_path =
-                        format!("/v1/namespaces/{namespace}/policies/{}", policy.name);
-                    let existing = client
-                        .get_optional(&policy_path)
-                        .await
-                        .map_err(|e| format!("policy '{}' lookup failed: {e}", policy.name))?;
-                    let action = policy_apply_action(existing.as_ref(), &desired_rules);
-                    match action {
-                        PolicyApplyAction::Create => {
-                            client
-                                .post_json(
-                                    &format!("/v1/namespaces/{namespace}/policies"),
-                                    &json!({ "name": policy.name, "rules": policy.rules }),
-                                    true,
-                                )
-                                .await
-                                .map_err(|e| {
-                                    format!("policy '{}' create failed: {e}", policy.name)
-                                })?;
+                let mut applied: Vec<AppliedPolicy> = Vec::new();
+                let mut apply_error: Option<String> = None;
+                for policy in &policies {
+                    // On a mutation error the request may still have
+                    // committed server-side, so the error also carries a
+                    // compensating entry for this policy itself.
+                    let step_result: Result<AppliedPolicy, (String, Option<AppliedPolicy>)> = async {
+                        let desired_rules = serde_json::to_value(&policy.rules).map_err(|e| {
+                            (format!("failed to encode policy rules: {e}"), None)
+                        })?;
+                        let policy_path =
+                            format!("/v1/namespaces/{namespace}/policies/{}", policy.name);
+                        let existing = client.get_optional(&policy_path).await.map_err(|e| {
+                            (format!("policy '{}' lookup failed: {e}", policy.name), None)
+                        })?;
+                        let action = policy_apply_action(existing.as_ref(), &desired_rules);
+                        match action {
+                            PolicyApplyAction::Create => {
+                                client
+                                    .post_json(
+                                        &format!("/v1/namespaces/{namespace}/policies"),
+                                        &json!({ "name": policy.name, "rules": policy.rules }),
+                                        true,
+                                    )
+                                    .await
+                                    .map_err(|e| {
+                                        (
+                                            format!("policy '{}' create failed: {e}", policy.name),
+                                            Some(AppliedPolicy::Created {
+                                                name: policy.name.clone(),
+                                            }),
+                                        )
+                                    })?;
+                                Ok(AppliedPolicy::Created {
+                                    name: policy.name.clone(),
+                                })
+                            }
+                            PolicyApplyAction::Update => {
+                                // Refuse to mutate without a restorable
+                                // snapshot of the previous rules.
+                                let previous_rules = existing
+                                    .as_ref()
+                                    .and_then(|p| p.get("rules"))
+                                    .filter(|r| r.is_array())
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        (
+                                            format!(
+                                                "policy '{}' existing rules are not an array; refusing to update without a restorable snapshot",
+                                                policy.name
+                                            ),
+                                            None,
+                                        )
+                                    })?;
+                                client
+                                    .put_json(&policy_path, &json!({ "rules": policy.rules }))
+                                    .await
+                                    .map_err(|e| {
+                                        (
+                                            format!("policy '{}' update failed: {e}", policy.name),
+                                            Some(AppliedPolicy::Updated {
+                                                name: policy.name.clone(),
+                                                previous_rules: previous_rules.clone(),
+                                            }),
+                                        )
+                                    })?;
+                                Ok(AppliedPolicy::Updated {
+                                    name: policy.name.clone(),
+                                    previous_rules,
+                                })
+                            }
+                            PolicyApplyAction::Unchanged => Ok(AppliedPolicy::Unchanged {
+                                name: policy.name.clone(),
+                            }),
                         }
-                        PolicyApplyAction::Update => {
-                            client
-                                .put_json(
-                                    &policy_path,
-                                    &json!({ "rules": policy.rules }),
-                                )
-                                .await
-                                .map_err(|e| {
-                                    format!("policy '{}' update failed: {e}", policy.name)
-                                })?;
-                        }
-                        PolicyApplyAction::Unchanged => {}
                     }
-                    results.push(json!({
-                        "name": policy.name,
-                        "action": action.as_str(),
-                    }));
+                    .await;
+                    match step_result {
+                        Ok(done) => {
+                            results.push(json!({
+                                "name": policy.name,
+                                "action": match &done {
+                                    AppliedPolicy::Created { .. } => "create",
+                                    AppliedPolicy::Updated { .. } => "update",
+                                    AppliedPolicy::Unchanged { .. } => "unchanged",
+                                },
+                            }));
+                            applied.push(done);
+                        }
+                        Err((e, maybe_applied)) => {
+                            if let Some(done) = maybe_applied {
+                                applied.push(done);
+                            }
+                            apply_error = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = apply_error {
+                    // Atomic apply: undo every mutation made (including a
+                    // possibly-committed failing step), in reverse order,
+                    // then verify each policy is back to its prior state.
+                    // Anything not verified restored is named in the error.
+                    let steps = rollback_plan(&applied);
+                    let step_count = steps.len();
+                    let mut unrestored: Vec<String> = Vec::new();
+                    for step in steps {
+                        match step {
+                            RollbackStep::Delete { name } => {
+                                let path =
+                                    format!("/v1/namespaces/{namespace}/policies/{name}");
+                                let _ = client.delete(&path).await;
+                                match client.get_optional(&path).await {
+                                    Ok(None) => {}
+                                    Ok(Some(_)) => unrestored
+                                        .push(format!("{name} (still present after delete)")),
+                                    Err(e) => unrestored
+                                        .push(format!("{name} (rollback verify failed: {e})")),
+                                }
+                            }
+                            RollbackStep::Restore {
+                                name,
+                                previous_rules,
+                            } => {
+                                let path =
+                                    format!("/v1/namespaces/{namespace}/policies/{name}");
+                                let _ = client
+                                    .put_json(&path, &json!({ "rules": previous_rules }))
+                                    .await;
+                                match client.get_optional(&path).await {
+                                    Ok(Some(p))
+                                        if p.get("rules") == Some(&previous_rules) => {}
+                                    Ok(_) => unrestored.push(format!(
+                                        "{name} (rules do not match pre-apply state)"
+                                    )),
+                                    Err(e) => unrestored
+                                        .push(format!("{name} (rollback verify failed: {e})")),
+                                }
+                            }
+                        }
+                    }
+                    if unrestored.is_empty() {
+                        return Err(format!(
+                            "{error}; apply rolled back and verified {step_count} changed policies restored to their pre-apply state"
+                        ));
+                    }
+                    return Err(format!(
+                        "{error}; rollback incomplete, could not restore: {}",
+                        unrestored.join(", ")
+                    ));
                 }
                 print_json(&json!({
                     "namespace": namespace,
@@ -2098,6 +2236,31 @@ mod tests {
             policy_apply_action(Some(&json!({ "rules": [] })), &rules),
             PolicyApplyAction::Update
         );
+    }
+
+    #[test]
+    fn rollback_plan_reverses_and_skips_unchanged() {
+        let old_rules = json!([{ "effect": "Allow", "key_spec_pattern": "old-*", "actions": ["Encrypt"] }]);
+        let applied = vec![
+            AppliedPolicy::Created { name: "a".into() },
+            AppliedPolicy::Unchanged { name: "b".into() },
+            AppliedPolicy::Updated {
+                name: "c".into(),
+                previous_rules: old_rules.clone(),
+            },
+        ];
+        let plan = rollback_plan(&applied);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(
+            plan[0],
+            RollbackStep::Restore {
+                name: "c".into(),
+                previous_rules: old_rules
+            }
+        );
+        assert_eq!(plan[1], RollbackStep::Delete { name: "a".into() });
+        assert!(rollback_plan(&[]).is_empty());
+        assert!(rollback_plan(&[AppliedPolicy::Unchanged { name: "x".into() }]).is_empty());
     }
 
     #[test]

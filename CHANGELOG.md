@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Made `tirocrypt-cli policy apply` atomic from the caller's view: full-plan pre-validation, and on any failure a verified compensating rollback (created policies deleted, updated policies restored to their pre-apply rules) that names any policy it could not restore.
+
 - Added JSON Schema combinators (`allOf`, `anyOf`, `oneOf`, `not`) and local-only `$ref` (`#` and `#/...` pointers, cycle-guarded) to the schema validator in all SDKs.
 
 - Added prompt protection (`protect_text`) with per-kind policy actions and conversation-scoped pseudonyms to all SDKs.
