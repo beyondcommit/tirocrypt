@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectText, pseudonymize, redact, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, defaultPromptPolicy, envelopeToToken, evaluateScan, expiryPayload, maskLast, openLocal, parseToken, postureJson, protectText, pseudonymize, redact, remediationPlan, scanJson, scanText, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
 
@@ -398,6 +398,62 @@ test("cache expiry and eviction", () => {
   assert.equal(c._cacheGetForTest("a"), undefined);
   c._cachePutForTest("c", mk(3, "w-c", -1));
   assert.equal(c._cacheGetForTest("c"), undefined);
+});
+
+test("classifyFieldName vectors", () => {
+  assert.equal(classifyFieldName("email_address"), "email");
+  assert.equal(classifyFieldName("customerEmail"), "email");
+  assert.equal(classifyFieldName("card_number"), "credit_card");
+  assert.equal(classifyFieldName("creditCard"), "credit_card");
+  assert.equal(classifyFieldName("ssn"), "ssn");
+  assert.equal(classifyFieldName("social_security_number"), "ssn");
+  assert.equal(classifyFieldName("phone_number"), "phone");
+  assert.equal(classifyFieldName("mobilePhone"), "phone");
+  assert.equal(classifyFieldName("mailing_address"), null);
+  assert.equal(classifyFieldName("cardholder_name"), null);
+  assert.equal(classifyFieldName("address"), null);
+});
+
+test("classifySchema DISC-001", () => {
+  const schema = {
+    type: "object",
+    properties: {
+      contact: {
+        type: "object",
+        properties: {
+          email_address: { type: "string" },
+        },
+      },
+      card_number: { type: "string", format: "email" },
+      tags: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            phone: { type: "string" },
+          },
+        },
+      },
+    },
+  };
+  assert.deepEqual(classifySchema(schema), [
+    { path: "card_number", kind: "email", confidence: 0.9, basis: "format" },
+    { path: "contact.email_address", kind: "email", confidence: 0.7, basis: "name" },
+    { path: "tags[].phone", kind: "phone", confidence: 0.7, basis: "name" },
+  ]);
+  assert.deepEqual(
+    classifySchema({
+      type: "object",
+      properties: {
+        email_address: { type: "string", format: "email" },
+      },
+    }),
+    [{ path: "email_address", kind: "email", confidence: 0.95, basis: "format+name" }],
+  );
+  assert.deepEqual(classifySchema("not an object"), []);
+  assert.deepEqual(classifySchema(null), []);
+  assert.deepEqual(classifySchema([]), []);
+  assert.deepEqual(classifySchema(42), []);
 });
 
 test("decryptLocal rejects foreign and malformed envelopes without network", async () => {

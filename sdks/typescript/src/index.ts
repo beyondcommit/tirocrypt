@@ -547,6 +547,72 @@ export interface PiiFieldFinding extends PiiFinding {
 
 const ALL_PII_KINDS: PiiKind[] = ["email", "credit_card", "ssn", "phone"];
 
+export function classifyFieldName(name: string): PiiKind | null {
+  let spaced = "";
+  for (let i = 0; i < name.length; i++) {
+    const ch = name[i];
+    if (i > 0 && ch >= "A" && ch <= "Z") {
+      const prev = name[i - 1];
+      if ((prev >= "a" && prev <= "z") || (prev >= "0" && prev <= "9")) spaced += " ";
+    }
+    spaced += ch;
+  }
+  const tokens = spaced.replace(/[^A-Za-z0-9]/g, " ").toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+  const compact = tokens.join("");
+  if (compact.includes("ssn") || compact.includes("socialsecurity")) return "ssn";
+  if (compact.includes("email") || tokens.includes("mail")) return "email";
+  if (compact.includes("creditcard") || compact.includes("cardnumber") || tokens.includes("card") || tokens.includes("pan") || tokens.includes("cc")) return "credit_card";
+  if (compact.includes("phone") || tokens.includes("phone") || tokens.includes("mobile") || tokens.includes("telephone") || tokens.includes("tel") || tokens.includes("msisdn")) return "phone";
+  return null;
+}
+
+export interface SchemaClassification {
+  path: string;
+  kind: PiiKind;
+  confidence: number;
+  basis: string;
+}
+
+function isPlainObject(candidate: unknown): candidate is Record<string, unknown> {
+  return !!candidate && typeof candidate === "object" && !Array.isArray(candidate);
+}
+
+/** DISC-001 schema-based classification, advisory, dry-run: never inspects
+ * data, name-only confidence lower than content recognizers, and
+ * unsupported shapes skipped not errors (they are skipped, not errors). */
+export function classifySchema(schema: unknown): SchemaClassification[] {
+  if (!isPlainObject(schema)) return [];
+  const out: SchemaClassification[] = [];
+  const walk = (node: unknown, path: string): void => {
+    if (!isPlainObject(node)) return;
+    if (isPlainObject(node.properties)) {
+      for (const [name, subschema] of Object.entries(node.properties)) {
+        const fieldPath = path === "" ? name : `${path}.${name}`;
+        const formatKind: PiiKind | null = isPlainObject(subschema) && subschema.format === "email" ? "email" : null;
+        const nameKind = classifyFieldName(name);
+        if (formatKind !== null && nameKind !== null) {
+          if (formatKind === nameKind) {
+            out.push({ path: fieldPath, kind: formatKind, confidence: 0.95, basis: "format+name" });
+          } else {
+            out.push({ path: fieldPath, kind: formatKind, confidence: 0.9, basis: "format" });
+          }
+        } else if (formatKind !== null) {
+          out.push({ path: fieldPath, kind: formatKind, confidence: 0.9, basis: "format" });
+        } else if (nameKind !== null) {
+          out.push({ path: fieldPath, kind: nameKind, confidence: 0.7, basis: "name" });
+        }
+        walk(subschema, fieldPath);
+      }
+    }
+    if (isPlainObject(node.items)) {
+      walk(node.items, path === "" ? "[]" : `${path}[]`);
+    }
+  };
+  walk(schema, "");
+  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return out;
+}
+
 interface ScanChar { ch: string; byte: number }
 
 function scanChars(text: string): ScanChar[] {

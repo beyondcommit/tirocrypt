@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added schema-based PII classification (`classify_field_name` and `classify_schema`) to all SDKs: advisory field-name and `format` hints for discovery, at lower confidence than content recognizers.
+
 - Made `tirocrypt-cli policy apply` atomic from the caller's view: full-plan pre-validation, and on any failure a verified compensating rollback (created policies deleted, updated policies restored to their pre-apply rules) that names any policy it could not restore.
 
 - Added JSON Schema combinators (`allOf`, `anyOf`, `oneOf`, `not`) and local-only `$ref` (`#` and `#/...` pointers, cycle-guarded) to the schema validator in all SDKs.

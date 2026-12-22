@@ -477,6 +477,82 @@ class PiiFieldFinding:
     confidence: float
 
 
+@dataclass(frozen=True)
+class SchemaClassification:
+    path: str
+    kind: PiiKind
+    confidence: float
+    basis: str
+
+
+def classify_field_name(name: str) -> PiiKind | None:
+    spaced = []
+    for i, ch in enumerate(name):
+        if i > 0 and ch.isupper() and (name[i - 1].islower() or name[i - 1].isdigit()):
+            spaced.append(" ")
+        spaced.append(ch)
+    normalized = "".join(spaced)
+    normalized = "".join(ch if ch.isalnum() else " " for ch in normalized)
+    tokens = normalized.lower().split()
+    compact = "".join(tokens)
+    if "ssn" in compact or "socialsecurity" in compact:
+        return PiiKind.SSN
+    if "email" in compact or "mail" in tokens:
+        return PiiKind.EMAIL
+    if "creditcard" in compact or "cardnumber" in compact or any(
+            token in ("card", "pan", "cc") for token in tokens):
+        return PiiKind.CREDIT_CARD
+    if "phone" in compact or any(
+            token in ("phone", "mobile", "telephone", "tel", "msisdn") for token in tokens):
+        return PiiKind.PHONE
+    return None
+
+
+def classify_schema(schema) -> list[SchemaClassification]:
+    """DISC-001 schema-based classification (advisory, dry-run).
+
+    Classifies fields from schema structure only and never inspects
+    data. Name-only confidence (0.7) is lower than content recognizers,
+    because a field name is weaker evidence than its value; a schema
+    ``format: email`` signal scores 0.9, and format plus agreeing name
+    scores 0.95. Unsupported shapes are skipped, not errors.
+    """
+    if not isinstance(schema, dict):
+        return []
+    out: list[SchemaClassification] = []
+
+    def walk(node, path: str) -> None:
+        if not isinstance(node, dict):
+            return
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name, subschema in properties.items():
+                field_path = name if not path else f"{path}.{name}"
+                format_kind = PiiKind.EMAIL if isinstance(subschema, dict) \
+                    and subschema.get("format") == "email" else None
+                name_kind = classify_field_name(name)
+                if format_kind is not None and name_kind is not None:
+                    if format_kind == name_kind:
+                        out.append(SchemaClassification(
+                            field_path, format_kind, 0.95, "format+name"))
+                    else:
+                        out.append(SchemaClassification(
+                            field_path, format_kind, 0.9, "format"))
+                elif format_kind is not None:
+                    out.append(SchemaClassification(
+                        field_path, format_kind, 0.9, "format"))
+                elif name_kind is not None:
+                    out.append(SchemaClassification(
+                        field_path, name_kind, 0.7, "name"))
+                walk(subschema, field_path)
+        items = node.get("items")
+        if isinstance(items, dict):
+            walk(items, f"{path}[]" if path else "[]")
+
+    walk(schema, "")
+    return sorted(out, key=lambda c: c.path)
+
+
 def _luhn_valid(digits: list[int]) -> bool:
     if not digits:
         return False

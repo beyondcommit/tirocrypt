@@ -373,6 +373,140 @@ pub fn scan_json_kinds(value: &serde_json::Value, kinds: &[PiiKind]) -> Vec<PiiF
     out
 }
 
+/// Classify a field name by its words alone (DISC-001 schema-based
+/// classification). Advisory only: a suggestive name is weaker evidence
+/// than a content recognizer match, so callers should treat the result
+/// as a hint for review, not proof that a field holds that PII kind.
+pub fn classify_field_name(name: &str) -> Option<PiiKind> {
+    let mut spaced = String::with_capacity(name.len() + 4);
+    let mut prev: Option<char> = None;
+    for c in name.chars() {
+        if c.is_uppercase() && prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit()) {
+            spaced.push(' ');
+        }
+        if c.is_alphanumeric() {
+            spaced.push(c.to_ascii_lowercase());
+        } else {
+            spaced.push(' ');
+        }
+        prev = Some(c);
+    }
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    let compact = tokens.concat();
+    let has_token = |w: &str| tokens.contains(&w);
+    if compact.contains("ssn") || compact.contains("socialsecurity") {
+        Some(PiiKind::Ssn)
+    } else if compact.contains("email") || has_token("mail") {
+        Some(PiiKind::Email)
+    } else if compact.contains("creditcard")
+        || compact.contains("cardnumber")
+        || has_token("card")
+        || has_token("pan")
+        || has_token("cc")
+    {
+        Some(PiiKind::CreditCard)
+    } else if compact.contains("phone")
+        || has_token("mobile")
+        || has_token("telephone")
+        || has_token("tel")
+        || has_token("msisdn")
+    {
+        Some(PiiKind::Phone)
+    } else {
+        None
+    }
+}
+
+/// What a [`SchemaClassification`] is based on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassificationBasis {
+    Name,
+    Format,
+    FormatAndName,
+}
+
+impl ClassificationBasis {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Format => "format",
+            Self::FormatAndName => "format+name",
+        }
+    }
+}
+
+/// One schema-classified field: `path` is a dotted selector with `[]`
+/// for array items, mirroring [`PiiFieldFinding`] paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaClassification {
+    pub path: String,
+    pub kind: PiiKind,
+    pub confidence: f32,
+    pub basis: ClassificationBasis,
+}
+
+/// Classify fields declared by a JSON Schema, without looking at any
+/// data (DISC-001 schema-based classification). A property is reported
+/// when its name classifies (confidence 0.7), its `format` is `email`
+/// (0.9), or both agree (0.95); when name and `format` disagree the
+/// `format` wins at 0.9. Results are sorted by path. Unsupported
+/// schema shapes are skipped, never errors, and `$ref` is not
+/// followed. This is advisory: name-based confidence is lower than
+/// the content recognizers used by `scan_json`.
+pub fn classify_schema(schema: &serde_json::Value) -> Vec<SchemaClassification> {
+    fn walk(schema: &serde_json::Value, path: &str, out: &mut Vec<SchemaClassification>) {
+        let Some(node) = schema.as_object() else {
+            return;
+        };
+        if let Some(properties) = node.get("properties").and_then(|p| p.as_object()) {
+            for (name, sub) in properties {
+                let field_path = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}.{name}")
+                };
+                let format_kind = sub
+                    .as_object()
+                    .and_then(|o| o.get("format"))
+                    .and_then(|f| f.as_str())
+                    .filter(|f| *f == "email")
+                    .map(|_| PiiKind::Email);
+                let classified = match (format_kind, classify_field_name(name)) {
+                    (Some(f), Some(n)) if f == n => {
+                        Some((f, 0.95, ClassificationBasis::FormatAndName))
+                    }
+                    (Some(f), _) => Some((f, 0.9, ClassificationBasis::Format)),
+                    (None, Some(n)) => Some((n, 0.7, ClassificationBasis::Name)),
+                    (None, None) => None,
+                };
+                if let Some((kind, confidence, basis)) = classified {
+                    out.push(SchemaClassification {
+                        path: field_path.clone(),
+                        kind,
+                        confidence,
+                        basis,
+                    });
+                }
+                walk(sub, &field_path, out);
+            }
+        }
+        if let Some(items) = node.get("items") {
+            if items.is_object() {
+                let item_path = if path.is_empty() {
+                    "[]".to_string()
+                } else {
+                    format!("{path}[]")
+                };
+                walk(items, &item_path, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(schema, "", &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
 /// One labeled case for scanner evaluation. `expected` is the ground
 /// truth kind multiset for `text` — use synthetic or authorized
 /// fixtures only, never real customer data.
@@ -2055,6 +2189,61 @@ mod tests {
             .unwrap();
         let err = client.detokenize("ns", "k", &expired, b"ctx").await.unwrap_err();
         assert!(err.to_string().contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn field_name_and_schema_classification() {
+        for (name, expected) in [
+            ("email_address", Some(PiiKind::Email)),
+            ("customerEmail", Some(PiiKind::Email)),
+            ("card_number", Some(PiiKind::CreditCard)),
+            ("creditCard", Some(PiiKind::CreditCard)),
+            ("ssn", Some(PiiKind::Ssn)),
+            ("social_security_number", Some(PiiKind::Ssn)),
+            ("phone_number", Some(PiiKind::Phone)),
+            ("mobilePhone", Some(PiiKind::Phone)),
+            ("mailing_address", None),
+            ("cardholder_name", None),
+            ("address", None),
+        ] {
+            assert_eq!(classify_field_name(name), expected, "name: {name}");
+        }
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "contact": {"type": "object", "properties": {
+                    "email_address": {"type": "string"}
+                }},
+                "card_number": {"type": "string", "format": "email"},
+                "tags": {"type": "array", "items": {"type": "object", "properties": {
+                    "phone": {"type": "string"}
+                }}}
+            }
+        });
+        let classified = classify_schema(&schema);
+        let got: Vec<(&str, PiiKind, f32, &str)> = classified
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind, c.confidence, c.basis.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("card_number", PiiKind::Email, 0.9, "format"),
+                ("contact.email_address", PiiKind::Email, 0.7, "name"),
+                ("tags[].phone", PiiKind::Phone, 0.7, "name"),
+            ]
+        );
+        let agree = serde_json::json!({"properties": {
+            "email_address": {"type": "string", "format": "email"}
+        }});
+        let got = classify_schema(&agree);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].kind, got[0].confidence, got[0].basis),
+            (PiiKind::Email, 0.95, ClassificationBasis::FormatAndName)
+        );
+        assert!(classify_schema(&serde_json::json!("not a schema")).is_empty());
+        assert!(classify_schema(&serde_json::json!({"properties": {}})).is_empty());
     }
 
     #[test]

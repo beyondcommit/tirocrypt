@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, PiiKind, PromptAction, PromptPolicy, ScanCase, SchemaClassification, SyntheticData, TokenInfo, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, envelope_to_token, evaluate_scan, expiry_payload, mask_last, open_local, parse_token, posture_json, protect_text, pseudonymize, redact, remediation_plan, scan_json, scan_text, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -137,6 +137,53 @@ class EnvelopeTests(unittest.TestCase):
                           ("cards[0]", PiiKind.CREDIT_CARD)])
         self.assertEqual([f.path for f in scan_json(document, [PiiKind.CREDIT_CARD])],
                          ["cards[0]"])
+
+    def test_classify_field_name_vector(self):
+        cases = [
+            ("email_address", PiiKind.EMAIL),
+            ("customerEmail", PiiKind.EMAIL),
+            ("card_number", PiiKind.CREDIT_CARD),
+            ("creditCard", PiiKind.CREDIT_CARD),
+            ("ssn", PiiKind.SSN),
+            ("social_security_number", PiiKind.SSN),
+            ("phone_number", PiiKind.PHONE),
+            ("mobilePhone", PiiKind.PHONE),
+            ("mailing_address", None),
+            ("cardholder_name", None),
+            ("address", None),
+        ]
+        for name, expected in cases:
+            self.assertEqual(classify_field_name(name), expected, msg=name)
+
+    def test_classify_schema(self):
+        schema = {"type": "object", "properties": {
+            "contact": {"type": "object", "properties": {
+                "email_address": {"type": "string"}}},
+            "card_number": {"type": "string", "format": "email"},
+            "tags": {"type": "array", "items": {"type": "object", "properties": {
+                "phone": {"type": "string"}}}},
+        }}
+        got = classify_schema(schema)
+        self.assertEqual(got, [
+            SchemaClassification("card_number", PiiKind.EMAIL, 0.9, "format"),
+            SchemaClassification("contact.email_address", PiiKind.EMAIL, 0.7, "name"),
+            SchemaClassification("tags[].phone", PiiKind.PHONE, 0.7, "name"),
+        ])
+        self.assertEqual([(c.path, c.kind, c.confidence, c.basis) for c in got], [
+            ("card_number", PiiKind.EMAIL, 0.9, "format"),
+            ("contact.email_address", PiiKind.EMAIL, 0.7, "name"),
+            ("tags[].phone", PiiKind.PHONE, 0.7, "name"),
+        ])
+
+    def test_classify_schema_format_and_name_agree_and_non_dict(self):
+        schema = {"type": "object", "properties": {
+            "email_address": {"type": "string", "format": "email"}}}
+        self.assertEqual(classify_schema(schema), [
+            SchemaClassification("email_address", PiiKind.EMAIL, 0.95, "format+name"),
+        ])
+        self.assertEqual(classify_schema("not a schema"), [])
+        self.assertEqual(classify_schema(None), [])
+        self.assertEqual(classify_schema([]), [])
 
     def test_protect_text_prompt_policy(self):
         text = ("Email ada@example.com, card 4111 1111 1111 1111, "

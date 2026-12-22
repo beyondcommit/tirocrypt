@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -724,6 +725,122 @@ type PiiFieldFinding struct {
 	Start      int
 	End        int
 	Confidence float64
+}
+
+// ClassifyFieldName classifies a field name by its words alone, as part
+// of schema-based classification (DISC-001). It is advisory only: a
+// suggestive name is weaker evidence than a content recognizer match,
+// and name-only confidence is lower than content recognizers.
+// Unresolvable or unsupported names simply do not classify.
+func ClassifyFieldName(name string) (PiiKind, bool) {
+	var b strings.Builder
+	var prev rune
+	hasPrev := false
+	for _, r := range name {
+		if hasPrev && unicode.IsUpper(r) && (unicode.IsLower(prev) || unicode.IsDigit(prev)) {
+			b.WriteRune(' ')
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(' ')
+		}
+		prev = r
+		hasPrev = true
+	}
+	tokens := strings.Fields(b.String())
+	compact := strings.Join(tokens, "")
+	hasToken := func(w string) bool {
+		for _, t := range tokens {
+			if t == w {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case strings.Contains(compact, "ssn") || strings.Contains(compact, "socialsecurity"):
+		return PiiSSN, true
+	case strings.Contains(compact, "email") || hasToken("mail"):
+		return PiiEmail, true
+	case strings.Contains(compact, "creditcard") || strings.Contains(compact, "cardnumber") ||
+		hasToken("card") || hasToken("pan") || hasToken("cc"):
+		return PiiCreditCard, true
+	case strings.Contains(compact, "phone") || hasToken("phone") || hasToken("mobile") ||
+		hasToken("telephone") || hasToken("tel") || hasToken("msisdn"):
+		return PiiPhone, true
+	default:
+		return "", false
+	}
+}
+
+// SchemaClassification is one field classified from a JSON Schema by
+// schema-based classification (DISC-001).
+type SchemaClassification struct {
+	Path       string
+	Kind       PiiKind
+	Confidence float64
+	Basis      string
+}
+
+// ClassifySchema classifies fields declared by a JSON Schema by
+// schema-based classification (DISC-001). It is advisory and dry-run:
+// it never inspects data values. A property is reported when its name
+// classifies (confidence 0.7), its format is "email" (0.9), or both
+// agree (0.95, Basis "format+name"); when name and format disagree the
+// format wins at 0.9. Name-only confidence is lower than content
+// recognizers. Results are sorted by Path ascending. Unresolvable or
+// unsupported schema shapes are skipped, not errors, and $ref is not
+// followed.
+func ClassifySchema(schema any) []SchemaClassification {
+	root, ok := schema.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var out []SchemaClassification
+	var walk func(node map[string]any, path string)
+	walk = func(node map[string]any, path string) {
+		if props, ok := node["properties"].(map[string]any); ok {
+			for name, sub := range props {
+				fieldPath := name
+				if path != "" {
+					fieldPath = path + "." + name
+				}
+				var formatKind PiiKind
+				hasFormat := false
+				if subMap, ok := sub.(map[string]any); ok {
+					if format, ok := subMap["format"].(string); ok && format == "email" {
+						formatKind = PiiEmail
+						hasFormat = true
+					}
+				}
+				nameKind, hasName := ClassifyFieldName(name)
+				switch {
+				case hasFormat && hasName && formatKind == nameKind:
+					out = append(out, SchemaClassification{Path: fieldPath, Kind: formatKind, Confidence: 0.95, Basis: "format+name"})
+				case hasFormat && hasName:
+					out = append(out, SchemaClassification{Path: fieldPath, Kind: formatKind, Confidence: 0.9, Basis: "format"})
+				case hasFormat:
+					out = append(out, SchemaClassification{Path: fieldPath, Kind: formatKind, Confidence: 0.9, Basis: "format"})
+				case hasName:
+					out = append(out, SchemaClassification{Path: fieldPath, Kind: nameKind, Confidence: 0.7, Basis: "name"})
+				}
+				if subMap, ok := sub.(map[string]any); ok {
+					walk(subMap, fieldPath)
+				}
+			}
+		}
+		if items, ok := node["items"].(map[string]any); ok {
+			itemPath := "[]"
+			if path != "" {
+				itemPath = path + "[]"
+			}
+			walk(items, itemPath)
+		}
+	}
+	walk(root, "")
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
 }
 
 func luhnValid(digits []byte) bool {

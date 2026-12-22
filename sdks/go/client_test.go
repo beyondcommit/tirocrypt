@@ -214,6 +214,85 @@ func TestPiiScanTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestClassifyFieldNameSharedVector(t *testing.T) {
+	cases := []struct {
+		name string
+		kind PiiKind
+		ok   bool
+	}{
+		{"email_address", PiiEmail, true},
+		{"customerEmail", PiiEmail, true},
+		{"card_number", PiiCreditCard, true},
+		{"creditCard", PiiCreditCard, true},
+		{"ssn", PiiSSN, true},
+		{"social_security_number", PiiSSN, true},
+		{"phone_number", PiiPhone, true},
+		{"mobilePhone", PiiPhone, true},
+		{"mailing_address", "", false},
+		{"cardholder_name", "", false},
+		{"address", "", false},
+	}
+	for _, tc := range cases {
+		kind, ok := ClassifyFieldName(tc.name)
+		if ok != tc.ok || kind != tc.kind {
+			t.Fatalf("ClassifyFieldName(%q): got (%q, %v) want (%q, %v)", tc.name, kind, ok, tc.kind, tc.ok)
+		}
+	}
+}
+
+func TestClassifySchema(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"contact": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"email_address": map[string]any{"type": "string"},
+				},
+			},
+			"card_number": map[string]any{"type": "string", "format": "email"},
+			"tags": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"phone": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+	}
+	got := ClassifySchema(schema)
+	want := []SchemaClassification{
+		{Path: "card_number", Kind: PiiEmail, Confidence: 0.9, Basis: "format"},
+		{Path: "contact.email_address", Kind: PiiEmail, Confidence: 0.7, Basis: "name"},
+		{Path: "tags[].phone", Kind: PiiPhone, Confidence: 0.7, Basis: "name"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ClassifySchema: got %+v want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("entry %d: got %+v want %+v", i, got[i], want[i])
+		}
+	}
+	agree := ClassifySchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"email_address": map[string]any{"type": "string", "format": "email"},
+		},
+	})
+	if len(agree) != 1 || agree[0] != (SchemaClassification{Path: "email_address", Kind: PiiEmail, Confidence: 0.95, Basis: "format+name"}) {
+		t.Fatalf("both-agree: %+v", agree)
+	}
+	if got := ClassifySchema("not a schema"); len(got) != 0 {
+		t.Fatalf("non-map schema must return empty: %+v", got)
+	}
+	if got := ClassifySchema(nil); len(got) != 0 {
+		t.Fatalf("nil schema must return empty: %+v", got)
+	}
+}
+
 func TestProtectTextPromptPolicy(t *testing.T) {
 	text := "Email ada@example.com, card 4111 1111 1111 1111, SSN 078-05-1120, call (415) 555-0132."
 	key := make([]byte, 32)
