@@ -618,6 +618,10 @@ pub enum AuditCommand {
         /// Flag active keys not updated within this many days as stale.
         #[arg(long)]
         stale_after_days: Option<u64>,
+        /// Desired-policy plan file (same JSON as `policy plan`); when
+        /// given, the report also carries policy drift findings.
+        #[arg(long)]
+        plan: Option<PathBuf>,
     },
     /// Build a formal access-review report from online audit events (requires a queryable audit sink).
     Report {
@@ -1374,7 +1378,8 @@ fn build_encryption_inventory(
     tokens: &[Value],
     now: time::OffsetDateTime,
     stale_after_days: Option<u64>,
-) -> Value {
+    desired: Option<&[PolicyPlanPolicy]>,
+) -> Result<Value, String> {
     let mut policy_names: Vec<String> = policies
         .iter()
         .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
@@ -1390,7 +1395,7 @@ fn build_encryption_inventory(
             active += 1;
         }
     }
-    json!({
+    let mut report = json!({
         "namespace": namespace,
         "keys": build_key_posture(namespace, keys, now, stale_after_days),
         "policies": {
@@ -1403,7 +1408,28 @@ fn build_encryption_inventory(
             "revoked": revoked,
             "expired": expired,
         },
-    })
+    });
+    // POST-001: with a desired plan, the unified view also carries the
+    // policy drift findings (same computation as `policy drift`; the
+    // caller server-validates the plan first, as `policy drift` does).
+    if let Some(desired) = desired {
+        let mut existing = std::collections::HashMap::new();
+        for policy in policies {
+            let name = policy
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("policy list item missing name")?;
+            existing.insert(name.to_string(), policy.clone());
+        }
+        let entries = build_policy_drift(desired, &existing)?;
+        report["policy_drift"] = Value::Array(
+            entries
+                .iter()
+                .map(|e| json!({"name": e.name, "action": e.action}))
+                .collect(),
+        );
+    }
+    Ok(report)
 }
 
 /// Fetch every page of a list endpoint shaped `{items, total}`.
@@ -2945,7 +2971,32 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
-            AuditCommand::Inventory { stale_after_days } => {
+            AuditCommand::Inventory {
+                stale_after_days,
+                plan,
+            } => {
+                // Parse the plan before any server call so a malformed
+                // plan fails closed with no partial report.
+                let desired = match &plan {
+                    Some(path) => Some(read_policy_plan_file(path)?),
+                    None => None,
+                };
+                // Server-validate the plan, mirroring `policy drift`, so
+                // an invalid rule errors instead of producing findings.
+                if let Some(desired) = &desired {
+                    for policy in desired {
+                        client
+                            .post_json(
+                                &format!("/v1/namespaces/{namespace}/policies/validate"),
+                                &json!({ "name": policy.name, "rules": policy.rules }),
+                                true,
+                            )
+                            .await
+                            .map_err(|e| {
+                                format!("policy '{}' failed validation: {e}", policy.name)
+                            })?;
+                    }
+                }
                 let keys =
                     list_all_items(client, &format!("/v1/namespaces/{namespace}/keys")).await?;
                 let policies =
@@ -2960,7 +3011,8 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     &tokens,
                     time::OffsetDateTime::now_utc(),
                     stale_after_days,
-                ))
+                    desired.as_deref(),
+                )?)
             }
             AuditCommand::Report {
                 from,
@@ -3298,7 +3350,9 @@ mod tests {
             json!({"name": "gone", "expires_at": "2027-01-01T00:00:00Z", "revoked_at": "2026-02-01T00:00:00Z"}),
             json!({"name": "old", "expires_at": "2026-01-01T00:00:00Z", "revoked_at": null}),
         ];
-        let report = build_encryption_inventory("default", &keys, &policies, &tokens, now, None);
+        let report =
+            build_encryption_inventory("default", &keys, &policies, &tokens, now, None, None)
+                .unwrap();
         assert_eq!(report["keys"]["total_keys"], 1);
         assert_eq!(report["policies"]["total"], 2);
         assert_eq!(
@@ -3309,6 +3363,65 @@ mod tests {
         assert_eq!(report["tokens"]["active"], 1);
         assert_eq!(report["tokens"]["revoked"], 1);
         assert_eq!(report["tokens"]["expired"], 1);
+        // Without a desired plan, no drift section is reported.
+        assert!(report.get("policy_drift").is_none());
+    }
+
+    #[test]
+    fn encryption_inventory_includes_policy_drift_with_plan() {
+        let now = time::OffsetDateTime::parse(
+            "2026-06-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let policies = vec![
+            json!({"name": "same", "rules": [{"effect": "Allow", "key_spec_pattern": "app-*", "actions": ["Encrypt"]}]}),
+            json!({"name": "changed", "rules": []}),
+            json!({"name": "extra", "rules": []}),
+        ];
+        let desired = parse_policy_plan_str(
+            r#"{
+                "policies": [
+                    {"name": "same", "rules": [{"effect": "Allow", "key_spec_pattern": "app-*", "actions": ["Encrypt"]}]},
+                    {"name": "changed", "rules": [{"effect": "Allow", "key_spec_pattern": "app-*", "actions": ["Encrypt"]}]},
+                    {"name": "missing", "rules": []}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let report = build_encryption_inventory(
+            "default",
+            &[],
+            &policies,
+            &[],
+            now,
+            None,
+            Some(&desired),
+        )
+        .unwrap();
+        assert_eq!(
+            report["policy_drift"],
+            json!([
+                {"name": "same", "action": "unchanged"},
+                {"name": "changed", "action": "update"},
+                {"name": "missing", "action": "create"},
+                {"name": "extra", "action": "extra"},
+            ])
+        );
+        // A nameless server policy cannot be drift-checked: fail closed
+        // instead of silently dropping it from the findings.
+        let nameless = vec![json!({"rules": []})];
+        let err = build_encryption_inventory(
+            "default",
+            &[],
+            &nameless,
+            &[],
+            now,
+            None,
+            Some(&desired),
+        )
+        .unwrap_err();
+        assert_eq!(err, "policy list item missing name");
     }
 
     #[test]

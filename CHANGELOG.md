@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extended `tirocrypt-cli audit inventory` with `--plan <file>` (POST-001): the unified encryption inventory now also carries policy drift findings, computed exactly as `policy drift` (server-validated plan; nameless server policies fail closed). Without `--plan` the report is unchanged.
+
 - Completed DIST-004: `docs/releases.md` now documents an air-gapped configuration profile (Shamir seal, single-node SQLite, loopback listeners, no outbound telemetry) and offline dependency mirroring for source builds (`cargo vendor` plus `--offline --locked`, verified against this workspace).
 
 - Removed the patent/legal-review track (IP-001 freedom-to-operate workflow and legal gates) from the roadmap per owner decision; FF1 remains gated on independent cryptographic review only.
