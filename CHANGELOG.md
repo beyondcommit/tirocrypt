@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `tirocrypt-cli key posture`: server-side key inventory by algorithm and state with experimental-FF1, rotation-overdue, pending-deletion, malformed-metadata, and opt-in stale-key findings (metadata only).
+
 - Added database field inventory (`inventory_database_schema`) to all SDKs: classifies column names from caller-supplied schema metadata, reading no database and no values.
 
 - Added protection evaluation (`evaluate_protection`) to all SDKs: aggregates missed entities and policy-left-exposed findings with recall over caller-labeled synthetic fixtures.

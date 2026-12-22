@@ -266,6 +266,15 @@ pub enum KeyCommand {
         #[arg(long)]
         limit: Option<u64>,
     },
+    /// Server-side key posture report (POST-001): inventory by
+    /// algorithm and state, plus experimental-algorithm,
+    /// rotation-overdue, pending-deletion and (with
+    /// --stale-after-days) stale-key findings. Metadata only.
+    Posture {
+        /// Flag active keys not updated within this many days as stale.
+        #[arg(long)]
+        stale_after_days: Option<u64>,
+    },
     /// List key version metadata for a key specification.
     Versions { name: String },
     /// Rotate a key specification to a new version.
@@ -799,6 +808,129 @@ fn rollback_plan(applied: &[AppliedPolicy]) -> Vec<RollbackStep> {
             AppliedPolicy::Unchanged { .. } => None,
         })
         .collect()
+}
+
+fn key_state_name(key: &Value) -> String {
+    match key.get("state") {
+        Some(Value::String(state)) => state.clone(),
+        Some(Value::Object(map)) => map
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "Unknown".into()),
+        _ => "Unknown".into(),
+    }
+}
+
+fn parse_rfc3339(value: Option<&Value>) -> Option<time::OffsetDateTime> {
+    value
+        .and_then(Value::as_str)
+        .and_then(|s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+        })
+}
+
+/// Build the POST-001 server-side key posture report from key
+/// metadata (as returned by the key list endpoint). Counts keys by
+/// algorithm and state and flags, per key: FF1 (experimental, G3 gate
+/// open), rotation overdue (`next_rotation_at` in the past while
+/// active), pending deletion, and — only when `stale_after_days` is
+/// given — active keys not updated within that window. Metadata only;
+/// no key material or payloads are read.
+fn build_key_posture(
+    namespace: &str,
+    keys: &[Value],
+    now: time::OffsetDateTime,
+    stale_after_days: Option<u64>,
+) -> Value {
+    let mut by_algorithm = std::collections::BTreeMap::new();
+    let mut by_state = std::collections::BTreeMap::new();
+    let mut findings = Vec::new();
+    for key in keys {
+        let name = key
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>");
+        let algorithm = key
+            .get("algorithm")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown");
+        *by_algorithm.entry(algorithm.to_string()).or_insert(0u64) += 1;
+        let state = key_state_name(key);
+        *by_state.entry(state.clone()).or_insert(0u64) += 1;
+        if algorithm == "FpeFf1" {
+            findings.push(json!({
+                "key": name,
+                "kind": "experimental_algorithm",
+                "detail": "FF1 is experimental and not cleared for production (G3 gate open)",
+            }));
+        }
+        if state == "PendingDeletion" {
+            findings.push(json!({
+                "key": name,
+                "kind": "pending_deletion",
+                "detail": "key is scheduled for deletion",
+            }));
+        }
+        // Present-but-unparseable timestamps are reported, not hidden.
+        let updated_raw = key.get("updated_at");
+        let updated = parse_rfc3339(updated_raw);
+        if updated_raw.is_some_and(|v| !v.is_null()) && updated.is_none() {
+            findings.push(json!({
+                "key": name,
+                "kind": "malformed_metadata",
+                "detail": "updated_at is not a valid RFC 3339 timestamp",
+            }));
+        }
+        if state == "Active" {
+            let policy = key.get("rotation_policy");
+            let next_raw = policy.and_then(|p| p.get("next_rotation_at"));
+            let next_rotation = parse_rfc3339(next_raw);
+            if next_raw.is_some_and(|v| !v.is_null()) && next_rotation.is_none() {
+                findings.push(json!({
+                    "key": name,
+                    "kind": "malformed_metadata",
+                    "detail": "next_rotation_at is not a valid RFC 3339 timestamp",
+                }));
+            }
+            let auto_rotate = policy
+                .and_then(|p| p.get("auto_rotate"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if auto_rotate {
+                if let Some(next) = next_rotation {
+                    if next <= now {
+                        findings.push(json!({
+                            "key": name,
+                            "kind": "rotation_overdue",
+                            "detail": format!("rotation was due at {next}"),
+                        }));
+                    }
+                }
+            }
+            if let (Some(days), Some(updated)) = (stale_after_days, updated) {
+                let threshold = time::Duration::days(days.min(i64::MAX as u64) as i64);
+                if now - updated > threshold {
+                    findings.push(json!({
+                        "key": name,
+                        "kind": "stale_key",
+                        "detail": format!(
+                            "active key not updated for {} days (threshold {days})",
+                            (now - updated).whole_days()
+                        ),
+                    }));
+                }
+            }
+        }
+    }
+    json!({
+        "namespace": namespace,
+        "total_keys": keys.len(),
+        "by_algorithm": by_algorithm,
+        "by_state": by_state,
+        "finding_count": findings.len(),
+        "findings": findings,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1346,6 +1478,43 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .get_with_query(&format!("/v1/namespaces/{namespace}/keys"), &params, true)
                     .await?;
                 print_json(&res)
+            }
+            KeyCommand::Posture { stale_after_days } => {
+                let mut keys = Vec::new();
+                let mut offset = 0u64;
+                loop {
+                    let page = client
+                        .get_with_query(
+                            &format!("/v1/namespaces/{namespace}/keys"),
+                            &[
+                                ("offset".into(), offset.to_string()),
+                                ("limit".into(), "500".into()),
+                            ],
+                            true,
+                        )
+                        .await?;
+                    let items = page
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .ok_or("key list response missing items")?;
+                    let total = page
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .ok_or("key list response missing total")?;
+                    // Never accumulate more than the reported total.
+                    let remaining = (total as usize).saturating_sub(keys.len());
+                    keys.extend(items.iter().take(remaining).cloned());
+                    offset += items.len() as u64;
+                    if keys.len() as u64 >= total || items.is_empty() {
+                        break;
+                    }
+                }
+                print_json(&build_key_posture(
+                    namespace,
+                    &keys,
+                    time::OffsetDateTime::now_utc(),
+                    stale_after_days,
+                ))
             }
             KeyCommand::Versions { name } => {
                 let res = client
@@ -2235,6 +2404,57 @@ mod tests {
         assert_eq!(
             policy_apply_action(Some(&json!({ "rules": [] })), &rules),
             PolicyApplyAction::Update
+        );
+    }
+
+    #[test]
+    fn key_posture_counts_and_flags_findings() {
+        let now = time::OffsetDateTime::parse(
+            "2026-06-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let keys = vec![
+            json!({"name": "fresh", "algorithm": "HkdfAes256Gcm", "state": "Active",
+                   "updated_at": "2026-05-20T00:00:00Z",
+                   "rotation_policy": {"auto_rotate": true, "next_rotation_at": "2026-07-01T00:00:00Z"}}),
+            json!({"name": "old-ff1", "algorithm": "FpeFf1", "state": "Active",
+                   "updated_at": "2025-01-01T00:00:00Z",
+                   "rotation_policy": {"auto_rotate": true, "next_rotation_at": "2026-01-01T00:00:00Z"}}),
+            json!({"name": "going", "algorithm": "Aes256GcmSiv",
+                   "state": {"PendingDeletion": {"delete_after": "2026-06-02T00:00:00Z"}},
+                   "updated_at": "2026-05-01T00:00:00Z", "rotation_policy": {}}),
+            json!({"name": "bad-ts", "algorithm": "HkdfAes256Gcm", "state": "Disabled",
+                   "updated_at": "not-a-date", "rotation_policy": {}}),
+        ];
+        let report = build_key_posture("default", &keys, now, Some(90));
+        assert_eq!(report["total_keys"], 4);
+        assert_eq!(report["by_algorithm"]["HkdfAes256Gcm"], 2);
+        assert_eq!(report["by_state"]["Active"], 2);
+        assert_eq!(report["by_state"]["Disabled"], 1);
+        assert_eq!(report["by_state"]["PendingDeletion"], 1);
+        let kinds: Vec<&str> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "experimental_algorithm",
+                "rotation_overdue",
+                "stale_key",
+                "pending_deletion",
+                "malformed_metadata"
+            ]
+        );
+        // Without a stale threshold, stale_key is not flagged.
+        let report = build_key_posture("default", &keys, now, None);
+        assert_eq!(report["finding_count"], 4);
+        assert_eq!(
+            build_key_posture("default", &[], now, Some(90))["total_keys"],
+            0
         );
     }
 
