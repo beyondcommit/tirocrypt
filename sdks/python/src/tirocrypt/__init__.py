@@ -249,14 +249,93 @@ def _json_equal(a, b) -> bool:
     return type(a) is type(b) and a == b
 
 
-def validate_json_schema(value, schema, path: str = "$") -> None:
-    """Validate the supported JSON Schema subset: type, required,
-    properties, additionalProperties, min/maxProperties, enum, const,
-    min/maxLength, minimum, maximum, numeric exclusiveMinimum/
-    exclusiveMaximum, min/maxItems, and items. Unsupported types and
-    malformed keyword values fail closed."""
+def _resolve_json_pointer(ref: str, root_schema, path: str):
+    if ref == "#":
+        return root_schema
+    # ref starts with "#/" (form already validated by caller).
+    current = root_schema
+    for raw_token in ref.split("/")[1:]:
+        token = raw_token.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict):
+            if token not in current:
+                raise ValueError(f"schema $ref {ref!r} at {path} cannot be resolved")
+            current = current[token]
+        elif isinstance(current, list):
+            if not token.isdigit():
+                raise ValueError(f"schema $ref {ref!r} at {path} cannot be resolved")
+            try:
+                index = int(token, 10)
+            except ValueError:
+                raise ValueError(f"schema $ref {ref!r} at {path} cannot be resolved") from None
+            if index < 0 or index >= len(current):
+                raise ValueError(f"schema $ref {ref!r} at {path} cannot be resolved")
+            current = current[index]
+        else:
+            raise ValueError(f"schema $ref {ref!r} at {path} cannot be resolved")
+    return current
+
+
+def _validate_json_schema(value, schema, path: str, root_schema, expanding_refs) -> None:
     if not isinstance(schema, dict):
         raise ValueError(f"schema at {path} must be an object")
+    # Form checks for combinator / ref keywords fail closed regardless
+    # of the value type.
+    for _key in ("allOf", "anyOf", "oneOf"):
+        if _key in schema:
+            _branches = schema[_key]
+            if not isinstance(_branches, list) or not _branches \
+                    or not all(isinstance(_b, dict) for _b in _branches):
+                raise ValueError(
+                    f"schema {_key} at {path} must be a non-empty array of objects")
+    if "not" in schema and not isinstance(schema["not"], dict):
+        raise ValueError(f"schema not at {path} must be an object")
+    if "$ref" in schema:
+        _ref = schema["$ref"]
+        if not isinstance(_ref, str) or not (_ref == "#" or _ref.startswith("#/")):
+            raise ValueError(f"schema $ref at {path} must be a local reference")
+    # $ref: resolved schema must validate; siblings are evaluated below.
+    if "$ref" in schema:
+        _ref = schema["$ref"]
+        if _ref in expanding_refs:
+            raise ValueError(f"schema $ref cycle at {path} for {_ref!r}")
+        _resolved = _resolve_json_pointer(_ref, root_schema, path)
+        if not isinstance(_resolved, dict):
+            raise ValueError(f"schema $ref {_ref!r} at {path} must resolve to an object")
+        _validate_json_schema(value, _resolved, path, root_schema,
+                              expanding_refs | {_ref})
+    # Combinators (same value, so expanding_refs is passed along).
+    if "allOf" in schema:
+        for _branch in schema["allOf"]:
+            _validate_json_schema(value, _branch, path, root_schema, expanding_refs)
+    if "anyOf" in schema:
+        _any_passed = False
+        for _branch in schema["anyOf"]:
+            try:
+                _validate_json_schema(value, _branch, path, root_schema, expanding_refs)
+                _any_passed = True
+                break
+            except ValueError:
+                continue
+        if not _any_passed:
+            raise ValueError(f"value at {path} does not match any schema in anyOf")
+    if "oneOf" in schema:
+        _one_passes = 0
+        for _branch in schema["oneOf"]:
+            try:
+                _validate_json_schema(value, _branch, path, root_schema, expanding_refs)
+                _one_passes += 1
+            except ValueError:
+                continue
+        if _one_passes != 1:
+            raise ValueError(
+                f"value at {path} must match exactly one schema in oneOf, matched {_one_passes}")
+    if "not" in schema:
+        try:
+            _validate_json_schema(value, schema["not"], path, root_schema, expanding_refs)
+        except ValueError:
+            pass
+        else:
+            raise ValueError(f"value at {path} must not match schema in not")
     if "type" in schema:
         kind = schema["type"]
         if not isinstance(kind, str):
@@ -321,7 +400,8 @@ def validate_json_schema(value, schema, path: str = "$") -> None:
             raise ValueError(f"value at {path} has more than schema maxItems {max_items}")
         if "items" in schema:
             for index, item in enumerate(value):
-                validate_json_schema(item, schema["items"], f"{path}[{index}]")
+                _validate_json_schema(item, schema["items"], f"{path}[{index}]",
+                                      root_schema, frozenset())
     if isinstance(value, dict):
         min_properties = _schema_non_neg_int(schema, "minProperties", path)
         if min_properties is not None and len(value) < min_properties:
@@ -345,7 +425,8 @@ def validate_json_schema(value, schema, path: str = "$") -> None:
                 raise ValueError(f"schema properties at {path} must be an object")
             for name, sub_schema in properties.items():
                 if name in value:
-                    validate_json_schema(value[name], sub_schema, f"{path}.{name}")
+                    _validate_json_schema(value[name], sub_schema, f"{path}.{name}",
+                                          root_schema, frozenset())
         additional = schema.get("additionalProperties")
         if additional is False:
             for name in value:
@@ -355,7 +436,18 @@ def validate_json_schema(value, schema, path: str = "$") -> None:
         elif isinstance(additional, dict):
             for name, sub_value in value.items():
                 if declared is None or name not in declared:
-                    validate_json_schema(sub_value, additional, f"{path}.{name}")
+                    _validate_json_schema(sub_value, additional, f"{path}.{name}",
+                                          root_schema, frozenset())
+
+
+def validate_json_schema(value, schema, path: str = "$") -> None:
+    """Validate the supported JSON Schema subset: type, required,
+    properties, additionalProperties, min/maxProperties, enum, const,
+    min/maxLength, minimum, maximum, numeric exclusiveMinimum/
+    exclusiveMaximum, min/maxItems, items, allOf, anyOf, oneOf, not,
+    and $ref (local refs only). Unsupported types and malformed
+    keyword values fail closed."""
+    _validate_json_schema(value, schema, path, schema, frozenset())
 
 
 class PiiKind:

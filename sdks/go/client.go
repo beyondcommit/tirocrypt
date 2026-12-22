@@ -337,15 +337,158 @@ func jsonEqual(a, b any) bool {
 	return a == b
 }
 
+func schemaCombinatorBranches(obj map[string]any, key, path string) ([]any, bool, error) {
+	raw, present := obj[key]
+	if !present {
+		return nil, false, nil
+	}
+	branches, ok := raw.([]any)
+	if !ok || len(branches) == 0 {
+		return nil, false, fmt.Errorf("schema %s at %s must be a non-empty array of objects", key, path)
+	}
+	for _, branch := range branches {
+		if _, ok := branch.(map[string]any); !ok {
+			return nil, false, fmt.Errorf("schema %s at %s must be a non-empty array of objects", key, path)
+		}
+	}
+	return branches, true, nil
+}
+
+func resolveLocalRef(ref string, rootSchema any, path string) (map[string]any, error) {
+	if ref == "#" {
+		resolved, ok := rootSchema.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("schema $ref %q at %s must resolve to an object", ref, path)
+		}
+		return resolved, nil
+	}
+	current := rootSchema
+	for _, rawToken := range strings.Split(strings.TrimPrefix(ref, "#"), "/")[1:] {
+		token := strings.ReplaceAll(strings.ReplaceAll(rawToken, "~1", "/"), "~0", "~")
+		switch node := current.(type) {
+		case map[string]any:
+			next, exists := node[token]
+			if !exists {
+				return nil, fmt.Errorf("schema $ref %q at %s cannot be resolved", ref, path)
+			}
+			current = next
+		case []any:
+			index, err := strconv.Atoi(token)
+			if err != nil || index < 0 || index >= len(node) {
+				return nil, fmt.Errorf("schema $ref %q at %s cannot be resolved", ref, path)
+			}
+			current = node[index]
+		default:
+			return nil, fmt.Errorf("schema $ref %q at %s cannot be resolved", ref, path)
+		}
+	}
+	resolved, ok := current.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("schema $ref %q at %s must resolve to an object", ref, path)
+	}
+	return resolved, nil
+}
+
+func refInSet(refs []string, ref string) bool {
+	for _, r := range refs {
+		if r == ref {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateJSONSchema validates the supported subset: type, required,
 // properties, additionalProperties, min/maxProperties, enum, const,
 // min/maxLength, minimum, maximum, numeric exclusiveMinimum/
-// exclusiveMaximum, min/maxItems, and items. Unsupported types and
-// malformed keyword values fail closed.
+// exclusiveMaximum, min/maxItems, items, allOf, anyOf, oneOf, not,
+// and $ref (local refs only). Unsupported types and malformed keyword
+// values fail closed.
 func ValidateJSONSchema(value any, schema any, path string) error {
+	return validateJSONSchema(value, schema, path, schema, nil)
+}
+
+func validateJSONSchema(value any, schema any, path string, rootSchema any, expandingRefs []string) error {
 	obj, ok := schema.(map[string]any)
 	if !ok {
 		return fmt.Errorf("schema at %s must be an object", path)
+	}
+	allOf, _, err := schemaCombinatorBranches(obj, "allOf", path)
+	if err != nil {
+		return err
+	}
+	anyOf, hasAnyOf, err := schemaCombinatorBranches(obj, "anyOf", path)
+	if err != nil {
+		return err
+	}
+	oneOf, hasOneOf, err := schemaCombinatorBranches(obj, "oneOf", path)
+	if err != nil {
+		return err
+	}
+	var notSchema any
+	hasNot := false
+	if rawNot, present := obj["not"]; present {
+		if _, ok := rawNot.(map[string]any); !ok {
+			return fmt.Errorf("schema not at %s must be an object", path)
+		}
+		notSchema = rawNot
+		hasNot = true
+	}
+	var ref string
+	hasRef := false
+	if rawRef, present := obj["$ref"]; present {
+		refStr, ok := rawRef.(string)
+		if !ok || (refStr != "#" && !strings.HasPrefix(refStr, "#/")) {
+			return fmt.Errorf("schema $ref at %s must be a local reference", path)
+		}
+		ref = refStr
+		hasRef = true
+	}
+	if hasRef {
+		if refInSet(expandingRefs, ref) {
+			return fmt.Errorf("schema $ref cycle detected for %q at %s", ref, path)
+		}
+		resolved, err := resolveLocalRef(ref, rootSchema, path)
+		if err != nil {
+			return err
+		}
+		nextRefs := append(append([]string{}, expandingRefs...), ref)
+		if err := validateJSONSchema(value, resolved, path, rootSchema, nextRefs); err != nil {
+			return err
+		}
+	}
+	for _, branch := range allOf {
+		if err := validateJSONSchema(value, branch, path, rootSchema, expandingRefs); err != nil {
+			return err
+		}
+	}
+	if hasAnyOf {
+		matched := false
+		for _, branch := range anyOf {
+			if err := validateJSONSchema(value, branch, path, rootSchema, expandingRefs); err == nil {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("value at %s does not match any schema in anyOf", path)
+		}
+	}
+	if hasOneOf {
+		matches := 0
+		for _, branch := range oneOf {
+			if err := validateJSONSchema(value, branch, path, rootSchema, expandingRefs); err == nil {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return fmt.Errorf("value at %s must match exactly one schema in oneOf, matched %d", path, matches)
+		}
+	}
+	if hasNot {
+		if err := validateJSONSchema(value, notSchema, path, rootSchema, expandingRefs); err == nil {
+			return fmt.Errorf("value at %s must not match the schema in not", path)
+		}
 	}
 	if rawType, present := obj["type"]; present {
 		kind, ok := rawType.(string)
@@ -474,7 +617,7 @@ func ValidateJSONSchema(value any, schema any, path string) error {
 		}
 		if rawItems, present := obj["items"]; present {
 			for i, item := range array {
-				if err := ValidateJSONSchema(item, rawItems, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				if err := validateJSONSchema(item, rawItems, fmt.Sprintf("%s[%d]", path, i), rootSchema, nil); err != nil {
 					return err
 				}
 			}
@@ -518,7 +661,7 @@ func ValidateJSONSchema(value any, schema any, path string) error {
 		declared = props
 		for name, subSchema := range props {
 			if subValue, exists := object[name]; exists {
-				if err := ValidateJSONSchema(subValue, subSchema, path+"."+name); err != nil {
+				if err := validateJSONSchema(subValue, subSchema, path+"."+name, rootSchema, nil); err != nil {
 					return err
 				}
 			}
@@ -537,7 +680,7 @@ func ValidateJSONSchema(value any, schema any, path string) error {
 		case map[string]any:
 			for name, subValue := range object {
 				if _, ok := declared[name]; !ok {
-					if err := ValidateJSONSchema(subValue, additional, path+"."+name); err != nil {
+					if err := validateJSONSchema(subValue, additional, path+"."+name, rootSchema, nil); err != nil {
 						return err
 					}
 				}

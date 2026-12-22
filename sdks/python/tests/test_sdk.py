@@ -288,6 +288,91 @@ class EnvelopeTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"must fail closed {bad_schema}"):
                 validate_json_schema(valid, bad_schema)
 
+    def test_json_schema_combinators_and_refs(self):
+        # allOf: pass and fail
+        all_of = {"allOf": [{"type": "integer"}, {"minimum": 10}]}
+        validate_json_schema(15, all_of)
+        with self.assertRaises(ValueError):
+            validate_json_schema(5, all_of)
+        with self.assertRaises(ValueError):
+            validate_json_schema("15", all_of)
+
+        # anyOf: pass and fail
+        any_of = {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 10}]}
+        validate_json_schema("ok", any_of)
+        validate_json_schema(15, any_of)
+        with self.assertRaises(ValueError):
+            validate_json_schema(5, any_of)
+
+        # oneOf: exactly one; fail on 0 and on 2 matches
+        one_of = {"oneOf": [{"type": "integer", "minimum": 0},
+                            {"type": "integer", "minimum": 10}]}
+        validate_json_schema(5, one_of)
+        with self.assertRaises(ValueError):
+            validate_json_schema(-1, one_of)
+        with self.assertRaises(ValueError):
+            validate_json_schema(15, one_of)
+
+        # not: pass and fail
+        not_schema = {"not": {"type": "string"}}
+        validate_json_schema(42, not_schema)
+        with self.assertRaises(ValueError):
+            validate_json_schema("nope", not_schema)
+
+        # $ref to a "#/definitions/..." target: pass and fail
+        ref_schema = {
+            "definitions": {"positive": {"type": "integer", "minimum": 1}},
+            "$ref": "#/definitions/positive",
+        }
+        validate_json_schema(3, ref_schema)
+        with self.assertRaises(ValueError):
+            validate_json_schema(0, ref_schema)
+        with self.assertRaises(ValueError):
+            validate_json_schema("3", ref_schema)
+
+        # Recursive $ref "#" through a nested property
+        recursive = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "child": {"$ref": "#"},
+            },
+        }
+        validate_json_schema(
+            {"name": "a", "child": {"name": "b", "child": {"name": "c"}}},
+            recursive,
+        )
+        with self.assertRaises(ValueError):
+            validate_json_schema({"name": "a", "child": {"name": 1}}, recursive)
+
+        # External $ref rejected
+        for external in ["https://example.com/schema.json",
+                         "other.json#/definitions/x", "definitions/positive"]:
+            with self.assertRaises(ValueError, msg=f"external $ref {external!r}"):
+                validate_json_schema(1, {"$ref": external})
+        with self.assertRaises(ValueError):
+            validate_json_schema(1, {"$ref": 42})
+
+        # Missing pointer rejected
+        with self.assertRaises(ValueError):
+            validate_json_schema(
+                1, {"definitions": {}, "$ref": "#/definitions/missing"})
+        with self.assertRaises(ValueError):
+            validate_json_schema(1, {"$ref": "#/definitions/missing"})
+
+        # Self-cycle as whole root schema must raise, not hang
+        with self.assertRaises(ValueError):
+            validate_json_schema(1, {"$ref": "#"})
+
+        # Malformed allOf rejected (also regardless of value type)
+        for bad in [{"allOf": []}, {"allOf": {"type": "string"}},
+                    {"allOf": "nope"}, {"allOf": [{"type": "string"}, "nope"]},
+                    {"allOf": [42]}]:
+            with self.assertRaises(ValueError, msg=f"malformed {bad}"):
+                validate_json_schema(1, bad)
+            with self.assertRaises(ValueError, msg=f"malformed {bad}"):
+                validate_json_schema("x", bad)
+
     def test_tokenize_detokenize_round_trip(self):
         self.assertEqual(envelope_to_token("tcsdk:v1:1:dGVzdA:c2VhbGVk"),
                          "tctok:v1:1:dGVzdA:c2VhbGVk")

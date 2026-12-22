@@ -287,16 +287,123 @@ function jsonEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
-/** Validate the supported JSON Schema subset: type, required, properties,
- * additionalProperties, min/maxProperties, enum, const, min/maxLength,
- * minimum, maximum, numeric exclusiveMinimum/exclusiveMaximum,
- * min/maxItems, and items. Unsupported types and malformed keyword
- * values fail closed. */
-export function validateJsonSchema(value: unknown, schema: unknown, path = "$"): void {
+function isSchemaObject(candidate: unknown): candidate is Record<string, unknown> {
+  return !!candidate && typeof candidate === "object" && !Array.isArray(candidate);
+}
+
+function resolveLocalRef(ref: string, rootSchema: unknown, path: string): Record<string, unknown> {
+  if (ref === "#") {
+    if (!isSchemaObject(rootSchema)) {
+      throw new Error(`schema $ref '${ref}' at ${path} must resolve to an object schema`);
+    }
+    return rootSchema;
+  }
+  const parts = ref.slice(2).split("/").map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let current: unknown = rootSchema;
+  for (const part of parts) {
+    if (Array.isArray(current)) {
+      if (!/^\d+$/.test(part)) {
+        throw new Error(`schema $ref '${ref}' at ${path} cannot be resolved`);
+      }
+      const index = Number.parseInt(part, 10);
+      if (index >= current.length) {
+        throw new Error(`schema $ref '${ref}' at ${path} cannot be resolved`);
+      }
+      current = current[index];
+    } else if (isSchemaObject(current)) {
+      if (!(part in current)) {
+        throw new Error(`schema $ref '${ref}' at ${path} cannot be resolved`);
+      }
+      current = current[part];
+    } else {
+      throw new Error(`schema $ref '${ref}' at ${path} cannot be resolved`);
+    }
+  }
+  if (!isSchemaObject(current)) {
+    throw new Error(`schema $ref '${ref}' at ${path} must resolve to an object schema`);
+  }
+  return current;
+}
+
+function validateJsonSchemaInternal(
+  value: unknown,
+  schema: unknown,
+  path: string,
+  rootSchema: unknown,
+  expandingRefs: readonly string[],
+): void {
   if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
     throw new Error(`schema at ${path} must be an object`);
   }
   const obj = schema as Record<string, unknown>;
+  // Form checks for combinators and $ref fail closed regardless of value type.
+  for (const key of ["allOf", "anyOf", "oneOf"]) {
+    if (key in obj) {
+      const branches = obj[key];
+      if (!Array.isArray(branches) || branches.length === 0 || !branches.every((branch) => isSchemaObject(branch))) {
+        throw new Error(`schema ${key} at ${path} must be a non-empty array of objects`);
+      }
+    }
+  }
+  if ("not" in obj && !isSchemaObject(obj.not)) {
+    throw new Error(`schema not at ${path} must be an object`);
+  }
+  if ("$ref" in obj) {
+    const ref = obj.$ref;
+    if (typeof ref !== "string" || !(ref === "#" || ref.startsWith("#/"))) {
+      throw new Error(`schema $ref at ${path} must be a local reference starting with '#'`);
+    }
+  }
+  if ("$ref" in obj) {
+    const ref = obj.$ref as string;
+    if (expandingRefs.includes(ref)) {
+      throw new Error(`schema $ref '${ref}' at ${path} is circular`);
+    }
+    const resolved = resolveLocalRef(ref, rootSchema, path);
+    validateJsonSchemaInternal(value, resolved, path, rootSchema, [...expandingRefs, ref]);
+  }
+  if ("allOf" in obj) {
+    for (const branch of obj.allOf as Record<string, unknown>[]) {
+      validateJsonSchemaInternal(value, branch, path, rootSchema, expandingRefs);
+    }
+  }
+  if ("anyOf" in obj) {
+    let matched = false;
+    for (const branch of obj.anyOf as Record<string, unknown>[]) {
+      try {
+        validateJsonSchemaInternal(value, branch, path, rootSchema, expandingRefs);
+        matched = true;
+        break;
+      } catch {
+        // A branch that throws counts as not passing.
+      }
+    }
+    if (!matched) throw new Error(`value at ${path} does not match any schema in anyOf`);
+  }
+  if ("oneOf" in obj) {
+    let matches = 0;
+    for (const branch of obj.oneOf as Record<string, unknown>[]) {
+      try {
+        validateJsonSchemaInternal(value, branch, path, rootSchema, expandingRefs);
+        matches++;
+      } catch {
+        // A branch that throws counts as not passing.
+      }
+    }
+    if (matches !== 1) {
+      throw new Error(`value at ${path} must match exactly one schema in oneOf but matched ${matches}`);
+    }
+  }
+  if ("not" in obj) {
+    let matched = false;
+    try {
+      validateJsonSchemaInternal(value, obj.not, path, rootSchema, expandingRefs);
+      matched = true;
+    } catch {
+      // A branch that throws counts as not passing.
+    }
+    if (matched) throw new Error(`value at ${path} must not match schema in not`);
+  }
   if ("type" in obj) {
     const kind = obj.type;
     if (typeof kind !== "string") throw new Error(`schema type at ${path} must be a string`);
@@ -369,7 +476,7 @@ export function validateJsonSchema(value: unknown, schema: unknown, path = "$"):
       throw new Error(`value at ${path} has more than schema maxItems ${maxItems}`);
     }
     if ("items" in obj) {
-      value.forEach((item, i) => validateJsonSchema(item, obj.items, `${path}[${i}]`));
+      value.forEach((item, i) => validateJsonSchemaInternal(item, obj.items, `${path}[${i}]`, rootSchema, []));
     }
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -397,7 +504,7 @@ export function validateJsonSchema(value: unknown, schema: unknown, path = "$"):
     }
     declared = props as Record<string, unknown>;
     for (const [name, subSchema] of Object.entries(declared)) {
-      if (name in record) validateJsonSchema(record[name], subSchema, `${path}.${name}`);
+      if (name in record) validateJsonSchemaInternal(record[name], subSchema, `${path}.${name}`, rootSchema, []);
     }
   }
   if ("additionalProperties" in obj) {
@@ -410,10 +517,19 @@ export function validateJsonSchema(value: unknown, schema: unknown, path = "$"):
       }
     } else if (additional && typeof additional === "object") {
       for (const [name, subValue] of Object.entries(record)) {
-        if (!declared || !(name in declared)) validateJsonSchema(subValue, additional, `${path}.${name}`);
+        if (!declared || !(name in declared)) validateJsonSchemaInternal(subValue, additional, `${path}.${name}`, rootSchema, []);
       }
     }
   }
+}
+
+/** Validate the supported JSON Schema subset: type, required, properties,
+ * additionalProperties, min/maxProperties, enum, const, min/maxLength,
+ * minimum, maximum, numeric exclusiveMinimum/exclusiveMaximum,
+ * min/maxItems, items, allOf, anyOf, oneOf, not, and $ref (local refs
+ * only). Unsupported types and malformed keyword values fail closed. */
+export function validateJsonSchema(value: unknown, schema: unknown, path = "$"): void {
+  validateJsonSchemaInternal(value, schema, path, schema, []);
 }
 
 export type PiiKind = "email" | "credit_card" | "ssn" | "phone";

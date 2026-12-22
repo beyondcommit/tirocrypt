@@ -278,6 +278,70 @@ test("JSON Schema subset v2 keywords", () => {
   }
 });
 
+test("JSON Schema combinators allOf anyOf oneOf not", () => {
+  // allOf pass + fail
+  validateJsonSchema("abc", { allOf: [{ type: "string" }, { minLength: 3 }] });
+  assert.throws(() => validateJsonSchema("ab", { allOf: [{ type: "string" }, { minLength: 3 }] }));
+  assert.throws(() => validateJsonSchema(42, { allOf: [{ type: "string" }, { minLength: 3 }] }));
+  // anyOf pass + fail
+  validateJsonSchema("ok", { anyOf: [{ type: "string" }, { type: "number" }] });
+  validateJsonSchema(42, { anyOf: [{ type: "string" }, { type: "number" }] });
+  assert.throws(() => validateJsonSchema(true, { anyOf: [{ type: "string" }, { type: "number" }] }), /\$/);
+  // oneOf exactly-one: pass on 1, fail on 0 and on 2 matches
+  validateJsonSchema(5.5, { oneOf: [{ type: "number" }, { type: "integer" }] });
+  assert.throws(() => validateJsonSchema("x", { oneOf: [{ type: "number" }, { type: "integer" }] }));
+  assert.throws(() => validateJsonSchema(5, { oneOf: [{ type: "number" }, { type: "integer" }] }));
+  // not pass + fail
+  validateJsonSchema(42, { not: { type: "string" } });
+  assert.throws(() => validateJsonSchema("x", { not: { type: "string" } }));
+});
+
+test("JSON Schema $ref local references", () => {
+  const schema = {
+    definitions: { positive: { type: "number", minimum: 1 } },
+    $ref: "#/definitions/positive",
+  } as Record<string, unknown>;
+  validateJsonSchema(5, schema);
+  assert.throws(() => validateJsonSchema(0, schema));
+  assert.throws(() => validateJsonSchema("x", schema));
+  // Recursive $ref "#" through a nested property passes on a nested value.
+  const recursive = {
+    type: "object",
+    required: ["value"],
+    properties: {
+      value: { type: "integer" },
+      child: { $ref: "#" },
+    },
+  } as Record<string, unknown>;
+  validateJsonSchema({ value: 1, child: { value: 2, child: { value: 3 } } }, recursive);
+  assert.throws(() => validateJsonSchema({ value: 1, child: { value: "x" } }, recursive));
+  // External refs are rejected.
+  for (const bad of ["https://example.com/schema.json", "other.json#/x", "definitions/positive", "#definitions"]) {
+    assert.throws(() => validateJsonSchema(42, { $ref: bad }));
+  }
+  assert.throws(() => validateJsonSchema(42, { $ref: 42 }));
+  // Missing pointer is rejected.
+  assert.throws(() => validateJsonSchema(42, { definitions: {}, $ref: "#/definitions/missing" }));
+  assert.throws(() => validateJsonSchema(42, { $ref: "#/nope" }));
+  assert.throws(() => validateJsonSchema(42, { definitions: { x: 42 }, $ref: "#/definitions/x" }));
+  // Self-cycle as the whole root schema must throw, not hang.
+  assert.throws(() => validateJsonSchema(42, { $ref: "#" }));
+  assert.throws(() => validateJsonSchema("x", { $ref: "#" }));
+});
+
+test("JSON Schema malformed combinators fail closed", () => {
+  assert.throws(() => validateJsonSchema("abc", { allOf: [] }));
+  assert.throws(() => validateJsonSchema("abc", { allOf: { type: "string" } }));
+  assert.throws(() => validateJsonSchema("abc", { allOf: "nope" }));
+  assert.throws(() => validateJsonSchema("abc", { allOf: [42] }));
+  assert.throws(() => validateJsonSchema("abc", { allOf: [null] }));
+  assert.throws(() => validateJsonSchema("abc", { allOf: [[{ type: "string" }]] }));
+  assert.throws(() => validateJsonSchema(42, { anyOf: [] }));
+  assert.throws(() => validateJsonSchema(42, { oneOf: [{ type: "string" }, 42] }));
+  assert.throws(() => validateJsonSchema(42, { not: "nope" }));
+  assert.throws(() => validateJsonSchema(42, { not: [{ type: "string" }] }));
+});
+
 test("tokenize/detokenize round-trip via cached DEK", async () => {
   assert.equal(envelopeToToken("tcsdk:v1:1:dGVzdA:c2VhbGVk"), "tctok:v1:1:dGVzdA:c2VhbGVk");
   assert.equal(tokenToEnvelope("tctok:v1:1:dGVzdA:c2VhbGVk"), "tcsdk:v1:1:dGVzdA:c2VhbGVk");

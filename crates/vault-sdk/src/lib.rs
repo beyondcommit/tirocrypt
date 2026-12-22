@@ -1248,8 +1248,9 @@ impl Client {
     /// nested `properties`, `additionalProperties`, `minProperties`,
     /// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`,
     /// `minimum`, `maximum`, numeric `exclusiveMinimum`/`exclusiveMaximum`,
-    /// `minItems`, `maxItems`, and `items`. Unsupported types and
-    /// malformed keyword values fail closed.
+    /// `minItems`, `maxItems`, `items`, `allOf`, `anyOf`, `oneOf`, `not`,
+    /// and `$ref` (local refs only). Unsupported types and malformed
+    /// keyword values fail closed.
     pub async fn transform_json_with_schema(
         &self,
         document: &mut serde_json::Value,
@@ -1486,16 +1487,157 @@ fn schema_number(
 /// `required`, `properties`, `additionalProperties`, `minProperties`,
 /// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`, `minimum`,
 /// `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numeric form),
-/// `minItems`, `maxItems`, and `items`. Fails closed on unsupported
-/// schema types, malformed keyword values, and any mismatch.
+/// `minItems`, `maxItems`, `items`, `allOf`, `anyOf`, `oneOf`, `not`,
+/// and `$ref` (local refs only: `#` or `#/...` into the root schema).
+/// Fails closed on unsupported schema types, malformed keyword values,
+/// unsupported or unresolvable refs, and any mismatch.
 pub fn validate_json_schema(
     value: &serde_json::Value,
     schema: &serde_json::Value,
     path: &str,
 ) -> Result<()> {
+    validate_json_schema_inner(value, schema, path, schema, &[])
+}
+
+fn schema_combinator<'a>(
+    schema_obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    path: &str,
+) -> Result<Option<Vec<&'a serde_json::Value>>> {
+    let Some(raw) = schema_obj.get(key) else {
+        return Ok(None);
+    };
+    let branches = raw.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
+        SdkError::InvalidInput(format!(
+            "schema {key} at {path} must be a non-empty array of schema objects"
+        ))
+    })?;
+    if branches.iter().any(|b| !b.is_object()) {
+        return Err(SdkError::InvalidInput(format!(
+            "schema {key} at {path} must be a non-empty array of schema objects"
+        )));
+    }
+    Ok(Some(branches.iter().collect()))
+}
+
+fn resolve_local_ref<'a>(
+    root: &'a serde_json::Value,
+    reference: &str,
+    path: &str,
+) -> Result<&'a serde_json::Value> {
+    if reference == "#" {
+        return Ok(root);
+    }
+    let pointer = reference.strip_prefix("#/").ok_or_else(|| {
+        SdkError::InvalidInput(format!(
+            "unsupported $ref '{reference}' at {path}: only local refs are supported"
+        ))
+    })?;
+    let mut current = root;
+    for raw_part in pointer.split('/') {
+        let part = raw_part.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            serde_json::Value::Object(map) => map.get(&part),
+            serde_json::Value::Array(items) => part
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| items.get(index)),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            SdkError::InvalidInput(format!(
+                "schema $ref '{reference}' at {path} does not resolve"
+            ))
+        })?;
+    }
+    if !current.is_object() {
+        return Err(SdkError::InvalidInput(format!(
+            "schema $ref '{reference}' at {path} does not resolve to a schema object"
+        )));
+    }
+    Ok(current)
+}
+
+fn validate_json_schema_inner<'a>(
+    value: &serde_json::Value,
+    schema: &'a serde_json::Value,
+    path: &str,
+    root: &'a serde_json::Value,
+    expanding: &[String],
+) -> Result<()> {
     let schema_obj = schema.as_object().ok_or_else(|| {
         SdkError::InvalidInput(format!("schema at {path} must be an object"))
     })?;
+    // Combinator and ref forms fail closed even when they would not
+    // apply to this value's type.
+    let all_of = schema_combinator(schema_obj, "allOf", path)?;
+    let any_of = schema_combinator(schema_obj, "anyOf", path)?;
+    let one_of = schema_combinator(schema_obj, "oneOf", path)?;
+    if let Some(not) = schema_obj.get("not") {
+        if !not.is_object() {
+            return Err(SdkError::InvalidInput(format!(
+                "schema not at {path} must be an object"
+            )));
+        }
+    }
+    let reference = match schema_obj.get("$ref") {
+        Some(raw) => {
+            let raw = raw.as_str().ok_or_else(|| {
+                SdkError::InvalidInput(format!("schema $ref at {path} must be a string"))
+            })?;
+            if raw != "#" && !raw.starts_with("#/") {
+                return Err(SdkError::InvalidInput(format!(
+                    "unsupported $ref '{raw}' at {path}: only local refs are supported"
+                )));
+            }
+            Some(raw.to_string())
+        }
+        None => None,
+    };
+    if let Some(raw) = &reference {
+        if expanding.iter().any(|r| r == raw) {
+            return Err(SdkError::InvalidInput(format!(
+                "schema $ref '{raw}' at {path} recurses without descending into a sub-value"
+            )));
+        }
+        let resolved = resolve_local_ref(root, raw, path)?;
+        let mut next = expanding.to_vec();
+        next.push(raw.clone());
+        validate_json_schema_inner(value, resolved, path, root, &next)?;
+    }
+    if let Some(branches) = &all_of {
+        for branch in branches {
+            validate_json_schema_inner(value, branch, path, root, expanding)?;
+        }
+    }
+    if let Some(branches) = &any_of {
+        if !branches
+            .iter()
+            .any(|b| validate_json_schema_inner(value, b, path, root, expanding).is_ok())
+        {
+            return Err(SdkError::InvalidInput(format!(
+                "value at {path} does not match any schema in anyOf"
+            )));
+        }
+    }
+    if let Some(branches) = &one_of {
+        let matches = branches
+            .iter()
+            .filter(|b| validate_json_schema_inner(value, b, path, root, expanding).is_ok())
+            .count();
+        if matches != 1 {
+            return Err(SdkError::InvalidInput(format!(
+                "value at {path} matches {matches} schemas in oneOf, expected exactly one"
+            )));
+        }
+    }
+    if let Some(not) = schema_obj.get("not") {
+        if validate_json_schema_inner(value, not, path, root, expanding).is_ok() {
+            return Err(SdkError::InvalidInput(format!(
+                "value at {path} matches schema in not"
+            )));
+        }
+    }
     if let Some(kind) = schema_obj.get("type") {
         let kind = kind.as_str().ok_or_else(|| {
             SdkError::InvalidInput(format!("schema type at {path} must be a string"))
@@ -1645,7 +1787,7 @@ pub fn validate_json_schema(
                 )));
             }
             for (index, item) in array.iter().enumerate() {
-                validate_json_schema(item, items, &format!("{path}[{index}]"))?;
+                validate_json_schema_inner(item, items, &format!("{path}[{index}]"), root, &[])?;
             }
         }
     }
@@ -1691,7 +1833,13 @@ pub fn validate_json_schema(
             })?;
             for (name, sub_schema) in properties {
                 if let Some(sub_value) = value.get(name) {
-                    validate_json_schema(sub_value, sub_schema, &format!("{path}.{name}"))?;
+                    validate_json_schema_inner(
+                        sub_value,
+                        sub_schema,
+                        &format!("{path}.{name}"),
+                        root,
+                        &[],
+                    )?;
                 }
             }
             declared = Some(properties);
@@ -1711,10 +1859,12 @@ pub fn validate_json_schema(
                 serde_json::Value::Object(_) => {
                     for (name, sub_value) in object {
                         if declared.is_none_or(|props| !props.contains_key(name)) {
-                            validate_json_schema(
+                            validate_json_schema_inner(
                                 sub_value,
                                 additional,
                                 &format!("{path}.{name}"),
+                                root,
+                                &[],
                             )?;
                         }
                     }
@@ -1905,6 +2055,77 @@ mod tests {
             .unwrap();
         let err = client.detokenize("ns", "k", &expired, b"ctx").await.unwrap_err();
         assert!(err.to_string().contains("expired"), "got: {err}");
+    }
+
+    #[test]
+    fn json_schema_combinators_and_local_refs() {
+        let ok = |v: serde_json::Value, s: serde_json::Value| {
+            validate_json_schema(&v, &s, "$").is_ok()
+        };
+        // allOf / anyOf / oneOf / not
+        assert!(ok(
+            serde_json::json!(5),
+            serde_json::json!({"allOf": [{"type": "integer"}, {"minimum": 1}]})
+        ));
+        assert!(!ok(
+            serde_json::json!(0),
+            serde_json::json!({"allOf": [{"type": "integer"}, {"minimum": 1}]})
+        ));
+        assert!(ok(
+            serde_json::json!("x"),
+            serde_json::json!({"anyOf": [{"type": "integer"}, {"type": "string"}]})
+        ));
+        assert!(!ok(
+            serde_json::json!(true),
+            serde_json::json!({"anyOf": [{"type": "integer"}, {"type": "string"}]})
+        ));
+        let one = serde_json::json!({"oneOf": [{"type": "integer"}, {"type": "number", "minimum": 1}]});
+        assert!(ok(serde_json::json!(0), one.clone())); // integer only
+        assert!(!ok(serde_json::json!(5), one.clone())); // both match
+        assert!(!ok(serde_json::json!("s"), one)); // neither matches
+        assert!(ok(
+            serde_json::json!("x"),
+            serde_json::json!({"not": {"type": "integer"}})
+        ));
+        assert!(!ok(
+            serde_json::json!(3),
+            serde_json::json!({"not": {"type": "integer"}})
+        ));
+        // $ref into definitions, plus sibling keywords still apply.
+        let schema = serde_json::json!({
+            "definitions": {"positive": {"type": "integer", "minimum": 1}},
+            "type": "object",
+            "properties": {"count": {"$ref": "#/definitions/positive"}}
+        });
+        assert!(ok(serde_json::json!({"count": 2}), schema.clone()));
+        assert!(!ok(serde_json::json!({"count": 0}), schema));
+        // Recursive $ref "#" descends through properties.
+        let tree = serde_json::json!({
+            "type": "object",
+            "properties": {"child": {"$ref": "#"}}
+        });
+        assert!(ok(
+            serde_json::json!({"child": {"child": {}}}),
+            tree.clone()
+        ));
+        assert!(!ok(serde_json::json!({"child": 1}), tree));
+        // Fail closed: external/missing/cyclic refs and malformed forms.
+        for bad in [
+            serde_json::json!({"$ref": "https://example.com/s.json"}),
+            serde_json::json!({"$ref": "other.json#/x"}),
+            serde_json::json!({"$ref": "#/definitions/missing"}),
+            serde_json::json!({"$ref": "#"}),
+            serde_json::json!({"$ref": 3}),
+            serde_json::json!({"allOf": []}),
+            serde_json::json!({"anyOf": {"type": "string"}}),
+            serde_json::json!({"oneOf": [{"type": "string"}, 3]}),
+            serde_json::json!({"not": "integer"}),
+        ] {
+            assert!(
+                validate_json_schema(&serde_json::json!("x"), &bad, "$").is_err(),
+                "must reject: {bad}"
+            );
+        }
     }
 
     #[test]

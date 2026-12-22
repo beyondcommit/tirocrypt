@@ -473,6 +473,133 @@ func TestJSONSchemaSubsetV2Keywords(t *testing.T) {
 	}
 }
 
+func TestJSONSchemaCombinatorsAndRefs(t *testing.T) {
+	// allOf: pass and fail.
+	allOf := map[string]any{"allOf": []any{
+		map[string]any{"type": "string", "minLength": 2},
+		map[string]any{"maxLength": 4},
+	}}
+	if err := ValidateJSONSchema("abc", allOf, "$"); err != nil {
+		t.Fatalf("allOf pass: %v", err)
+	}
+	for _, v := range []any{"a", "abcde", 42} {
+		if err := ValidateJSONSchema(v, allOf, "$"); err == nil {
+			t.Fatalf("allOf value %v must fail", v)
+		}
+	}
+	// anyOf: pass and fail.
+	anyOf := map[string]any{"anyOf": []any{
+		map[string]any{"type": "string"},
+		map[string]any{"type": "integer"},
+	}}
+	for _, v := range []any{"x", 42} {
+		if err := ValidateJSONSchema(v, anyOf, "$"); err != nil {
+			t.Fatalf("anyOf pass %v: %v", v, err)
+		}
+	}
+	if err := ValidateJSONSchema(true, anyOf, "$"); err == nil {
+		t.Fatal("anyOf value true must fail")
+	}
+	// oneOf: exactly one; fail on 0 and on 2 matches.
+	oneOf := map[string]any{"oneOf": []any{
+		map[string]any{"type": "number", "minimum": 0},
+		map[string]any{"type": "number", "maximum": 10},
+	}}
+	if err := ValidateJSONSchema(15, oneOf, "$"); err != nil {
+		t.Fatalf("oneOf exactly-one pass: %v", err)
+	}
+	if err := ValidateJSONSchema(-5, oneOf, "$"); err != nil {
+		t.Fatalf("oneOf exactly-one (second branch) pass: %v", err)
+	}
+	if err := ValidateJSONSchema(5, oneOf, "$"); err == nil {
+		t.Fatal("oneOf value 5 matches 2 branches and must fail")
+	}
+	if err := ValidateJSONSchema("x", oneOf, "$"); err == nil {
+		t.Fatal("oneOf value \"x\" matches 0 branches and must fail")
+	}
+	// not: pass and fail.
+	notSchema := map[string]any{"not": map[string]any{"type": "string"}}
+	if err := ValidateJSONSchema(42, notSchema, "$"); err != nil {
+		t.Fatalf("not pass: %v", err)
+	}
+	if err := ValidateJSONSchema("x", notSchema, "$"); err == nil {
+		t.Fatal("not value \"x\" must fail")
+	}
+	// $ref to a definitions target: pass and fail.
+	refSchema := map[string]any{
+		"definitions": map[string]any{
+			"positive": map[string]any{"type": "integer", "minimum": 1},
+		},
+		"type": "object",
+		"properties": map[string]any{
+			"count": map[string]any{"$ref": "#/definitions/positive"},
+		},
+	}
+	if err := ValidateJSONSchema(map[string]any{"count": 5}, refSchema, "$"); err != nil {
+		t.Fatalf("$ref pass: %v", err)
+	}
+	for _, bad := range []map[string]any{{"count": 0}, {"count": "x"}} {
+		if err := ValidateJSONSchema(bad, refSchema, "$"); err == nil {
+			t.Fatalf("$ref value %v must fail", bad)
+		}
+	}
+	// Recursive $ref "#" through a nested property (tree node).
+	treeSchema := map[string]any{
+		"type":     "object",
+		"required": []any{"value"},
+		"properties": map[string]any{
+			"value": map[string]any{"type": "string"},
+			"left":  map[string]any{"$ref": "#"},
+			"right": map[string]any{"$ref": "#"},
+		},
+	}
+	tree := map[string]any{
+		"value": "root",
+		"left":  map[string]any{"value": "l", "left": map[string]any{"value": "ll"}},
+		"right": map[string]any{"value": "r"},
+	}
+	if err := ValidateJSONSchema(tree, treeSchema, "$"); err != nil {
+		t.Fatalf("recursive $ref pass: %v", err)
+	}
+	badTree := map[string]any{"value": "root", "left": map[string]any{"value": 42}}
+	if err := ValidateJSONSchema(badTree, treeSchema, "$"); err == nil {
+		t.Fatal("recursive $ref nested bad value must fail")
+	}
+	// External and otherwise non-local $refs are rejected.
+	for _, badRef := range []any{"https://example.com/schema.json", "other.json#/x", "definitions/positive", 42} {
+		schema := map[string]any{"$ref": badRef}
+		if err := ValidateJSONSchema(42, schema, "$"); err == nil {
+			t.Fatalf("non-local $ref %v must fail", badRef)
+		}
+	}
+	// Missing pointer target is rejected.
+	missing := map[string]any{
+		"definitions": map[string]any{"present": map[string]any{"type": "string"}},
+		"$ref":        "#/definitions/missing",
+	}
+	if err := ValidateJSONSchema("x", missing, "$"); err == nil {
+		t.Fatal("missing $ref pointer must fail")
+	}
+	// Self-cycle as the whole root schema must error, not hang.
+	if err := ValidateJSONSchema(42, map[string]any{"$ref": "#"}, "$"); err == nil {
+		t.Fatal("self-referential $ref cycle must fail")
+	}
+	// Malformed allOf forms are rejected regardless of value.
+	for _, badSchema := range []map[string]any{
+		{"allOf": []any{}},
+		{"allOf": "nope"},
+		{"allOf": []any{map[string]any{"type": "string"}, "nope"}},
+		{"anyOf": []any{}},
+		{"oneOf": []any{42}},
+		{"not": "nope"},
+		{"not": []any{map[string]any{"type": "string"}}},
+	} {
+		if err := ValidateJSONSchema(42, badSchema, "$"); err == nil {
+			t.Fatalf("malformed schema must fail closed: %v", badSchema)
+		}
+	}
+}
+
 func TestTokenizeDetokenizeRoundTrip(t *testing.T) {
 	if got, err := envelopeToToken("tcsdk:v1:1:dGVzdA:c2VhbGVk"); err != nil || got != "tctok:v1:1:dGVzdA:c2VhbGVk" {
 		t.Fatalf("conversion: %q %v", got, err)
