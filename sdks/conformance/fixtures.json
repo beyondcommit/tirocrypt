@@ -117,5 +117,14 @@
     "tcsdk:v1:1:dGVzdA:c2VhbGVk",
     "tctok:v1:x:dGVzdA:c2VhbGVk",
     "tctok:v1:1::c2VhbGVk"
-  ]
+  ],
+  "protection_events": {
+    "kinds": ["phone", "ssn", "email", "credit_card", "email"],
+    "expected": [
+      { "kind": "email", "action": "pseudonymize", "count": 2 },
+      { "kind": "credit_card", "action": "redact", "count": 1 },
+      { "kind": "ssn", "action": "redact", "count": 1 },
+      { "kind": "phone", "action": "mask", "count": 1 }
+    ]
+  }
 }

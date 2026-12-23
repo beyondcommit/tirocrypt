@@ -861,6 +861,13 @@ class ProtectionEvaluation:
     recall: float
 
 
+@dataclass(frozen=True)
+class ProtectionEvent:
+    kind: str
+    action: str
+    count: int
+
+
 def evaluate_protection(cases, policy=None, pseudonym_key=None,
                         context="") -> ProtectionEvaluation:
     """AI-007 missed-entity evaluation on caller-labeled synthetic
@@ -892,6 +899,27 @@ def evaluate_protection(cases, policy=None, pseudonym_key=None,
         left_exposed=left_exposed,
         recall=1.0 if expected == 0 else (expected - missed) / expected,
     )
+
+
+def protection_events(kinds, policy=None) -> list[ProtectionEvent]:
+    """AI-007 redacted event summary: one entry per kind present in
+    ``kinds``, in canonical kind order, with the policy's action for
+    that kind and the count. Counts only — an event never carries a
+    value, span, path, or text, so summaries are safe to log and
+    export where the protected content itself is not. Callers pass
+    the kinds of their ``protect_text`` or ``protect_json_dataset``
+    findings; nothing about the findings beyond kind is read, so no
+    value can leak into the summary. This tracks what the policy
+    did; it does not evaluate detection quality (see
+    ``evaluate_protection``)."""
+    policy = policy or PromptPolicy()
+    kinds = list(kinds)
+    events: list[ProtectionEvent] = []
+    for kind in _ALL_PII_KINDS:
+        count = sum(1 for k in kinds if k == kind)
+        if count:
+            events.append(ProtectionEvent(kind, policy.action_for(kind), count))
+    return events
 
 
 _PROTECTED_PREFIXES = (

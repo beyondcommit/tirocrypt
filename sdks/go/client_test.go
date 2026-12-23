@@ -500,6 +500,40 @@ func TestEvaluateProtection(t *testing.T) {
 	}
 }
 
+func TestProtectionEventsSummarizeCountsOnly(t *testing.T) {
+	policy := DefaultPromptPolicy()
+	kinds := []PiiKind{PiiEmail, PiiCreditCard, PiiEmail, PiiPhone}
+	events := ProtectionEvents(kinds, policy)
+	// Canonical kind order, one entry per present kind, counts only:
+	// no values, spans, or paths are carried.
+	want := []ProtectionEvent{
+		{Kind: PiiEmail, Action: PromptPseudonymize, Count: 2},
+		{Kind: PiiCreditCard, Action: PromptRedact, Count: 1},
+		{Kind: PiiPhone, Action: PromptMask, Count: 1},
+	}
+	if len(events) != len(want) {
+		t.Fatalf("ProtectionEvents: got %+v want %+v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("event %d: got %+v want %+v", i, events[i], want[i])
+		}
+	}
+	// Kinds absent from the input produce no entry; empty input is empty.
+	if got := ProtectionEvents(nil, policy); len(got) != 0 {
+		t.Fatalf("empty input must return empty: %+v", got)
+	}
+	if got := ProtectionEvents([]PiiKind{}, policy); len(got) != 0 {
+		t.Fatalf("empty input must return empty: %+v", got)
+	}
+	// A Leave policy still reports the kind, with the leave action.
+	leaveAll := PromptPolicy{Email: PromptLeave, CreditCard: PromptLeave, SSN: PromptLeave, Phone: PromptLeave}
+	leave := ProtectionEvents([]PiiKind{PiiSSN}, leaveAll)
+	if len(leave) != 1 || leave[0] != (ProtectionEvent{Kind: PiiSSN, Action: PromptLeave, Count: 1}) {
+		t.Fatalf("leave: %+v", leave)
+	}
+}
+
 func TestProtectJSONDatasetTrainingRecords(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {
@@ -1251,6 +1285,15 @@ func TestConformanceFixtures(t *testing.T) {
 		KeyVersion uint32 `json:"key_version"`
 		Expiring   bool   `json:"expiring"`
 	}
+	type protectionEvent struct {
+		Kind   string `json:"kind"`
+		Action string `json:"action"`
+		Count  int    `json:"count"`
+	}
+	type protectionEventsCase struct {
+		Kinds    []string          `json:"kinds"`
+		Expected []protectionEvent `json:"expected"`
+	}
 	type localEnvelopeCase struct {
 		DEKHex    string `json:"dek_hex"`
 		Namespace string `json:"namespace"`
@@ -1268,13 +1311,14 @@ func TestConformanceFixtures(t *testing.T) {
 			Seed     uint64            `json:"seed"`
 			Expected map[string]string `json:"expected"`
 		} `json:"synthetic_record"`
-		ScanText          []scanCase        `json:"scan_text"`
-		ScanKinds         []scanKindsCase   `json:"scan_kinds"`
-		ClassifyFieldName []classifyCase    `json:"classify_field_name"`
-		ValidateSchema    []schemaCase      `json:"validate_schema"`
-		ParseToken        []tokenCase       `json:"parse_token"`
-		ParseTokenInvalid []string          `json:"parse_token_invalid"`
-		LocalEnvelope     localEnvelopeCase `json:"local_envelope"`
+		ScanText          []scanCase           `json:"scan_text"`
+		ScanKinds         []scanKindsCase      `json:"scan_kinds"`
+		ClassifyFieldName []classifyCase       `json:"classify_field_name"`
+		ValidateSchema    []schemaCase         `json:"validate_schema"`
+		ParseToken        []tokenCase          `json:"parse_token"`
+		ParseTokenInvalid []string             `json:"parse_token_invalid"`
+		LocalEnvelope     localEnvelopeCase    `json:"local_envelope"`
+		ProtectionEvents  protectionEventsCase `json:"protection_events"`
 	}
 
 	// Resolve fixtures relative to this source file (sdks/go/) so the
@@ -1457,6 +1501,23 @@ func TestConformanceFixtures(t *testing.T) {
 		for _, token := range fixtures.ParseTokenInvalid {
 			if _, err := ParseToken(token); err == nil {
 				t.Errorf("ParseToken(%q): got no error, want error", token)
+			}
+		}
+	})
+
+	t.Run("protection_events", func(t *testing.T) {
+		c := fixtures.ProtectionEvents
+		kinds := make([]PiiKind, len(c.Kinds))
+		for i, k := range c.Kinds {
+			kinds[i] = PiiKind(k)
+		}
+		got := ProtectionEvents(kinds, DefaultPromptPolicy())
+		if len(got) != len(c.Expected) {
+			t.Fatalf("ProtectionEvents(%v): got %+v, want %+v", c.Kinds, got, c.Expected)
+		}
+		for i, want := range c.Expected {
+			if string(got[i].Kind) != want.Kind || string(got[i].Action) != want.Action || got[i].Count != want.Count {
+				t.Errorf("event %d: got %+v, want %+v", i, got[i], want)
 			}
 		}
 	})

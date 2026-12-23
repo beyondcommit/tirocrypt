@@ -5,10 +5,10 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    blind_index, evaluate_scan, posture_json, protect_text, pseudonymize, remediation_plan,
-    scan_json, scan_json_kinds, scan_text, scan_text_kinds, validate_json_schema, Client,
-    ClientConfig, PiiKind, PromptAction, PromptPolicy, ScanCase, SyntheticData,
-    TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
+    blind_index, evaluate_scan, posture_json, protect_text, protection_events, pseudonymize,
+    remediation_plan, scan_json, scan_json_kinds, scan_text, scan_text_kinds,
+    validate_json_schema, Client, ClientConfig, PiiKind, PromptAction, PromptPolicy, ScanCase,
+    SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -302,6 +302,55 @@ fn protect_text_applies_prompt_policy() {
     let clean = protect_text("nothing sensitive", &PromptPolicy::default(), None, "c").unwrap();
     assert_eq!(clean.text, "nothing sensitive");
     assert!(clean.findings.is_empty());
+}
+
+#[test]
+fn protection_events_summarize_counts_only() {
+    let policy = PromptPolicy::default();
+    let kinds = [
+        PiiKind::Email,
+        PiiKind::CreditCard,
+        PiiKind::Email,
+        PiiKind::Phone,
+    ];
+    let events = protection_events(&kinds, &policy);
+    // Canonical kind order, one entry per present kind, counts only:
+    // no values, spans, or paths are carried.
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].kind, PiiKind::Email);
+    assert_eq!(events[0].action, PromptAction::Pseudonymize);
+    assert_eq!(events[0].count, 2);
+    assert_eq!(events[1].kind, PiiKind::CreditCard);
+    assert_eq!(events[1].action, PromptAction::Redact);
+    assert_eq!(events[1].count, 1);
+    assert_eq!(events[2].kind, PiiKind::Phone);
+    assert_eq!(events[2].action, PromptAction::Mask);
+    assert_eq!(events[2].count, 1);
+    // Canonical kind order holds for scrambled input, and the
+    // default ssn action (redact) is reported.
+    let scrambled = protection_events(
+        &[PiiKind::Phone, PiiKind::Ssn, PiiKind::Email],
+        &policy,
+    );
+    assert_eq!(
+        scrambled.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        [PiiKind::Email, PiiKind::Ssn, PiiKind::Phone]
+    );
+    assert_eq!(scrambled[1].action, PromptAction::Redact);
+    // Kinds absent from the input produce no entry; empty input is empty.
+    assert!(protection_events(&[], &policy).is_empty());
+    // A Leave policy still reports the kind, with the leave action.
+    let leave = protection_events(
+        &[PiiKind::Ssn],
+        &PromptPolicy {
+            email: PromptAction::Leave,
+            credit_card: PromptAction::Leave,
+            ssn: PromptAction::Leave,
+            phone: PromptAction::Leave,
+        },
+    );
+    assert_eq!(leave.len(), 1);
+    assert_eq!(leave[0].action, PromptAction::Leave);
 }
 
 #[test]

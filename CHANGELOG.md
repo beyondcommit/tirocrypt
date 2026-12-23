@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added redacted event tracking to all SDKs (AI-007, partial): `protection_events` summarizes finding kinds into count-only events (kind, policy action, count) in canonical kind order, asserted by a shared conformance vector. Events never carry values, spans, paths, or text, so they are safe to log where the protected content is not.
+
 - Marked TRN-005 complete: the deterministic synthetic-data generator with reserved example ranges and the production-environment guard ship in all four SDKs with a shared conformance record vector; there is no server-side synthetic-data surface, so the SDK guard is the enforcement point.
 
 - Marked SEARCH-001 complete: the scoped HMAC blind-index research helper and its documented leakage ship in all four SDKs with a shared conformance vector; server-side deployment remains SEARCH-002.

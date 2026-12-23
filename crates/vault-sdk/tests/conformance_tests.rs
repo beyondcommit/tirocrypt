@@ -2,8 +2,9 @@
 //! in `sdks/conformance/fixtures.json` through the public Rust SDK
 //! API. The Go, TypeScript, and Python suites assert the same file.
 use vault_sdk::{
-    blind_index, classify_field_name, mask_last, parse_token, pseudonymize, scan_json_kinds,
-    scan_text, scan_text_kinds, validate_json_schema, PiiKind, SyntheticData,
+    blind_index, classify_field_name, mask_last, parse_token, protection_events, pseudonymize,
+    scan_json_kinds, scan_text, scan_text_kinds, validate_json_schema, PiiKind, PromptPolicy,
+    SyntheticData,
 };
 
 fn load_fixtures() -> serde_json::Value {
@@ -136,4 +137,24 @@ fn conformance_fixtures() {
     for bad in fixtures["parse_token_invalid"].as_array().unwrap() {
         assert!(parse_token(bad.as_str().unwrap()).is_err(), "token: {bad}");
     }
+
+    let event_case = &fixtures["protection_events"];
+    let kinds: Vec<PiiKind> = event_case["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| kind_from_str(k.as_str().unwrap()))
+        .collect();
+    let events = protection_events(&kinds, &PromptPolicy::default());
+    let got: Vec<serde_json::Value> = events
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "kind": e.kind.as_str(),
+                "action": e.action.as_str(),
+                "count": e.count,
+            })
+        })
+        .collect();
+    assert_eq!(got, event_case["expected"].as_array().unwrap().clone());
 }

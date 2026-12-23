@@ -1167,6 +1167,35 @@ export async function evaluateProtection(
   };
 }
 
+/** One redacted protection event (AI-007): how many findings of one
+ * kind a policy action was applied to. Counts only — an event never
+ * carries a value, span, path, or text, so event summaries are safe
+ * to log and export where the protected content itself is not. */
+export interface ProtectionEvent {
+  kind: PiiKind;
+  action: PromptAction;
+  count: number;
+}
+
+/** Summarize findings as redacted protection events (AI-007 event
+ * tracking): one entry per kind present in `kinds`, in canonical
+ * kind order, with the policy's action for that kind and the count.
+ * Callers pass the kinds of their `protectText` or
+ * `protectJsonDataset` findings; nothing about the findings beyond
+ * kind is read, so no value can leak into the summary. This tracks
+ * what the policy did; it does not evaluate detection quality (see
+ * `evaluateProtection`). */
+export function protectionEvents(kinds: PiiKind[], policy: PromptPolicy): ProtectionEvent[] {
+  const events: ProtectionEvent[] = [];
+  for (const kind of ALL_PII_KINDS) {
+    const count = kinds.filter((k) => k === kind).length;
+    if (count > 0) {
+      events.push({ kind, action: promptActionFor(policy, kind), count });
+    }
+  }
+  return events;
+}
+
 export interface ProtectedJsonDataset {
   document: unknown;
   findings: PiiFieldFinding[];

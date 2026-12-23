@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_json_kinds, scan_text, scan_text_kinds, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ProtectionEvent, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, protection_events, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_json_kinds, scan_text, scan_text_kinds, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -417,6 +417,35 @@ class EnvelopeTests(unittest.TestCase):
         empty = evaluate_protection([], pseudonym_key=key, context="eval")
         self.assertEqual((empty.cases, empty.expected, empty.recall), (0, 0, 1.0))
 
+    def test_protection_events_summarize_counts_only(self):
+        policy = PromptPolicy()
+        kinds = [PiiKind.EMAIL, PiiKind.CREDIT_CARD, PiiKind.EMAIL, PiiKind.PHONE]
+        events = protection_events(kinds, policy)
+        # Canonical kind order, one entry per present kind, counts only:
+        # no values, spans, or paths are carried.
+        self.assertEqual(events, [
+            ProtectionEvent(PiiKind.EMAIL, PromptAction.PSEUDONYMIZE, 2),
+            ProtectionEvent(PiiKind.CREDIT_CARD, PromptAction.REDACT, 1),
+            ProtectionEvent(PiiKind.PHONE, PromptAction.MASK, 1),
+        ])
+        self.assertEqual(events[0].kind, PiiKind.EMAIL)
+        self.assertEqual(events[0].action, PromptAction.PSEUDONYMIZE)
+        self.assertEqual(events[0].count, 2)
+        self.assertEqual(events[1].kind, PiiKind.CREDIT_CARD)
+        self.assertEqual(events[1].action, PromptAction.REDACT)
+        self.assertEqual(events[1].count, 1)
+        self.assertEqual(events[2].kind, PiiKind.PHONE)
+        self.assertEqual(events[2].action, PromptAction.MASK)
+        self.assertEqual(events[2].count, 1)
+        # Kinds absent from the input produce no entry; empty input is empty.
+        self.assertEqual(protection_events([], policy), [])
+        # A Leave policy still reports the kind, with the leave action.
+        leave_all = PromptPolicy(email=PromptAction.LEAVE, credit_card=PromptAction.LEAVE,
+                                 ssn=PromptAction.LEAVE, phone=PromptAction.LEAVE)
+        leave = protection_events([PiiKind.SSN], leave_all)
+        self.assertEqual(leave, [ProtectionEvent(PiiKind.SSN, PromptAction.LEAVE, 1)])
+        self.assertEqual(leave[0].action, PromptAction.LEAVE)
+
     def test_blind_index_shared_vector_and_scoping(self):
         key = bytes([3]) * 32
         index = blind_index(key, "tenant-a:customer.email", "a@example.com")
@@ -783,6 +812,17 @@ class ConformanceTests(unittest.TestCase):
             with self.subTest(token=token):
                 with self.assertRaises(ValueError):
                     parse_token(token)
+
+    def test_conformance_protection_events(self):
+        section = self.fixtures["protection_events"]
+        events = protection_events(section["kinds"], PromptPolicy())
+        got = [
+            {"kind": self._kind_name(event.kind),
+             "action": self._kind_name(event.action),
+             "count": event.count}
+            for event in events
+        ]
+        self.assertEqual(got, section["expected"])
 
     def test_conformance_local_envelope(self):
         section = self.fixtures["local_envelope"]

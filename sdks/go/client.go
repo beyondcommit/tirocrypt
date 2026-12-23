@@ -1662,6 +1662,46 @@ func EvaluateProtection(cases []ScanCase, policy PromptPolicy, pseudonymKey []by
 	return evaluation, nil
 }
 
+// ProtectionEvent is one redacted protection event (AI-007): how many
+// findings of one kind a policy action was applied to. Counts only —
+// an event never carries a value, span, path, or text, so event
+// summaries are safe to log and export where the protected content
+// itself is not.
+type ProtectionEvent struct {
+	Kind   PiiKind
+	Action PromptAction
+	Count  int
+}
+
+// ProtectionEvents summarizes findings as redacted protection events
+// (AI-007 event tracking): one entry per kind present in kinds, in
+// canonical kind order, with the policy's action for that kind and
+// the count. Callers pass the kinds of their ProtectText or
+// ProtectJSONDataset findings; nothing about the findings beyond kind
+// is read, so no value can leak into the summary. This tracks what
+// the policy did; it does not evaluate detection quality (see
+// EvaluateProtection).
+func ProtectionEvents(kinds []PiiKind, policy PromptPolicy) []ProtectionEvent {
+	var events []ProtectionEvent
+	for _, kind := range allPiiKinds {
+		count := 0
+		for _, k := range kinds {
+			if k == kind {
+				count++
+			}
+		}
+		if count == 0 {
+			continue
+		}
+		events = append(events, ProtectionEvent{
+			Kind:   kind,
+			Action: policy.actionFor(kind),
+			Count:  count,
+		})
+	}
+	return events
+}
+
 // ProtectedDataset is the result of ProtectJSONDataset: the transformed
 // document plus every finding, whose paths and spans mirror ScanJSON.
 type ProtectedDataset struct {

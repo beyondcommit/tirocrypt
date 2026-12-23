@@ -673,6 +673,43 @@ pub fn evaluate_protection(
     })
 }
 
+/// One redacted protection event (AI-007): how many findings of one
+/// kind a policy action was applied to. Counts only — an event never
+/// carries a value, span, path, or text, so event summaries are safe
+/// to log and export where the protected content itself is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectionEvent {
+    pub kind: PiiKind,
+    pub action: PromptAction,
+    pub count: usize,
+}
+
+/// Summarize findings as redacted protection events (AI-007 event
+/// tracking): one entry per kind present in `kinds`, in canonical
+/// kind order, with the policy's action for that kind and the count.
+/// Callers pass the kinds of their `protect_text` or
+/// `protect_json_dataset` findings; nothing about the findings
+/// beyond kind is read, so no value can leak into the summary. This
+/// tracks what the policy did; it does not evaluate detection
+/// quality (see `evaluate_protection`).
+pub fn protection_events(kinds: &[PiiKind], policy: &PromptPolicy) -> Vec<ProtectionEvent> {
+    ALL_PII_KINDS
+        .iter()
+        .filter_map(|kind| {
+            let count = kinds.iter().filter(|k| *k == kind).count();
+            if count == 0 {
+                None
+            } else {
+                Some(ProtectionEvent {
+                    kind: *kind,
+                    action: policy.action_for(*kind),
+                    count,
+                })
+            }
+        })
+        .collect()
+}
+
 /// A human reviewer's decision on one scan finding (DISC-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewDecision {
@@ -970,6 +1007,17 @@ pub enum PromptAction {
     /// Replace with a scoped `tcpseudo:v1:` pseudonym. Requires a
     /// pseudonym key at protect time.
     Pseudonymize,
+}
+
+impl PromptAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PromptAction::Leave => "leave",
+            PromptAction::Redact => "redact",
+            PromptAction::Mask => "mask",
+            PromptAction::Pseudonymize => "pseudonymize",
+        }
+    }
 }
 
 /// Per-kind prompt protection policy. The default pseudonymizes
