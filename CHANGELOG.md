@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Documented the security advisory publishing process in `SECURITY.md` (OPS-005, partial): private GHSA drafting, CVSS/CVE assessment, fix verification against CI gates, signed patch release followed by advisory publication, and embargo discipline. The independent assessment half of OPS-005 remains open.
+
 - Completed KEY-009 (BYOK): new REST operations `POST /v1/namespaces/{ns}/keys/import-token` (single-use five-minute import token with an ephemeral wrap key, audited as `key.import_token`) and `POST /v1/namespaces/{ns}/keys/import` (consumes the token at the first unwrap attempt, re-wraps the DEK under the namespace KEK, audits `key.import`), plus `tirocrypt-cli key import --dek-file` which wraps the DEK locally and never prints key material. FF1 material cannot be imported; tokens live only in memory and are dropped on seal. OpenAPI now covers 58 operations.
 
 - Completed AI-004: `protect_tool_calls` now ships in all four SDKs, applying the dataset protection pipeline to tool-call payloads (structured inputs, JSON-encoded argument strings, and plain-text outputs). Stringified arguments are protected as text, so they stay valid JSON and bytes outside replaced spans — including numeric literals — are preserved exactly; a shared conformance vector pins the behavior. (An earlier structural re-serialization design was dropped after review showed it normalized or corrupted numeric literals differently across SDKs.)

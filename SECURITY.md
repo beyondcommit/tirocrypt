@@ -49,3 +49,36 @@ Out of scope:
 Please allow maintainers a reasonable window to investigate and release a fix before
 publicly disclosing vulnerability details. We credit reporters in release notes unless
 anonymity is requested.
+
+## Publishing Security Advisories (maintainers)
+
+When a report is confirmed, maintainers publish a GitHub Security Advisory
+(GHSA) so downstream users can find affected and fixed versions in one place:
+
+1. **Draft privately.** Open a draft advisory from the private report; keep
+   discussion in the private fork or advisory thread. Never discuss
+   unpatched details in public issues, commits, or release notes.
+2. **Assess.** Record affected versions (from the supported-versions table
+   above), the affected component, and a CVSS severity. Decide whether a
+   CVE is warranted — request one through the GHSA draft for anything
+   rated high or critical, or that affects the cryptographic core, auth,
+   or tenant isolation.
+3. **Fix and verify.** Land the fix on a private branch where possible,
+   with a regression test. The fix must pass the full CI gates (workspace
+   tests, clippy, dependency allowlist, OpenAPI check) before release.
+4. **Release, then publish.** Cut a signed patch release (see
+   `docs/releases.md` for signing and verification), then publish the
+   advisory in the same window, listing: affected versions, the fixed
+   version, severity, a description that lets operators assess exposure
+   without enabling exploitation, mitigations if any, and reporter
+   credit (unless anonymity was requested). Reference the advisory ID in
+   the release notes and in `CHANGELOG.md`.
+5. **Embargo discipline.** If a reporter or another maintainer requests
+   an embargo date, no public mention — including commit messages,
+   changelog entries, or version bumps that hint at the issue — lands
+   before that date. Release-blocking findings from independent
+   assessments follow this same path.
+
+An advisory is only published for a fixed version that users can
+actually deploy; if no fix can be shipped, publish the advisory with
+mitigations instead of waiting indefinitely.

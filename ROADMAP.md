@@ -198,7 +198,7 @@ flowchart TD
 - [x] OPS-003: Backup and restore drills, failure injection, KMS/policy outage tests, disaster recovery runbooks and data recovery verification.
 - [x] OPS-004: Reproducible latency, throughput, memory and concurrency benchmarks with defined hardware, configuration, payload and KMS scenarios; publish observations, not unverified targets.
 - [x] UI-001: Open-source administration console for keys, policies, identities, audit and job status. Plaintext reveal is a separately authorized and audited feature, not a generic admin entitlement.
-- [ ] OPS-005 (partial — signed releases, SBOM and provenance ship; independent application/crypto assessment is still open): Independent application and crypto assessment, remediation of release-blocking issues, security advisory process and signed release provenance.
+- [ ] OPS-005 (partial — signed releases, SBOM and provenance ship, and the security advisory process now ships in `SECURITY.md` (private GHSA drafting, CVSS/CVE assessment, fix-and-verify against CI gates, signed patch release then advisory publication with affected/fixed versions, and embargo discipline); an independent application/crypto assessment is still open and cannot be produced locally): Independent application and crypto assessment, remediation of release-blocking issues, security advisory process and signed release provenance.
 
 **Gate:** Independent review passed, key loss and rollback exercises verified, no payloads in observability, auth and tenant controls tested, deployment and recovery documentation available, release artifact/license/provenance evidence complete. G3 is required only for editions advertising FF1.
 
