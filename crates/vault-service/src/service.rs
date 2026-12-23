@@ -21,8 +21,8 @@ use vault_core::{
     UnsealProgress, VersionState,
 };
 use vault_crypto::{
-    derive_namespace_kek, derive_token_hash_key, encode_hex_32, hash_token, unwrap_dek, wrap_dek,
-    AuditKeypair, CipherRegistry, DEK_LEN,
+    derive_namespace_kek, derive_token_hash_key, encode_hex_32, hash_token, unwrap_dek,
+    unwrap_imported_dek, wrap_dek, AuditKeypair, CipherRegistry, DEK_LEN,
 };
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
@@ -172,6 +172,55 @@ pub struct CreateKeySpecRequest {
     pub name: String,
     pub algorithm: CipherAlgorithm,
     pub ff1_format: Option<String>,
+    pub allowed_ops: KeyUsageFlags,
+    pub require_aad: bool,
+    pub max_payload_bytes: u32,
+    pub rotation_policy: RotationPolicy,
+}
+
+/// State of one ephemeral BYOK import token (KEY-009). The wrap key
+/// is single-use: the token is removed at the first import attempt.
+struct ImportTokenState {
+    namespace_id: Uuid,
+    name: String,
+    wrap_key: Zeroizing<Vec<u8>>,
+    expires_at: OffsetDateTime,
+}
+
+/// Response issuing a BYOK import token: the ephemeral wrap key the
+/// client wraps its DEK under. Authenticated and TLS-protected in
+/// transit, like data-key plaintext responses. `Debug` is written
+/// by hand so the wrap key can never reach a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CreateImportTokenResponse {
+    pub token_id: Uuid,
+    /// Namespace the token is bound to; clients need it to build
+    /// the import wrap AAD.
+    pub namespace_id: Uuid,
+    pub wrapping_key: Vec<u8>,
+    pub expires_at: OffsetDateTime,
+}
+
+impl std::fmt::Debug for CreateImportTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateImportTokenResponse")
+            .field("token_id", &self.token_id)
+            .field("namespace_id", &self.namespace_id)
+            .field("wrapping_key", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Request to import a caller-supplied DEK (KEY-009), wrapped under
+/// the ephemeral key of the named import token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportKeyRequest {
+    pub namespace: String,
+    pub name: String,
+    pub algorithm: CipherAlgorithm,
+    pub token_id: Uuid,
+    pub wrapped_dek: Vec<u8>,
     pub allowed_ops: KeyUsageFlags,
     pub require_aad: bool,
     pub max_payload_bytes: u32,
@@ -729,6 +778,10 @@ pub struct VaultService {
     cache: Arc<KeyCache>,
     audit_chain: Arc<AuditChainCoordinator>,
     lifecycle_lock: Arc<Mutex<LifecycleState>>,
+    /// Ephemeral BYOK import tokens (KEY-009), by token ID. Each
+    /// holds a single-use wrap key bound to a namespace and key name;
+    /// tokens live only in memory and expire after five minutes.
+    import_tokens: Arc<Mutex<BTreeMap<Uuid, ImportTokenState>>>,
     manual_seal_count: Arc<AtomicU64>,
     auto_join_in_flight: Arc<AtomicBool>,
     auto_join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -776,6 +829,7 @@ impl VaultService {
                 rekey_or_migrate_in_flight: Arc::new(AtomicBool::new(false)),
                 epoch: 0,
             })),
+            import_tokens: Arc::new(Mutex::new(BTreeMap::new())),
             manual_seal_count: Arc::new(AtomicU64::new(0)),
             auto_join_in_flight: Arc::new(AtomicBool::new(false)),
             auto_join_handle: Arc::new(Mutex::new(None)),
@@ -1674,6 +1728,9 @@ impl VaultService {
                 tracing::error!(error = %err, "seal transition returned error during fail-safe seal");
             }
             self.cache.clear_and_zeroize();
+            // Outstanding BYOK import tokens do not survive a seal:
+            // their wrap keys are dropped (and zeroized) with it.
+            self.import_tokens.lock().await.clear();
             self.audit_chain.detach_keypair().await
         };
 
@@ -2325,25 +2382,64 @@ impl VaultService {
         let now = self.clock.now();
         let rotation_policy = self.validate_rotation_policy(&req.rotation_policy, now)?;
 
-        let spec_id = Uuid::now_v7();
-        let ns_kek = self.get_or_derive_ns_kek(&root_key, cache_epoch, ns.id)?;
         let mut raw_dek = Zeroizing::new([0u8; DEK_LEN]);
         OsRng.fill_bytes(raw_dek.as_mut());
         let dek = SecretBytes::from_slice(raw_dek.as_slice());
-        let (wrapped_dek, wrap_nonce) =
-            wrap_dek(&ns_kek, ns.id, spec_id, 1, req.algorithm, &dek)?;
+        self.store_new_key_spec(
+            ctx,
+            &ns,
+            &root_key,
+            cache_epoch,
+            &req.name,
+            req.algorithm,
+            algorithm_params,
+            req.allowed_ops,
+            ff1 || req.require_aad,
+            req.max_payload_bytes,
+            rotation_policy,
+            now,
+            &dek,
+            "key.create",
+        )
+        .await
+    }
+
+    /// Persist a new key spec with `dek` as version 1, wrapped under
+    /// the namespace KEK. Shared by server-generated creation and
+    /// BYOK import (KEY-009); `audit_action` distinguishes them.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_new_key_spec(
+        &self,
+        ctx: &RequestContext,
+        ns: &Namespace,
+        root_key: &SecretBytes,
+        cache_epoch: u64,
+        name: &str,
+        algorithm: CipherAlgorithm,
+        algorithm_params: vault_core::AlgorithmParams,
+        allowed_ops: KeyUsageFlags,
+        require_aad: bool,
+        max_payload_bytes: u32,
+        rotation_policy: RotationPolicy,
+        now: OffsetDateTime,
+        dek: &SecretBytes,
+        audit_action: &str,
+    ) -> Result<KeySpec, CoreError> {
+        let spec_id = Uuid::now_v7();
+        let ns_kek = self.get_or_derive_ns_kek(root_key, cache_epoch, ns.id)?;
+        let (wrapped_dek, wrap_nonce) = wrap_dek(&ns_kek, ns.id, spec_id, 1, algorithm, dek)?;
 
         let spec = KeySpec {
             id: spec_id,
             namespace_id: ns.id,
-            name: req.name,
-            algorithm: req.algorithm,
+            name: name.to_string(),
+            algorithm,
             algorithm_params,
-            allowed_ops: req.allowed_ops,
+            allowed_ops,
             current_version: 1,
             min_decryption_version: 1,
-            require_aad: ff1 || req.require_aad,
-            max_payload_bytes: req.max_payload_bytes,
+            require_aad,
+            max_payload_bytes,
             rotation_policy,
             state: KeyState::Active,
             created_at: now,
@@ -2362,13 +2458,129 @@ impl VaultService {
         self.audit_ok(
             ctx,
             Some(ns.id),
-            "key.create",
+            audit_action,
             Some(&spec.name),
             Some(1),
             None,
         )
         .await?;
         Ok(spec)
+    }
+
+    /// Issue a single-use BYOK import token (KEY-009) bound to this
+    /// namespace and key name. The returned wrap key is ephemeral;
+    /// the caller wraps its 32-byte DEK under it (see
+    /// `vault_crypto::wrap_imported_dek`) and calls
+    /// [`Self::import_key_spec`] within five minutes.
+    pub async fn create_import_token(
+        &self,
+        ctx: &RequestContext,
+        namespace: String,
+        name: String,
+    ) -> Result<CreateImportTokenResponse, CoreError> {
+        self.ensure_unsealed().await?;
+        let ns = self.resolve_namespace(&namespace).await?;
+        self.authorize_namespace(ctx, &ns, &name, Action::KeyCreate)
+            .await?;
+        validate_key_spec_name(&name)?;
+
+        let now = self.clock.now();
+        let expires_at = now + time::Duration::minutes(5);
+        let mut wrap_key = Zeroizing::new(vec![0u8; DEK_LEN]);
+        OsRng.fill_bytes(&mut wrap_key);
+        let token_id = Uuid::now_v7();
+        let wrapping_key = wrap_key.to_vec();
+        // Issuing wrap key material is audited like other sensitive
+        // key operations; the key itself is never recorded.
+        self.audit_ok(ctx, Some(ns.id), "key.import_token", Some(&name), None, None)
+            .await?;
+        let mut tokens = self.import_tokens.lock().await;
+        tokens.retain(|_, state| state.expires_at > now);
+        tokens.insert(
+            token_id,
+            ImportTokenState {
+                namespace_id: ns.id,
+                name,
+                wrap_key,
+                expires_at,
+            },
+        );
+        Ok(CreateImportTokenResponse {
+            token_id,
+            namespace_id: ns.id,
+            wrapping_key,
+            expires_at,
+        })
+    }
+
+    /// Import a caller-supplied DEK as version 1 of a new key spec
+    /// (KEY-009). The import token is consumed by the first attempt,
+    /// successful or not, which is what makes the fixed import nonce
+    /// safe. FF1 keys cannot be imported: their key material is
+    /// derived, not a raw DEK. Raw keys are never accepted by the
+    /// normal encrypt/decrypt paths; this is the only entry point
+    /// for caller-supplied key material.
+    pub async fn import_key_spec(
+        &self,
+        ctx: &RequestContext,
+        req: ImportKeyRequest,
+    ) -> Result<KeySpec, CoreError> {
+        let (root_key, cache_epoch) = self.ensure_unsealed().await?;
+        let ns = self.resolve_namespace(&req.namespace).await?;
+        self.authorize_namespace(ctx, &ns, &req.name, Action::KeyCreate)
+            .await?;
+
+        validate_key_spec_name(&req.name)?;
+        if KeyUsageFlags::from_bits(req.allowed_ops.bits()).is_none() {
+            return Err(CoreError::InvalidInput("invalid allowed_ops flags".into()));
+        }
+        self.validate_max_payload_bytes(req.max_payload_bytes)?;
+        let _ = self.ciphers.get(req.algorithm)?;
+        if req.algorithm == CipherAlgorithm::FpeFf1 {
+            return Err(CoreError::InvalidInput(
+                "FF1 key material cannot be imported".into(),
+            ));
+        }
+
+        let now = self.clock.now();
+        // Consume the token before the sole unwrap attempt, so a
+        // failed unwrap (or a later validation failure) cannot be
+        // retried under the same wrap key.
+        let state = self
+            .import_tokens
+            .lock()
+            .await
+            .remove(&req.token_id)
+            .ok_or_else(|| {
+                CoreError::InvalidInput("import token not found or already used".into())
+            })?;
+        if state.namespace_id != ns.id || state.name != req.name {
+            return Err(CoreError::InvalidInput(
+                "import token was issued for a different namespace or key name".into(),
+            ));
+        }
+        if state.expires_at <= now {
+            return Err(CoreError::InvalidInput("import token has expired".into()));
+        }
+        let dek = unwrap_imported_dek(&state.wrap_key, ns.id, req.token_id, &req.wrapped_dek)?;
+        let rotation_policy = self.validate_rotation_policy(&req.rotation_policy, now)?;
+        self.store_new_key_spec(
+            ctx,
+            &ns,
+            &root_key,
+            cache_epoch,
+            &req.name,
+            req.algorithm,
+            vault_core::AlgorithmParams::None,
+            req.allowed_ops,
+            req.require_aad,
+            req.max_payload_bytes,
+            rotation_policy,
+            now,
+            &dek,
+            "key.import",
+        )
+        .await
     }
 
     /// Reads metadata for a single key spec.

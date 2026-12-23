@@ -472,6 +472,64 @@ paths:
           type: integer
           minimum: 0
           maximum: 18446744073709551615
+  /v1/namespaces/{ns}/keys/import-token:
+    post:
+      operationId: create_import_token
+      summary: Issue a single-use BYOK import token with an ephemeral wrap key
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportTokenResponse'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateImportTokenBody'
+  /v1/namespaces/{ns}/keys/import:
+    post:
+      operationId: import_key_spec
+      summary: Import a caller-supplied DEK wrapped under an import token key
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KeySpec'
+        default:
+          description: Request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+      parameters:
+      - name: ns
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportKeyBody'
   /v1/namespaces/{ns}/keys/{key}:
     get:
       operationId: get_key_spec
@@ -1922,6 +1980,63 @@ components:
           $ref: '#/components/schemas/RotationPolicy'
       required:
       - name
+    CreateImportTokenBody:
+      type: object
+      properties:
+        name:
+          type: string
+      required:
+      - name
+    ImportTokenResponse:
+      type: object
+      properties:
+        token_id:
+          type: string
+          format: uuid
+        namespace_id:
+          type: string
+          format: uuid
+        wrapping_key:
+          type: string
+          description: Base64 ephemeral single-use wrap key. Never logged.
+        expires_at:
+          type: string
+      required:
+      - token_id
+      - namespace_id
+      - wrapping_key
+      - expires_at
+    ImportKeyBody:
+      type: object
+      properties:
+        name:
+          type: string
+        algorithm:
+          $ref: '#/components/schemas/CipherAlgorithm'
+        token_id:
+          type: string
+          format: uuid
+        wrapped_dek:
+          type: string
+          description: Base64 AES-256-GCM ciphertext of the 32-byte DEK under the import wrap key.
+        allowed_ops:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 255
+          - type: 'null'
+        require_aad:
+          type: boolean
+        max_payload_bytes:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+        rotation_policy:
+          $ref: '#/components/schemas/RotationPolicy'
+      required:
+      - name
+      - token_id
+      - wrapped_dek
     UpdateKeySpecPolicyBody:
       type: object
       properties:

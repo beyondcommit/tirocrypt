@@ -25,7 +25,7 @@ use vault_core::{
     AuditEvent, AuditPage, AuditQuery, AuditSink, Authenticator, ChainStatus, CoreError,
     RootKeyWrapper, SecretBytes, SystemClock, WrappedKeyBlob,
 };
-use vault_crypto::{decode_hex_32, AutoSeal, CipherRegistry, ShamirSeal};
+use vault_crypto::{decode_hex_32, wrap_imported_dek, AutoSeal, CipherRegistry, ShamirSeal};
 use vault_service::{ServiceConfig, VaultService};
 use vault_storage::InMemoryStorage;
 use tokio::net::TcpListener;
@@ -2818,5 +2818,134 @@ async fn policy_validate_dry_run_rest_and_grpc_does_not_persist() {
     assert_eq!(missing_grpc.status(), StatusCode::NOT_FOUND);
 
     grpc_handle.abort();
+    handle.abort();
+}
+
+#[tokio::test]
+async fn rest_byok_import_lifecycle() {
+    let (service, auth) = build_stack();
+    let (addr, handle) = spawn_rest(service, auth, RestConfig::default()).await;
+    let base = format!("http://{addr}");
+    let client = Client::new();
+
+    let init_resp: Value = client
+        .post(format!("{base}/v1/sys/init"))
+        .json(&json!({ "threshold": 1, "shares": 1 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = init_resp["bootstrap_token"].as_str().unwrap().to_string();
+    let share = init_resp["shares"][0].clone();
+    client
+        .post(format!("{base}/v1/sys/unseal"))
+        .json(&json!({ "share": share }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    client
+        .post(format!("{base}/v1/namespaces"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "app" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Issue an import token and wrap a known DEK under its key.
+    let token_resp: Value = client
+        .post(format!("{base}/v1/namespaces/app/keys/import-token"))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "imported" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_id = token_resp["token_id"].as_str().unwrap().to_string();
+    let namespace_id =
+        uuid::Uuid::parse_str(token_resp["namespace_id"].as_str().unwrap()).unwrap();
+    let wrap_key = STANDARD
+        .decode(token_resp["wrapping_key"].as_str().unwrap())
+        .unwrap();
+    let dek = [0x2au8; 32];
+    let wrapped = wrap_imported_dek(
+        &wrap_key,
+        namespace_id,
+        uuid::Uuid::parse_str(&token_id).unwrap(),
+        &dek,
+    )
+    .unwrap();
+    let import_body = json!({
+        "name": "imported",
+        "algorithm": "HkdfAes256Gcm",
+        "token_id": token_id,
+        "wrapped_dek": STANDARD.encode(&wrapped),
+    });
+    let spec: Value = client
+        .post(format!("{base}/v1/namespaces/app/keys/import"))
+        .bearer_auth(&token)
+        .json(&import_body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(spec["name"], "imported");
+    assert_eq!(spec["current_version"], 1);
+
+    // The token is single-use: replaying the same import fails.
+    let replay = client
+        .post(format!("{base}/v1/namespaces/app/keys/import"))
+        .bearer_auth(&token)
+        .json(&import_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+
+    // The imported key encrypts and decrypts.
+    let enc: Value = client
+        .post(format!("{base}/v1/namespaces/app/keys/imported/encrypt"))
+        .bearer_auth(&token)
+        .json(&json!({ "plaintext": STANDARD.encode(b"hello byok") }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dec: Value = client
+        .post(format!("{base}/v1/namespaces/app/keys/imported/decrypt"))
+        .bearer_auth(&token)
+        .json(&json!({ "ciphertext": enc["ciphertext"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        STANDARD.decode(dec["plaintext"].as_str().unwrap()).unwrap(),
+        b"hello byok"
+    );
+
     handle.abort();
 }

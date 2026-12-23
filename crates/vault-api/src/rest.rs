@@ -30,7 +30,7 @@ use vault_crypto::{decode_rest, encode_hex_32, encode_rest};
 use vault_service::{
     BatchDecryptItem, BatchEncryptItem, BatchRewrapItem, BindPolicyRequest, CreateKeySpecRequest,
     CreatePolicyRequest, CreateTokenRequest, DecryptDataKeyRequest, DecryptRequest, EncryptRequest,
-    ValidatePolicyRequest,
+    ImportKeyRequest, ValidatePolicyRequest,
     GenerateDataKeyRequest, InitRequest, RekeyInitRequest, RekeyUpdateRequest, RequestContext,
     RewrapRequest, SealStatusResponse, UpdateKeySpecPolicyRequest, VaultService,
 };
@@ -508,6 +508,11 @@ pub fn build_router(
             "/v1/namespaces/{ns}/keys/{key}",
             get(get_key_spec).patch(update_key_spec_policy),
         )
+        .route(
+            "/v1/namespaces/{ns}/keys/import-token",
+            post(create_import_token),
+        )
+        .route("/v1/namespaces/{ns}/keys/import", post(import_key_spec))
         .route(
             "/v1/namespaces/{ns}/keys/{key}/versions",
             get(list_key_versions),
@@ -1271,6 +1276,139 @@ async fn create_key_spec(
         Err(err) => to_http_response(err),
     };
     finish(&state, "key_create", started, resp)
+}
+
+#[derive(Deserialize)]
+struct CreateImportTokenBody {
+    name: String,
+}
+
+async fn create_import_token(
+    State(state): State<AppState>,
+    ApiPath(ns): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<CreateImportTokenBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match authenticate(
+        &state,
+        &headers,
+        peer.as_ref().map(|e| &e.0),
+        connect_info.as_ref().map(|e| &e.0),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return finish(&state, "key_import_token", started, to_http_response(err));
+        }
+    };
+    let resp = match state.service.create_import_token(&ctx, ns, body.name).await {
+        Ok(token) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "token_id": token.token_id.to_string(),
+                "namespace_id": token.namespace_id.to_string(),
+                "wrapping_key": STANDARD.encode(&token.wrapping_key),
+                "expires_at": token
+                    .expires_at
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default(),
+            })),
+        )
+            .into_response(),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "key_import_token", started, resp)
+}
+
+#[derive(Deserialize)]
+struct ImportKeyBody {
+    name: String,
+    #[serde(default)]
+    algorithm: CipherAlgorithm,
+    token_id: Uuid,
+    wrapped_dek: String,
+    allowed_ops: Option<u8>,
+    #[serde(default)]
+    require_aad: bool,
+    #[serde(default = "default_max_payload_bytes")]
+    max_payload_bytes: u32,
+    #[serde(default)]
+    rotation_policy: RotationPolicy,
+}
+
+async fn import_key_spec(
+    State(state): State<AppState>,
+    ApiPath(ns): ApiPath<String>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerIdentities>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ApiJson(body): ApiJson<ImportKeyBody>,
+) -> Response {
+    let started = Instant::now();
+    let ctx = match authenticate(
+        &state,
+        &headers,
+        peer.as_ref().map(|e| &e.0),
+        connect_info.as_ref().map(|e| &e.0),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(err) => return finish(&state, "key_import", started, to_http_response(err)),
+    };
+    let wrapped_dek = match STANDARD.decode(body.wrapped_dek.trim()) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return finish(
+                &state,
+                "key_import",
+                started,
+                to_http_response(CoreError::InvalidInput(
+                    "wrapped_dek must be base64".into(),
+                )),
+            );
+        }
+    };
+    let allowed_ops = match body.allowed_ops {
+        Some(bits) => match KeyUsageFlags::from_bits(bits) {
+            Some(flags) => flags,
+            None => {
+                return finish(
+                    &state,
+                    "key_import",
+                    started,
+                    to_http_response(CoreError::InvalidInput("invalid allowed_ops flags".into())),
+                );
+            }
+        },
+        None => KeyUsageFlags::ALL,
+    };
+    let resp = match state
+        .service
+        .import_key_spec(
+            &ctx,
+            ImportKeyRequest {
+                namespace: ns,
+                name: body.name,
+                algorithm: body.algorithm,
+                token_id: body.token_id,
+                wrapped_dek,
+                allowed_ops,
+                require_aad: body.require_aad,
+                max_payload_bytes: body.max_payload_bytes,
+                rotation_policy: body.rotation_policy,
+            },
+        )
+        .await
+    {
+        Ok(spec) => (StatusCode::CREATED, Json(spec)).into_response(),
+        Err(err) => to_http_response(err),
+    };
+    finish(&state, "key_import", started, resp)
 }
 
 async fn list_key_specs(

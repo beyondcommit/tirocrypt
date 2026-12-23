@@ -372,6 +372,30 @@ pub enum KeyCommand {
         #[arg(long)]
         rotation_interval_secs: Option<u64>,
     },
+    /// Import a caller-supplied 32-byte DEK as a new key spec
+    /// (BYOK). The DEK is read from --dek-file (raw 32 bytes or
+    /// base64 text), wrapped locally under the server's single-use
+    /// import token key, and never sent or printed in clear.
+    Import {
+        name: String,
+        /// File holding the DEK: exactly 32 raw bytes, or base64
+        /// text. A file of exactly 32 bytes is always read as raw,
+        /// even if its contents look like base64.
+        #[arg(long)]
+        dek_file: PathBuf,
+        #[arg(long, value_enum, default_value_t = AlgorithmArg::HkdfAes256Gcm)]
+        algorithm: AlgorithmArg,
+        #[arg(long)]
+        allowed_ops: Option<u8>,
+        #[arg(long, default_value_t = false)]
+        require_aad: bool,
+        #[arg(long)]
+        max_payload_bytes: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        auto_rotate: bool,
+        #[arg(long)]
+        rotation_interval_secs: Option<u64>,
+    },
     /// Get a key specification.
     Get { name: String },
     /// List key specifications in the namespace.
@@ -1100,6 +1124,27 @@ fn parse_json_selector(selector: &str) -> Result<Vec<String>, String> {
         ));
     }
     Ok(segments)
+}
+
+/// Parse DEK file contents for `key import`: exactly 32 raw bytes,
+/// or base64 text decoding to 32 bytes. Anything else is rejected;
+/// the bytes are never logged or echoed.
+fn parse_dek_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() == 32 {
+        return Ok(raw.to_vec());
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "DEK file must be 32 raw bytes or base64 text".to_string())?;
+    let decoded = STANDARD
+        .decode(text.trim())
+        .map_err(|_| "DEK file must be 32 raw bytes or base64 text".to_string())?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "DEK must be 32 bytes, got {}",
+            decoded.len()
+        ));
+    }
+    Ok(decoded)
 }
 
 /// Parse the repeatable `--selector` set for a coordinated
@@ -2207,6 +2252,86 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 }
                 let res = client
                     .post_json(&format!("/v1/namespaces/{namespace}/keys"), &body, true)
+                    .await?;
+                print_json(&res)
+            }
+            KeyCommand::Import {
+                name,
+                dek_file,
+                algorithm,
+                allowed_ops,
+                require_aad,
+                max_payload_bytes,
+                auto_rotate,
+                rotation_interval_secs,
+            } => {
+                let alg: CipherAlgorithm = algorithm.into();
+                if alg == CipherAlgorithm::FpeFf1 {
+                    return Err("FF1 key material cannot be imported".into());
+                }
+                // Read and wrap the DEK locally; it is never sent or
+                // printed in clear, and the wrap key is single-use.
+                let raw = Zeroizing::new(std::fs::read(&dek_file).map_err(|e| {
+                    format!("failed to read DEK file '{}': {e}", dek_file.display())
+                })?);
+                let dek = Zeroizing::new(parse_dek_bytes(&raw)?);
+                let token = client
+                    .post_json(
+                        &format!("/v1/namespaces/{namespace}/keys/import-token"),
+                        &json!({ "name": name }),
+                        true,
+                    )
+                    .await?;
+                let token_id = token
+                    .get("token_id")
+                    .and_then(Value::as_str)
+                    .ok_or("import token response missing token_id")?;
+                let token_uuid = Uuid::parse_str(token_id)
+                    .map_err(|_| "import token response has malformed token_id".to_string())?;
+                let namespace_id = token
+                    .get("namespace_id")
+                    .and_then(Value::as_str)
+                    .ok_or("import token response missing namespace_id")?;
+                let namespace_uuid = Uuid::parse_str(namespace_id)
+                    .map_err(|_| "import token response has malformed namespace_id".to_string())?;
+                let wrapping_key = Zeroizing::new(
+                    STANDARD
+                        .decode(
+                            token
+                                .get("wrapping_key")
+                                .and_then(Value::as_str)
+                                .ok_or("import token response missing wrapping_key")?,
+                        )
+                        .map_err(|_| {
+                            "import token response has malformed wrapping_key".to_string()
+                        })?,
+                );
+                let wrapped = vault_crypto::wrap_imported_dek(
+                    &wrapping_key,
+                    namespace_uuid,
+                    token_uuid,
+                    &dek,
+                )
+                .map_err(|e| format!("failed to wrap DEK for import: {e}"))?;
+                let mut body = json!({
+                    "name": name,
+                    "algorithm": alg,
+                    "token_id": token_id,
+                    "wrapped_dek": STANDARD.encode(&wrapped),
+                    "require_aad": require_aad,
+                    "rotation_policy": {
+                        "auto_rotate": auto_rotate,
+                        "interval_secs": rotation_interval_secs,
+                    },
+                });
+                if let Some(ops) = allowed_ops {
+                    body["allowed_ops"] = json!(ops);
+                }
+                if let Some(max_bytes) = max_payload_bytes {
+                    body["max_payload_bytes"] = json!(max_bytes);
+                }
+                let res = client
+                    .post_json(&format!("/v1/namespaces/{namespace}/keys/import"), &body, true)
                     .await?;
                 print_json(&res)
             }
@@ -3357,6 +3482,20 @@ mod tests {
             .unwrap_err()
             .contains("max-records"));
         assert!(collect_json_targets(&json!(42), &selector, 10).is_err());
+    }
+
+    #[test]
+    fn dek_bytes_accept_raw_or_base64_only() {
+        assert_eq!(parse_dek_bytes(&[9u8; 32]).unwrap(), vec![9u8; 32]);
+        let b64 = STANDARD.encode([9u8; 32]);
+        assert_eq!(parse_dek_bytes(b64.as_bytes()).unwrap(), vec![9u8; 32]);
+        assert_eq!(
+            parse_dek_bytes(format!("  {b64}\n").as_bytes()).unwrap(),
+            vec![9u8; 32]
+        );
+        assert!(parse_dek_bytes(&[9u8; 16]).is_err());
+        assert!(parse_dek_bytes(b"not base64!!").is_err());
+        assert!(parse_dek_bytes(STANDARD.encode([9u8; 16]).as_bytes()).is_err());
     }
 
     #[test]

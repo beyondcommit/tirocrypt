@@ -133,6 +133,85 @@ pub fn unwrap_dek(
     Ok(plaintext)
 }
 
+const IMPORT_AAD_DOMAIN: &[u8] = b"vault:v1:import-dek";
+
+/// Fixed nonce for BYOK import wrapping. Safe only because the
+/// import wrap key is ephemeral and single-use: the server issues
+/// one key per import token, accepts exactly one import attempt
+/// against it, and then destroys it, so the (key, nonce) pair can
+/// never repeat. Do not reuse this nonce pattern anywhere else.
+pub const IMPORT_WRAP_NONCE: [u8; WRAP_NONCE_LEN] = [0u8; WRAP_NONCE_LEN];
+
+fn build_import_aad(namespace_id: Uuid, token_id: Uuid) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(IMPORT_AAD_DOMAIN.len() + 32);
+    aad.extend_from_slice(IMPORT_AAD_DOMAIN);
+    aad.extend_from_slice(namespace_id.as_bytes());
+    aad.extend_from_slice(token_id.as_bytes());
+    aad
+}
+
+/// Wrap a caller-supplied 32-byte DEK under an ephemeral import wrap
+/// key (KEY-009 BYOK transport). Returns the ciphertext; the nonce
+/// is always [`IMPORT_WRAP_NONCE`] under the single-use-key
+/// invariant documented there.
+pub fn wrap_imported_dek(
+    wrap_key: &[u8],
+    namespace_id: Uuid,
+    token_id: Uuid,
+    dek: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    if wrap_key.len() != DEK_LEN {
+        return Err(CoreError::InvalidInput(
+            "import wrap key must be 32 bytes".into(),
+        ));
+    }
+    if dek.len() != DEK_LEN {
+        return Err(CoreError::InvalidInput("DEK must be 32 bytes".into()));
+    }
+    let cipher = Aes256Gcm::new_from_slice(wrap_key)
+        .map_err(|_| CoreError::CryptoError("invalid wrap key length".into()))?;
+    let aad = build_import_aad(namespace_id, token_id);
+    cipher
+        .encrypt(
+            Nonce::from_slice(&IMPORT_WRAP_NONCE),
+            Payload { msg: dek, aad: &aad },
+        )
+        .map_err(|_| CoreError::CryptoError("failed to wrap imported DEK".into()))
+}
+
+/// Unwrap a BYOK-imported DEK; the inverse of [`wrap_imported_dek`].
+pub fn unwrap_imported_dek(
+    wrap_key: &[u8],
+    namespace_id: Uuid,
+    token_id: Uuid,
+    wrapped: &[u8],
+) -> Result<SecretBytes, CoreError> {
+    if wrap_key.len() != DEK_LEN {
+        return Err(CoreError::InvalidInput(
+            "import wrap key must be 32 bytes".into(),
+        ));
+    }
+    let cipher = Aes256Gcm::new_from_slice(wrap_key)
+        .map_err(|_| CoreError::CryptoError("invalid wrap key length".into()))?;
+    let aad = build_import_aad(namespace_id, token_id);
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&IMPORT_WRAP_NONCE),
+            Payload {
+                msg: wrapped,
+                aad: &aad,
+            },
+        )
+        .map(SecretBytes::new)
+        .map_err(|_| CoreError::CryptoError("failed to unwrap imported DEK".into()))?;
+    if plaintext.len() != DEK_LEN {
+        return Err(CoreError::CryptoError(
+            "unwrapped DEK has invalid length".into(),
+        ));
+    }
+    Ok(plaintext)
+}
+
 /// Wraps the 256-bit root key (`RK`) under a seal key generation (`SK_gen`) using
 /// AES-256-GCM with domain-bound AAD `"vault:v1:wrap-rk" || generation_be`.
 ///
@@ -221,6 +300,26 @@ mod tests {
             CipherAlgorithm::HkdfAes256Gcm,
             SecretBytes::from_slice(&[0x22; 32]),
         )
+    }
+
+    #[test]
+    fn import_wrap_roundtrip_and_context_binding() {
+        let wrap_key = [0x33u8; 32];
+        let ns = Uuid::from_u128(0x01);
+        let token = Uuid::from_u128(0x02);
+        let dek = [0x44u8; 32];
+        let wrapped = wrap_imported_dek(&wrap_key, ns, token, &dek).unwrap();
+        assert_eq!(wrapped.len(), DEK_LEN + 16);
+        assert_ne!(wrapped.as_slice(), dek.as_slice());
+        let unwrapped = unwrap_imported_dek(&wrap_key, ns, token, &wrapped).unwrap();
+        assert_eq!(unwrapped.as_bytes(), dek.as_slice());
+        // Context is bound: another namespace or token cannot unwrap.
+        assert!(unwrap_imported_dek(&wrap_key, Uuid::from_u128(0x99), token, &wrapped).is_err());
+        assert!(unwrap_imported_dek(&wrap_key, ns, Uuid::from_u128(0x99), &wrapped).is_err());
+        // Wrong key and bad lengths fail.
+        assert!(unwrap_imported_dek(&[0x55u8; 32], ns, token, &wrapped).is_err());
+        assert!(wrap_imported_dek(&wrap_key, ns, token, &[0u8; 16]).is_err());
+        assert!(wrap_imported_dek(&[0u8; 16], ns, token, &dek).is_err());
     }
 
     #[test]
