@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Marked TRN-005 complete: the deterministic synthetic-data generator with reserved example ranges and the production-environment guard ship in all four SDKs with a shared conformance record vector; there is no server-side synthetic-data surface, so the SDK guard is the enforcement point.
+
 - Marked SEARCH-001 complete: the scoped HMAC blind-index research helper and its documented leakage ship in all four SDKs with a shared conformance vector; server-side deployment remains SEARCH-002.
 
 - Marked DISC-003 complete: dry-run detection, `evaluate_scan` false-positive/negative evaluation, `review_scan_findings` human review, and `remediation_plan` recommended actions ship in all four SDKs with a published detection-quality benchmark; no automatic destructive transformation exists.
