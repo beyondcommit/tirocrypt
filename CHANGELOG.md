@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a Terraform provider in `terraform-provider-tirocrypt/` (INT-006, partial): `tirocrypt_key_spec` and `tirocrypt_policy` resources over the REST API with import support and a sensitive token setting, verified end to end against a dev server (apply, empty second plan, destroy). Namespaces remain a prerequisite created outside Terraform.
+
 - Documented the security advisory publishing process in `SECURITY.md` (OPS-005, partial): private GHSA drafting, CVSS/CVE assessment, fix verification against CI gates, signed patch release followed by advisory publication, and embargo discipline. The independent assessment half of OPS-005 remains open.
 
 - Completed KEY-009 (BYOK): new REST operations `POST /v1/namespaces/{ns}/keys/import-token` (single-use five-minute import token with an ephemeral wrap key, audited as `key.import_token`) and `POST /v1/namespaces/{ns}/keys/import` (consumes the token at the first unwrap attempt, re-wraps the DEK under the namespace KEK, audits `key.import`), plus `tirocrypt-cli key import --dek-file` which wraps the DEK locally and never prints key material. FF1 material cannot be imported; tokens live only in memory and are dropped on seal. OpenAPI now covers 58 operations.
