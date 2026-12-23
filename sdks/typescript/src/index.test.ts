@@ -1,7 +1,7 @@
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, dataLineage, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, protectionEvents, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanJsonKinds, scanText, scanTextKinds, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
+import { Client, EXPIRING_TOKEN_PREFIX, LOCAL_ENVELOPE_PREFIX, TOKEN_PREFIX, SyntheticData, blindIndex, checkExpiryPayload, classifyFieldName, classifySchema, dataLineage, defaultPromptPolicy, envelopeToToken, evaluateProtection, evaluateScan, expiryPayload, inventoryDatabaseSchema, maskLast, openLocal, parseToken, postureJson, protectJsonDataset, protectText, protectToolCalls, protectionEvents, pseudonymize, redact, reidentifyText, remediationPlan, reviewScanFindings, scanJson, scanJsonKinds, scanText, scanTextKinds, sealLocal, tokenToEnvelope, transformReversible, validateJsonSchema } from "./index.ts";
 import type { PiiKind } from "./index.ts";
 
 const unb64url = (s: string) => new Uint8Array(Buffer.from(s, "base64url"));
@@ -210,6 +210,60 @@ test("protectJsonDataset AI-006 training dataset", async () => {
   assert.deepEqual(records, original);
   assert.notEqual(protectedDoc, records);
   assert.notEqual(out[0], records[0]);
+});
+
+test("protectToolCalls handles structured and stringified arguments", async () => {
+  const key = new Uint8Array(32).fill(7);
+  const policy = defaultPromptPolicy();
+  // OpenAI-style tool call: arguments are a JSON-encoded string;
+  // Anthropic-style: input is a structured object; tool output is
+  // plain text. All three surfaces are protected in one pass.
+  const calls = [
+    { name: "send_email", arguments: "{\"email\": \"ada@example.com\", \"note\": \"call 555-123-4567\", \"amount\": 1.10}" },
+    { name: "lookup", input: { email: "bob@example.com" } },
+    { name: "fetch", output: "contact ada@example.com" },
+  ];
+  const original = [
+    { name: "send_email", arguments: "{\"email\": \"ada@example.com\", \"note\": \"call 555-123-4567\", \"amount\": 1.10}" },
+    { name: "lookup", input: { email: "bob@example.com" } },
+    { name: "fetch", output: "contact ada@example.com" },
+  ];
+  const protectedResult = await protectToolCalls(calls, policy, key, "conv-1");
+  assert.deepEqual(calls, original, "input must not be mutated");
+  assert.notEqual(protectedResult.document, calls);
+  const doc = protectedResult.document as [
+    { name: string; arguments: string },
+    { name: string; input: { email: string } },
+    { name: string; output: string },
+  ];
+  // Structured input: email pseudonymized in place.
+  assert.ok(doc[1].input.email.startsWith("tcpseudo:v1:"), `got: ${doc[1].input.email}`);
+  // Plain-text output protected as text.
+  assert.ok(doc[2].output.startsWith("contact tcpseudo:v1:"), `got: ${doc[2].output}`);
+  // Stringified arguments: still valid JSON, email pseudonymized,
+  // phone masked inside, and numeric literals preserved exactly
+  // (no re-serialization normalization).
+  assert.ok(doc[0].arguments.includes("1.10"), `raw arguments: ${doc[0].arguments}`);
+  const args = JSON.parse(doc[0].arguments) as { email: string; note: string };
+  assert.ok(args.email.startsWith("tcpseudo:v1:"), `got: ${args.email}`);
+  assert.equal(args.note, "call ********4567");
+  // Findings cover all three surfaces; stringified findings are
+  // reported at the field path with spans in the raw string.
+  const paths = protectedResult.findings.map((f) => f.path);
+  assert.equal(
+    paths.filter((p) => p === "[0].arguments").length,
+    2,
+    `paths: ${JSON.stringify(paths)}`,
+  );
+  for (const expected of ["[1].input.email", "[2].output"]) {
+    assert.ok(paths.includes(expected), `paths: ${JSON.stringify(paths)}`);
+  }
+  // A string that is JSON but not an object/array is treated as text.
+  const scalar = { arguments: "42" };
+  const protectedScalar = await protectToolCalls(scalar, policy, key, "conv-1");
+  assert.equal((protectedScalar.document as { arguments: string }).arguments, "42");
+  assert.deepEqual(protectedScalar.findings, []);
+  assert.deepEqual(scalar, { arguments: "42" });
 });
 
 test("posture and remediation plan shared fixture", () => {
@@ -722,6 +776,11 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
     validate_schema: { value: unknown; schema: unknown; valid: boolean }[];
     parse_token: { token: string; key_version: number; expiring: boolean }[];
     parse_token_invalid: string[];
+    protect_tool_calls: {
+      context: string;
+      document: unknown;
+      expected_paths: string[];
+    };
     protection_events: {
       kinds: PiiKind[];
       expected: { kind: PiiKind; action: string; count: number }[];
@@ -775,6 +834,26 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
     fixtures.protection_events.expected,
     "protectionEvents fixture",
   );
+
+  const toolCase = fixtures.protect_tool_calls;
+  const protectedToolCalls = await protectToolCalls(
+    toolCase.document, defaultPromptPolicy(), key, toolCase.context,
+  );
+  assert.deepEqual(
+    protectedToolCalls.findings.map((f) => f.path),
+    toolCase.expected_paths,
+    "protectToolCalls expected_paths fixture",
+  );
+  // The stringified arguments remain valid JSON with the email
+  // pseudonymized to the shared-vector value for this context.
+  const toolDoc = protectedToolCalls.document as { arguments: string }[];
+  const parsedArgs = JSON.parse(toolDoc[0].arguments) as { email: string; zip: string };
+  assert.equal(
+    parsedArgs.email,
+    await pseudonymize(key, "conv-1:email", "ada@example.com"),
+    "protectToolCalls arguments email fixture",
+  );
+  assert.equal(parsedArgs.zip, "12345", "protectToolCalls arguments zip fixture");
 
   // local_envelope: fixed envelope generated by the Python SDK, opened
   // via the client's cached-DEK decryptLocal path (inspectToken pattern).

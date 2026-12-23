@@ -1171,6 +1171,30 @@ def protect_json_dataset(document, policy: PromptPolicy | None = None,
     return ProtectedDataset(walk(protected, ""), findings)
 
 
+def protect_tool_calls(document, policy: PromptPolicy | None = None,
+                       pseudonym_key: bytes | None = None,
+                       context: str = "") -> ProtectedDataset:
+    """AI-004 tool-call input/output protection.
+
+    Delegates to ``protect_json_dataset``: tool-call payloads mix
+    structured JSON (for example Anthropic-style ``input``) with
+    JSON-encoded argument strings (for example OpenAI-style
+    ``arguments``) and plain-text results, and every string is
+    protected as text. Stringified arguments are therefore protected
+    as text rather than parsed and re-serialized: every replacement
+    the policy produces (pseudonym tokens, masks, redactions) is
+    free of characters that would need JSON escaping, so the string
+    stays valid JSON and every byte outside the replaced spans —
+    including numeric literals — is preserved exactly. Findings for
+    a stringified field are reported at the field's path with spans
+    in the raw string. The input is never mutated. This transforms
+    data in the client; it does not enforce anything at a gateway,
+    and recognizers miss values (unformatted phone numbers,
+    free-form secrets), so review findings before use.
+    """
+    return protect_json_dataset(document, policy, pseudonym_key, context)
+
+
 class TransformKind:
     ENCRYPT = "encrypt"
     REDACT = "redact"

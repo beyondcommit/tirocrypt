@@ -118,6 +118,15 @@
     "tctok:v1:x:dGVzdA:c2VhbGVk",
     "tctok:v1:1::c2VhbGVk"
   ],
+  "protect_tool_calls": {
+    "context": "conv-1",
+    "document": [
+      { "name": "send_email", "arguments": "{\"email\": \"ada@example.com\", \"zip\": \"12345\"}" },
+      { "name": "lookup", "input": { "email": "bob@example.com" } },
+      { "name": "fetch", "output": "contact ada@example.com" }
+    ],
+    "expected_paths": ["[0].arguments", "[1].input.email", "[2].output"]
+  },
   "protection_events": {
     "kinds": ["phone", "ssn", "email", "credit_card", "email"],
     "expected": [

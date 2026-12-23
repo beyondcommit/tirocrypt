@@ -624,6 +624,101 @@ func TestProtectJSONDatasetTrainingRecords(t *testing.T) {
 	}
 }
 
+func TestProtectToolCallsHandlesStructuredAndStringifiedArguments(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = 7
+	}
+	// OpenAI-style tool call: arguments are a JSON-encoded string;
+	// Anthropic-style: input is a structured object; tool output is
+	// plain text. All three surfaces are protected in one pass.
+	calls := []any{
+		map[string]any{"name": "send_email", "arguments": `{"email": "ada@example.com", "note": "call 555-123-4567", "amount": 1.10}`},
+		map[string]any{"name": "lookup", "input": map[string]any{"email": "bob@example.com"}},
+		map[string]any{"name": "fetch", "output": "contact ada@example.com"},
+	}
+	out, err := ProtectToolCalls(calls, DefaultPromptPolicy(), key, "conv-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The input document is never mutated.
+	if calls[0].(map[string]any)["arguments"] != `{"email": "ada@example.com", "note": "call 555-123-4567", "amount": 1.10}` ||
+		calls[1].(map[string]any)["input"].(map[string]any)["email"] != "bob@example.com" ||
+		calls[2].(map[string]any)["output"] != "contact ada@example.com" {
+		t.Fatalf("input mutated: %v", calls)
+	}
+	doc, ok := out.Document.([]any)
+	if !ok || len(doc) != 3 {
+		t.Fatalf("document: %T %v", out.Document, out.Document)
+	}
+	// Structured input: email pseudonymized in place.
+	structured := doc[1].(map[string]any)["input"].(map[string]any)["email"].(string)
+	if !strings.HasPrefix(structured, PseudonymPrefix) {
+		t.Fatalf("structured email not pseudonymized: %q", structured)
+	}
+	// Plain-text output protected as text.
+	plain := doc[2].(map[string]any)["output"].(string)
+	if !strings.HasPrefix(plain, "contact "+PseudonymPrefix) {
+		t.Fatalf("plain output not protected: %q", plain)
+	}
+	// Stringified arguments: still valid JSON, email pseudonymized,
+	// phone masked inside, and numeric literals preserved exactly
+	// (no re-serialization normalization).
+	rawArgs := doc[0].(map[string]any)["arguments"].(string)
+	if !strings.Contains(rawArgs, "1.10") {
+		t.Fatalf("raw arguments must preserve 1.10: %q", rawArgs)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
+		t.Fatalf("arguments must stay valid JSON: %v", err)
+	}
+	if email, _ := args["email"].(string); !strings.HasPrefix(email, PseudonymPrefix) {
+		t.Fatalf("arguments email not pseudonymized: %q", email)
+	}
+	if args["note"] != "call ********4567" {
+		t.Fatalf("arguments note: %q", args["note"])
+	}
+	// Findings cover all three surfaces; stringified findings are
+	// reported at the field path with spans in the raw string.
+	paths := make([]string, len(out.Findings))
+	for i, f := range out.Findings {
+		paths[i] = f.Path
+	}
+	argumentsCount := 0
+	for _, path := range paths {
+		if path == "[0].arguments" {
+			argumentsCount++
+		}
+	}
+	if argumentsCount != 2 {
+		t.Fatalf("findings paths %v: got %d at [0].arguments, want 2 (email+phone)", paths, argumentsCount)
+	}
+	for _, want := range []string{"[1].input.email", "[2].output"} {
+		found := false
+		for _, path := range paths {
+			if path == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("findings paths %v missing %q", paths, want)
+		}
+	}
+	// A string that is JSON but not an object/array is treated as text.
+	scalar := map[string]any{"arguments": "42"}
+	scalarOut, err := ProtectToolCalls(scalar, DefaultPromptPolicy(), key, "conv-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scalarOut.Document.(map[string]any)["arguments"]; got != "42" {
+		t.Fatalf("scalar arguments: %q", got)
+	}
+	if len(scalarOut.Findings) != 0 {
+		t.Fatalf("scalar findings: %+v", scalarOut.Findings)
+	}
+}
+
 func TestPostureAndRemediationPlan(t *testing.T) {
 	doc := map[string]any{
 		"amount":   42,
@@ -1294,6 +1389,11 @@ func TestConformanceFixtures(t *testing.T) {
 		Kinds    []string          `json:"kinds"`
 		Expected []protectionEvent `json:"expected"`
 	}
+	type protectToolCallsCase struct {
+		Context       string   `json:"context"`
+		Document      any      `json:"document"`
+		ExpectedPaths []string `json:"expected_paths"`
+	}
 	type localEnvelopeCase struct {
 		DEKHex    string `json:"dek_hex"`
 		Namespace string `json:"namespace"`
@@ -1319,6 +1419,7 @@ func TestConformanceFixtures(t *testing.T) {
 		ParseTokenInvalid []string             `json:"parse_token_invalid"`
 		LocalEnvelope     localEnvelopeCase    `json:"local_envelope"`
 		ProtectionEvents  protectionEventsCase `json:"protection_events"`
+		ProtectToolCalls  protectToolCallsCase `json:"protect_tool_calls"`
 	}
 
 	// Resolve fixtures relative to this source file (sdks/go/) so the
@@ -1502,6 +1603,46 @@ func TestConformanceFixtures(t *testing.T) {
 			if _, err := ParseToken(token); err == nil {
 				t.Errorf("ParseToken(%q): got no error, want error", token)
 			}
+		}
+	})
+
+	t.Run("protect_tool_calls", func(t *testing.T) {
+		tc := fixtures.ProtectToolCalls
+		if tc.Document == nil || len(tc.ExpectedPaths) == 0 {
+			t.Fatalf("protect_tool_calls fixture missing: %+v", tc)
+		}
+		protected, err := ProtectToolCalls(tc.Document, DefaultPromptPolicy(), key, tc.Context)
+		if err != nil {
+			t.Fatalf("ProtectToolCalls: %v", err)
+		}
+		gotPaths := make([]string, len(protected.Findings))
+		for i, f := range protected.Findings {
+			gotPaths[i] = f.Path
+		}
+		if !reflect.DeepEqual(gotPaths, tc.ExpectedPaths) {
+			t.Errorf("ProtectToolCalls paths: got %v, want %v", gotPaths, tc.ExpectedPaths)
+		}
+		// The stringified arguments remain valid JSON with the email
+		// pseudonymized to the shared-vector value for this context
+		// and the zip left unchanged.
+		doc, ok := protected.Document.([]any)
+		if !ok || len(doc) == 0 {
+			t.Fatalf("ProtectToolCalls document: %T %v", protected.Document, protected.Document)
+		}
+		arguments, _ := doc[0].(map[string]any)["arguments"].(string)
+		var args map[string]any
+		if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+			t.Fatalf("re-parse arguments %q: %v", arguments, err)
+		}
+		expectedEmail, err := Pseudonymize(key, "conv-1:email", "ada@example.com")
+		if err != nil {
+			t.Fatalf("Pseudonymize(conv-1:email): %v", err)
+		}
+		if args["email"] != expectedEmail {
+			t.Errorf("arguments email: got %q, want %q", args["email"], expectedEmail)
+		}
+		if args["zip"] != "12345" {
+			t.Errorf("arguments zip: got %q, want %q", args["zip"], "12345")
 		}
 	})
 

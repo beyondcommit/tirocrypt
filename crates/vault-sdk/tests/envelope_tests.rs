@@ -5,10 +5,11 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    blind_index, evaluate_scan, posture_json, protect_text, protection_events, pseudonymize,
-    remediation_plan, scan_json, scan_json_kinds, scan_text, scan_text_kinds,
-    validate_json_schema, Client, ClientConfig, PiiKind, PromptAction, PromptPolicy, ScanCase,
-    SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
+    blind_index, evaluate_scan, posture_json, protect_text, protect_tool_calls,
+    protection_events, pseudonymize, remediation_plan, scan_json, scan_json_kinds, scan_text,
+    scan_text_kinds, validate_json_schema, Client, ClientConfig, PiiKind, PromptAction,
+    PromptPolicy, ScanCase, SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput,
+    LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -351,6 +352,54 @@ fn protection_events_summarize_counts_only() {
     );
     assert_eq!(leave.len(), 1);
     assert_eq!(leave[0].action, PromptAction::Leave);
+}
+
+#[test]
+fn protect_tool_calls_handles_structured_and_stringified_arguments() {
+    let key = [7u8; 32];
+    let policy = PromptPolicy::default();
+    // OpenAI-style tool call: arguments are a JSON-encoded string;
+    // Anthropic-style: input is a structured object; tool output is
+    // plain text. All three surfaces are protected in one pass.
+    let calls = serde_json::json!([
+        {"name": "send_email", "arguments": "{\"email\": \"ada@example.com\", \"note\": \"call 555-123-4567\", \"amount\": 1.10}"},
+        {"name": "lookup", "input": {"email": "bob@example.com"}},
+        {"name": "fetch", "output": "contact ada@example.com"}
+    ]);
+    let original = calls.clone();
+    let protected = protect_tool_calls(&calls, &policy, Some(&key), "conv-1").unwrap();
+    assert_eq!(calls, original, "input must not be mutated");
+    let doc = &protected.document;
+    // Structured input: email pseudonymized in place.
+    assert!(doc[1]["input"]["email"]
+        .as_str()
+        .unwrap()
+        .starts_with("tcpseudo:v1:"));
+    // Plain-text output protected as text.
+    assert!(doc[2]["output"].as_str().unwrap().starts_with("contact tcpseudo:v1:"));
+    // Stringified arguments: still valid JSON, email pseudonymized,
+    // phone masked inside, and numeric literals preserved exactly
+    // (no re-serialization normalization).
+    let raw_args = doc[0]["arguments"].as_str().unwrap();
+    assert!(raw_args.contains("1.10"), "raw arguments: {raw_args}");
+    let args: serde_json::Value = serde_json::from_str(raw_args).unwrap();
+    assert!(args["email"].as_str().unwrap().starts_with("tcpseudo:v1:"));
+    assert_eq!(args["note"], "call ********4567");
+    // Findings cover all three surfaces; stringified findings are
+    // reported at the field path with spans in the raw string.
+    let paths: Vec<&str> = protected.findings.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths.iter().filter(|p| **p == "[0].arguments").count(),
+        2,
+        "paths: {paths:?}"
+    );
+    assert!(paths.contains(&"[1].input.email"), "paths: {paths:?}");
+    assert!(paths.contains(&"[2].output"), "paths: {paths:?}");
+    // A string that is JSON but not an object/array is treated as text.
+    let scalar = serde_json::json!({"arguments": "42"});
+    let protected = protect_tool_calls(&scalar, &policy, Some(&key), "conv-1").unwrap();
+    assert_eq!(protected.document["arguments"], "42");
+    assert!(protected.findings.is_empty());
 }
 
 #[test]

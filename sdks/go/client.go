@@ -1779,6 +1779,25 @@ func ProtectJSONDataset(document any, policy PromptPolicy, pseudonymKey []byte, 
 	return ProtectedDataset{Document: transformed, Findings: findings}, nil
 }
 
+// ProtectToolCalls protects tool-call inputs and outputs (AI-004):
+// applies the ProtectJSONDataset policy pipeline to a tool-call
+// payload, whose inputs and outputs mix structured JSON (for
+// example Anthropic-style input) with JSON-encoded argument strings
+// (for example OpenAI-style arguments) and plain-text results.
+// Stringified arguments are protected as text: every replacement
+// the policy produces (pseudonym tokens, masks, redactions) is
+// free of characters that would need JSON escaping, so the string
+// stays valid JSON and every byte outside the replaced spans —
+// including numeric literals — is preserved exactly. Findings for
+// a stringified field are reported at the field's path with spans
+// in the raw string. The input is never mutated. This transforms
+// data in the client; it does not enforce anything at a gateway,
+// and recognizers miss values (unformatted phone numbers,
+// free-form secrets), so review findings before use.
+func ProtectToolCalls(document any, policy PromptPolicy, pseudonymKey []byte, context string) (ProtectedDataset, error) {
+	return ProtectJSONDataset(document, policy, pseudonymKey, context)
+}
+
 // TransformJSON protects one selected string field in a JSON document.
 // The dotted selector traverses objects only and rejects wildcards,
 // indexes, empty segments, and control characters.

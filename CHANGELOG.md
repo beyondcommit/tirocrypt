@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Completed AI-004: `protect_tool_calls` now ships in all four SDKs, applying the dataset protection pipeline to tool-call payloads (structured inputs, JSON-encoded argument strings, and plain-text outputs). Stringified arguments are protected as text, so they stay valid JSON and bytes outside replaced spans — including numeric literals — are preserved exactly; a shared conformance vector pins the behavior. (An earlier structural re-serialization design was dropped after review showed it normalized or corrupted numeric literals differently across SDKs.)
+
 - Added redacted event tracking to all SDKs (AI-007, partial): `protection_events` summarizes finding kinds into count-only events (kind, policy action, count) in canonical kind order, asserted by a shared conformance vector. Events never carry values, spans, paths, or text, so they are safe to log where the protected content is not.
 
 - Marked TRN-005 complete: the deterministic synthetic-data generator with reserved example ranges and the production-environment guard ship in all four SDKs with a shared conformance record vector; there is no server-side synthetic-data surface, so the SDK guard is the enforcement point.

@@ -2,9 +2,9 @@
 //! in `sdks/conformance/fixtures.json` through the public Rust SDK
 //! API. The Go, TypeScript, and Python suites assert the same file.
 use vault_sdk::{
-    blind_index, classify_field_name, mask_last, parse_token, protection_events, pseudonymize,
-    scan_json_kinds, scan_text, scan_text_kinds, validate_json_schema, PiiKind, PromptPolicy,
-    SyntheticData,
+    blind_index, classify_field_name, mask_last, parse_token, protect_tool_calls,
+    protection_events, pseudonymize, scan_json_kinds, scan_text, scan_text_kinds,
+    validate_json_schema, PiiKind, PromptPolicy, SyntheticData,
 };
 
 fn load_fixtures() -> serde_json::Value {
@@ -137,6 +137,32 @@ fn conformance_fixtures() {
     for bad in fixtures["parse_token_invalid"].as_array().unwrap() {
         assert!(parse_token(bad.as_str().unwrap()).is_err(), "token: {bad}");
     }
+
+    let tool_case = &fixtures["protect_tool_calls"];
+    let protected = protect_tool_calls(
+        &tool_case["document"],
+        &PromptPolicy::default(),
+        Some(&key),
+        tool_case["context"].as_str().unwrap(),
+    )
+    .unwrap();
+    let paths: Vec<&str> = protected.findings.iter().map(|f| f.path.as_str()).collect();
+    let expected_paths: Vec<&str> = tool_case["expected_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(paths, expected_paths);
+    // The stringified arguments remain valid JSON with the email
+    // pseudonymized to the shared-vector value for this context.
+    let args: serde_json::Value =
+        serde_json::from_str(protected.document[0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        args["email"].as_str().unwrap(),
+        pseudonymize(&key, "conv-1:email", "ada@example.com").unwrap()
+    );
+    assert_eq!(args["zip"], "12345");
 
     let event_case = &fixtures["protection_events"];
     let kinds: Vec<PiiKind> = event_case["kinds"]

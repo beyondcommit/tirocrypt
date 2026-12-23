@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ProtectionEvent, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, ProtectedDataset, protection_events, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_json_kinds, scan_text, scan_text_kinds, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
+from tirocrypt import Client, LineageEntry, PiiFieldFinding, PiiKind, PromptAction, PromptPolicy, ProtectionEvaluation, ProtectionEvent, ReviewDecision, ScanCase, ScanReview, SchemaClassification, SyntheticData, TokenInfo, TokenInspection, TransformKind, TransformMethod, _CachedDek, blind_index, check_expiry_payload, classify_field_name, classify_schema, data_lineage, envelope_to_expiring_token, envelope_to_token, evaluate_protection, evaluate_scan, expiry_payload, inventory_database_schema, mask_last, open_local, parse_token, posture_json, protect_json_dataset, protect_text, protect_tool_calls, ProtectedDataset, protection_events, pseudonymize, redact, reidentify_text, remediation_plan, review_scan_findings, scan_json, scan_json_kinds, scan_text, scan_text_kinds, seal_local, token_to_envelope, validate_json_schema  # noqa: E402
 
 
 def unb64url(s: str) -> bytes:
@@ -312,6 +312,48 @@ class EnvelopeTests(unittest.TestCase):
         phone_findings = [f for f in result.findings if f.kind == PiiKind.PHONE]
         self.assertEqual([(f.path, f.start, f.end) for f in phone_findings],
                          [("[0].note", 5, len("call 212-555-0147"))])
+
+    def test_protect_tool_calls_structured_and_stringified_arguments(self):
+        import copy
+
+        key = bytes([7]) * 32
+        # OpenAI-style tool call: arguments are a JSON-encoded string;
+        # Anthropic-style: input is a structured object; tool output is
+        # plain text. All three surfaces are protected in one pass.
+        calls = [
+            {"name": "send_email",
+             "arguments": '{"email": "ada@example.com", "note": "call 555-123-4567", "amount": 1.10}'},
+            {"name": "lookup", "input": {"email": "bob@example.com"}},
+            {"name": "fetch", "output": "contact ada@example.com"},
+        ]
+        before = copy.deepcopy(calls)
+        result = protect_tool_calls(calls, PromptPolicy(), key, "conv-1")
+        self.assertIsInstance(result, ProtectedDataset)
+        self.assertEqual(calls, before)
+        doc = result.document
+        # Structured input: email pseudonymized in place.
+        self.assertTrue(doc[1]["input"]["email"].startswith("tcpseudo:v1:"))
+        # Plain-text output protected as text.
+        self.assertTrue(doc[2]["output"].startswith("contact tcpseudo:v1:"))
+        # Stringified arguments: still valid JSON, email pseudonymized,
+        # phone masked inside, and numeric literals preserved exactly
+        # (no re-serialization normalization).
+        self.assertIn("1.10", doc[0]["arguments"])
+        args = json.loads(doc[0]["arguments"])
+        self.assertTrue(args["email"].startswith("tcpseudo:v1:"))
+        self.assertEqual(args["note"], "call ********4567")
+        # Findings cover all three surfaces; stringified findings are
+        # reported at the field path with spans in the raw string.
+        paths = [f.path for f in result.findings]
+        self.assertEqual(paths.count("[0].arguments"), 2)
+        for expected in ["[1].input.email", "[2].output"]:
+            self.assertIn(expected, paths)
+        # A string that is JSON but not an object/array is treated as text.
+        scalar = {"arguments": "42"}
+        protected_scalar = protect_tool_calls(scalar, PromptPolicy(), key, "conv-1")
+        self.assertEqual(protected_scalar.document["arguments"], "42")
+        self.assertEqual(protected_scalar.findings, [])
+        self.assertEqual(scalar, {"arguments": "42"})
 
     def test_posture_and_remediation_plan(self):
         document = {
@@ -812,6 +854,21 @@ class ConformanceTests(unittest.TestCase):
             with self.subTest(token=token):
                 with self.assertRaises(ValueError):
                     parse_token(token)
+
+    def test_conformance_protect_tool_calls(self):
+        section = self.fixtures["protect_tool_calls"]
+        result = protect_tool_calls(
+            section["document"], PromptPolicy(), self.key, section["context"])
+        self.assertIsInstance(result, ProtectedDataset)
+        self.assertEqual([f.path for f in result.findings], section["expected_paths"])
+        # The stringified arguments remain valid JSON with the email
+        # pseudonymized to the shared-vector value for this context.
+        args = json.loads(result.document[0]["arguments"])
+        self.assertEqual(
+            args["email"],
+            pseudonymize(self.key, "conv-1:email", "ada@example.com"),
+        )
+        self.assertEqual(args["zip"], "12345")
 
     def test_conformance_protection_events(self):
         section = self.fixtures["protection_events"]
