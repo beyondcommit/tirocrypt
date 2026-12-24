@@ -1,6 +1,6 @@
 // Package provider implements the TiroCrypt Terraform provider:
-// namespace, key spec, and RBAC policy resources over the vault
-// REST API.
+// namespace, key spec, RBAC policy, and policy binding resources
+// over the vault REST API.
 package provider
 
 import (
@@ -36,9 +36,10 @@ func New() *schema.Provider {
 			},
 		},
 		ResourcesMap: map[string]*schema.Resource{
-			"tirocrypt_namespace": resourceNamespace(),
-			"tirocrypt_key_spec":  resourceKeySpec(),
-			"tirocrypt_policy":    resourcePolicy(),
+			"tirocrypt_namespace":      resourceNamespace(),
+			"tirocrypt_key_spec":       resourceKeySpec(),
+			"tirocrypt_policy":         resourcePolicy(),
+			"tirocrypt_policy_binding": resourcePolicyBinding(),
 		},
 		ConfigureContextFunc: configure,
 	}
@@ -73,22 +74,21 @@ func configure(_ context.Context, d *schema.ResourceData) (any, diag.Diagnostics
 	}, nil
 }
 
-// call performs one authenticated REST call and decodes a JSON
-// response body. A GET 404 yields (nil, nil) so reads can detect
-// out-of-band deletion; any other non-2xx status (including 404 on
-// writes) is an error with the server's error code when present.
-func (c *client) call(ctx context.Context, method, path string, body any) (map[string]any, error) {
+// do performs one authenticated REST call and returns the status
+// and raw response body. Callers decide how 404 and JSON decoding
+// should be handled for their response shape.
+func (c *client) do(ctx context.Context, method, path string, body any) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return 0, nil, err
 		}
 		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if body != nil {
@@ -96,23 +96,62 @@ func (c *client) call(ctx context.Context, method, path string, body any) (map[s
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
+		return 0, nil, err
+	}
+	return resp.StatusCode, raw, nil
+}
+
+func statusError(method, path string, status int, raw []byte) error {
+	return fmt.Errorf("%s %s: status %d: %s", method, path, status, summarizeError(raw))
+}
+
+// call performs one authenticated REST call and decodes a JSON
+// object response. A GET 404 yields (nil, nil) so reads can detect
+// out-of-band deletion; any other non-2xx status (including 404 on
+// writes) is an error with the server's error code when present.
+func (c *client) call(ctx context.Context, method, path string, body any) (map[string]any, error) {
+	status, raw, err := c.do(ctx, method, path, body)
+	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusNotFound && method == http.MethodGet {
+	if status == http.StatusNotFound && method == http.MethodGet {
 		return nil, nil
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("%s %s: status %d: %s", method, path, resp.StatusCode, summarizeError(raw))
+	if status < 200 || status > 299 {
+		return nil, statusError(method, path, status, raw)
 	}
 	if len(raw) == 0 {
 		return map[string]any{}, nil
 	}
 	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("%s %s: invalid JSON response: %w", method, path, err)
+	}
+	return out, nil
+}
+
+// callList is call for endpoints whose successful response is a
+// top-level JSON array.
+func (c *client) callList(ctx context.Context, method, path string, body any) ([]any, error) {
+	status, raw, err := c.do(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	if status == http.StatusNotFound && method == http.MethodGet {
+		return nil, nil
+	}
+	if status < 200 || status > 299 {
+		return nil, statusError(method, path, status, raw)
+	}
+	if len(raw) == 0 {
+		return []any{}, nil
+	}
+	var out []any
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("%s %s: invalid JSON response: %w", method, path, err)
 	}

@@ -11,10 +11,11 @@ sees key material or plaintext.
 | `tirocrypt_namespace` | `POST /v1/namespaces`; `GET /v1/namespaces/{ns}` | Removes the namespace from Terraform state only; the server has no namespace deletion API |
 | `tirocrypt_key_spec` | `POST/GET/PATCH /v1/namespaces/{ns}/keys` | Schedules server-side deletion (recovery window); versions are not purged |
 | `tirocrypt_policy` | `POST/GET/PUT/DELETE /v1/namespaces/{ns}/policies` | Deletes the policy and its bindings |
+| `tirocrypt_policy_binding` | `POST/GET/DELETE /v1/namespaces/{ns}/policies/{policy}/bindings` | Deletes the binding |
 
-Key and policy resource IDs are `<namespace>/<name>`. The namespace
-resource ID is its name. All three resources support
-`terraform import`.
+Key and policy resource IDs are `<namespace>/<name>`. Policy
+binding IDs are `<namespace>/<policy>/<binding-id>`. The namespace
+resource ID is its name. All resources support `terraform import`.
 
 Because namespace destroy only removes Terraform state, applying
 the same namespace name again fails with `ALREADY_EXISTS`. Recover

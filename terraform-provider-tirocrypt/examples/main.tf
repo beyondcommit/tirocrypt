@@ -33,3 +33,10 @@ resource "tirocrypt_policy" "app_crypto" {
     actions          = ["Encrypt", "Decrypt", "Rewrap"]
   }
 }
+
+resource "tirocrypt_policy_binding" "operators" {
+  namespace    = tirocrypt_namespace.app.name
+  policy_name  = tirocrypt_policy.app_crypto.name
+  subject_type = "Role"
+  subject_id   = "operators"
+}

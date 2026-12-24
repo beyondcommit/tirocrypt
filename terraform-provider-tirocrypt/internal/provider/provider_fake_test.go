@@ -20,6 +20,10 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func jsonResponse(status int, body map[string]any) (*http.Response, error) {
+	return jsonResponseAny(status, body)
+}
+
+func jsonResponseAny(status int, body any) (*http.Response, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -240,6 +244,186 @@ func TestValidateNamespaceName(t *testing.T) {
 		if _, errs := validateNamespaceName(name, "name"); len(errs) == 0 {
 			t.Errorf("validateNamespaceName(%q) should fail", name)
 		}
+	}
+}
+
+func TestPolicyBindingCreateReadAndDelete(t *testing.T) {
+	const bindingUUID = "018f0000-0000-7000-8000-000000000010"
+	binding := map[string]any{
+		"id":           bindingUUID,
+		"namespace_id": "018f0000-0000-7000-8000-000000000001",
+		"policy_id":    "018f0000-0000-7000-8000-000000000002",
+		"subject_type": "Role",
+		"subject_id":   "operators",
+		"created_at":   "2026-01-01T00:00:00Z",
+	}
+	readBinding := map[string]any{
+		"id":           bindingUUID,
+		"namespace_id": "018f0000-0000-7000-8000-000000000001",
+		"policy_id":    "018f0000-0000-7000-8000-000000000002",
+		"subject_type": "Role",
+		"subject_id":   "operators",
+		"created_at":   "2026-01-02T00:00:00Z",
+	}
+	otherBinding := map[string]any{
+		"id":           "018f0000-0000-7000-8000-000000000099",
+		"namespace_id": "018f0000-0000-7000-8000-000000000001",
+		"policy_id":    "018f0000-0000-7000-8000-000000000002",
+		"subject_type": "Principal",
+		"subject_id":   "alice",
+		"created_at":   "2026-01-01T00:00:00Z",
+	}
+	var requests []string
+	var createBody map[string]any
+	c := testClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/namespaces/app/policies/app-crypto/bindings":
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(raw, &createBody); err != nil {
+				return nil, err
+			}
+			return jsonResponse(http.StatusCreated, binding)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/namespaces/app/policies/app-crypto/bindings":
+			return jsonResponseAny(http.StatusOK, []any{otherBinding, readBinding})
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/namespaces/app/policies/app-crypto/bindings/"+bindingUUID:
+			return &http.Response{
+				StatusCode:    http.StatusNoContent,
+				Header:        make(http.Header),
+				Body:          io.NopCloser(bytes.NewReader(nil)),
+				ContentLength: 0,
+			}, nil
+		default:
+			return jsonResponse(http.StatusNotFound, map[string]any{
+				"error": map[string]any{"code": "NOT_FOUND", "message": "not found"},
+			})
+		}
+	}))
+	d := schema.TestResourceDataRaw(t, resourcePolicyBinding().Schema, map[string]any{
+		"namespace":    "app",
+		"policy_name":  "app-crypto",
+		"subject_type": "Role",
+		"subject_id":   "operators",
+	})
+	if diags := policyBindingCreate(context.Background(), d, c); diags.HasError() {
+		t.Fatalf("create diagnostics: %v", diags)
+	}
+	wantID := "app/app-crypto/" + bindingUUID
+	if d.Id() != wantID || d.Get("binding_id") != bindingUUID || d.Get("policy_id") != binding["policy_id"] {
+		t.Fatalf("ID=%q binding_id=%q policy_id=%q", d.Id(), d.Get("binding_id"), d.Get("policy_id"))
+	}
+	if d.Get("namespace") != "app" || d.Get("policy_name") != "app-crypto" {
+		t.Fatalf("identity = %q/%q", d.Get("namespace"), d.Get("policy_name"))
+	}
+	if d.Get("subject_type") != "Role" || d.Get("subject_id") != "operators" {
+		t.Fatalf("subject = %q/%q", d.Get("subject_type"), d.Get("subject_id"))
+	}
+	if d.Get("created_at") != "2026-01-02T00:00:00Z" {
+		t.Fatalf("created_at should come from read, got %q", d.Get("created_at"))
+	}
+	if createBody["subject_type"] != "Role" || createBody["subject_id"] != "operators" {
+		t.Fatalf("create body = %v", createBody)
+	}
+	if diags := policyBindingDelete(context.Background(), d, c); diags.HasError() {
+		t.Fatalf("delete diagnostics: %v", diags)
+	}
+	if d.Id() != "" {
+		t.Fatalf("ID should be cleared after delete, got %q", d.Id())
+	}
+	wantRequests := []string{
+		"POST /v1/namespaces/app/policies/app-crypto/bindings",
+		"GET /v1/namespaces/app/policies/app-crypto/bindings",
+		"DELETE /v1/namespaces/app/policies/app-crypto/bindings/" + bindingUUID,
+	}
+	if len(requests) != len(wantRequests) {
+		t.Fatalf("requests = %v", requests)
+	}
+	for i := range wantRequests {
+		if requests[i] != wantRequests[i] {
+			t.Fatalf("requests = %v, want %v", requests, wantRequests)
+		}
+	}
+}
+
+func TestPolicyBindingReadClearsMissingBinding(t *testing.T) {
+	c := testClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/namespaces/app/policies/app-crypto/bindings" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		return jsonResponseAny(http.StatusOK, []any{
+			map[string]any{"id": "018f0000-0000-7000-8000-000000000099"},
+		})
+	}))
+	d := schema.TestResourceDataRaw(t, resourcePolicyBinding().Schema, map[string]any{})
+	d.SetId("app/app-crypto/018f0000-0000-7000-8000-000000000010")
+	if diags := policyBindingRead(context.Background(), d, c); diags.HasError() {
+		t.Fatalf("read diagnostics: %v", diags)
+	}
+	if d.Id() != "" {
+		t.Fatalf("missing binding should leave state, got %q", d.Id())
+	}
+}
+
+func TestPolicyBindingReadRejectsMalformedID(t *testing.T) {
+	c := testClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("malformed IDs must not reach HTTP")
+		return nil, nil
+	}))
+	d := schema.TestResourceDataRaw(t, resourcePolicyBinding().Schema, map[string]any{})
+	d.SetId("app/app-crypto/not-a-uuid")
+	if diags := policyBindingRead(context.Background(), d, c); !diags.HasError() {
+		t.Fatal("malformed binding ID should error")
+	}
+}
+
+func TestCallListResponseShapes(t *testing.T) {
+	tests := []struct {
+		name       string
+		status     int
+		raw        string
+		wantLength int
+		wantErr    bool
+		wantNil    bool
+	}{
+		{name: "not found", status: http.StatusNotFound, raw: `{"error":{"code":"NOT_FOUND","message":"missing"}}`, wantNil: true},
+		{name: "empty", status: http.StatusOK, raw: ``, wantLength: 0},
+		{name: "items", status: http.StatusOK, raw: `[{"id":"1"},{"id":"2"}]`, wantLength: 2},
+		{name: "server error", status: http.StatusInternalServerError, raw: `{"error":{"code":"INTERNAL","message":"boom"}}`, wantErr: true},
+		{name: "invalid json", status: http.StatusOK, raw: `{`, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    tc.status,
+					Header:        make(http.Header),
+					Body:          io.NopCloser(bytes.NewReader([]byte(tc.raw))),
+					ContentLength: int64(len(tc.raw)),
+				}, nil
+			}))
+			got, err := c.callList(context.Background(), "GET", "/v1/test", nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("callList error: %v", err)
+			}
+			if tc.wantNil {
+				if got != nil {
+					t.Fatalf("got %v, want nil", got)
+				}
+				return
+			}
+			if len(got) != tc.wantLength {
+				t.Fatalf("length = %d, want %d", len(got), tc.wantLength)
+			}
+		})
 	}
 }
 
