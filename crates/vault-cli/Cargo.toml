@@ -19,11 +19,13 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 hmac.workspace = true
 time.workspace = true
 vault-audit = { path = "../vault-audit", version = "0.1.0" }
 vault-core.workspace = true
 vault-crypto = { path = "../vault-crypto", version = "0.1.0" }
+vault-sdk = { path = "../vault-sdk", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 uuid.workspace = true
 zeroize.workspace = true

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a live SQLite connector for field inventory (DISC-002, partial): `tirocrypt-cli discovery sqlite --database <file> [--sample-rows <n>]` runs fully offline, opens the database read-only via sqlx, classifies tables/columns with the SDK's `inventory_database_schema`, and optionally content-scans up to n sampled text values per table — the report carries table/column metadata, classifications, kinds, and counts only, and sampled values never appear in it. SaaS and warehouse connectors remain open.
+
 - Added a Terraform provider in `terraform-provider-tirocrypt/` (INT-006, partial): `tirocrypt_namespace`, `tirocrypt_key_spec`, `tirocrypt_policy`, and `tirocrypt_policy_binding` resources over the REST API with import support and a sensitive token setting. Key/policy resources were verified against a local dev server (apply, empty second plan, destroy); namespace and binding support is covered by local provider tests. Namespace destroy removes state only because the server has no namespace deletion API.
 
 - Documented the security advisory publishing process in `SECURITY.md` (OPS-005, partial): private GHSA drafting, CVSS/CVE assessment, fix verification against CI gates, signed patch release followed by advisory publication, and embargo discipline. The independent assessment half of OPS-005 remains open.

@@ -1,5 +1,6 @@
 mod client;
 mod commands;
+mod discovery;
 mod sigv4;
 mod timestamp;
 
@@ -11,7 +12,10 @@ use vault_core::brand;
 use zeroize::Zeroizing;
 
 use crate::client::{ClientConfig, VaultClient};
-use crate::commands::{run_offline_audit_bundle, run_offline_audit_verify, AuditCommand, Command};
+use crate::commands::{
+    run_discovery_sqlite, run_offline_audit_bundle, run_offline_audit_verify, AuditCommand,
+    Command, DiscoveryCommand,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = brand::CLI_NAME, version)]
@@ -92,6 +96,25 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(err) => err.exit(),
     };
+
+    // `discovery` runs 100% offline without constructing a network
+    // client. Every variant is handled here so a future variant cannot
+    // fall through to network dispatch by accident.
+    if let Command::Discovery { cmd } = &cli.command {
+        let result = match cmd {
+            DiscoveryCommand::Sqlite {
+                database,
+                sample_rows,
+            } => run_discovery_sqlite(database, *sample_rows).await,
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     // `audit verify` runs 100% offline without constructing a network client.
     if let Command::Audit {

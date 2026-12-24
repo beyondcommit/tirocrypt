@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -141,6 +141,12 @@ pub enum Command {
     Audit {
         #[command(subcommand)]
         cmd: AuditCommand,
+    },
+    /// Local data discovery (DISC-002): inventory sensitive fields in
+    /// local data stores. Runs fully offline; no server is contacted.
+    Discovery {
+        #[command(subcommand)]
+        cmd: DiscoveryCommand,
     },
 }
 
@@ -635,6 +641,24 @@ pub enum DatakeyCommand {
         aad_b64: Option<String>,
         #[arg(long)]
         key_version: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiscoveryCommand {
+    /// Inventory a local SQLite database's schema (read-only). Column
+    /// names are classified with the SDK's schema inventory; with
+    /// `--sample-rows`, a bounded number of values per table are also
+    /// content-scanned (numbers stored as integers are scanned too).
+    /// The report carries kinds and counts only — sampled values never
+    /// appear in it.
+    Sqlite {
+        /// Path to the SQLite database file.
+        #[arg(long)]
+        database: PathBuf,
+        /// Rows per table to content-scan (0 = schema only, max 10000).
+        #[arg(long, default_value_t = 0)]
+        sample_rows: u32,
     },
 }
 
@@ -1778,6 +1802,13 @@ fn print_json(val: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Run the local SQLite discovery connector (DISC-002) and print its
+/// report. Fully offline: no server client is constructed for it.
+pub async fn run_discovery_sqlite(database: &Path, sample_rows: u32) -> Result<(), String> {
+    let report = crate::discovery::inventory_sqlite(database, sample_rows).await?;
+    print_json(&report)
+}
+
 pub fn run_offline_audit_verify(pubkey_b64: &str, file: &PathBuf) -> Result<(), String> {
     let raw_pk = STANDARD
         .decode(pubkey_b64.trim())
@@ -2103,6 +2134,10 @@ async fn transform_values(
 
 pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Result<(), String> {
     match cmd {
+        // Intercepted in `main` before any network client exists.
+        Command::Discovery { .. } => {
+            Err("discovery commands run locally and do not reach this dispatch".to_string())
+        }
         Command::Init(args) => {
             let res = client
                 .post_json(
