@@ -413,12 +413,17 @@ pub enum KeyCommand {
     },
     /// Server-side key posture report (POST-001): inventory by
     /// algorithm and state, plus experimental-algorithm,
-    /// rotation-overdue, pending-deletion and (with
-    /// --stale-after-days) stale-key findings. Metadata only.
+    /// rotation-overdue, pending-deletion, deprecated-algorithm
+    /// (with --deprecated-algorithms) and stale-key (with
+    /// --stale-after-days) findings. Metadata only.
     Posture {
         /// Flag active keys not updated within this many days as stale.
         #[arg(long)]
         stale_after_days: Option<u64>,
+        /// Algorithms your policy treats as deprecated; keys using
+        /// one are flagged. Repeat or comma-separate.
+        #[arg(long, value_delimiter = ',')]
+        deprecated_algorithms: Vec<AlgorithmArg>,
     },
     /// List key version metadata for a key specification.
     Versions { name: String },
@@ -697,6 +702,10 @@ pub enum AuditCommand {
         /// Flag active keys not updated within this many days as stale.
         #[arg(long)]
         stale_after_days: Option<u64>,
+        /// Algorithms your policy treats as deprecated; keys using
+        /// one are flagged in the embedded posture report.
+        #[arg(long, value_delimiter = ',')]
+        deprecated_algorithms: Vec<AlgorithmArg>,
         /// Desired-policy plan file (same JSON as `policy plan`); when
         /// given, the report also carries policy drift findings.
         #[arg(long)]
@@ -1083,11 +1092,23 @@ fn parse_rfc3339(value: Option<&Value>) -> Option<time::OffsetDateTime> {
         })
 }
 
+/// Wire (serde) name of a cipher algorithm, as it appears in key
+/// metadata returned by the server.
+fn algorithm_wire_name(algorithm: CipherAlgorithm) -> &'static str {
+    match algorithm {
+        CipherAlgorithm::HkdfAes256Gcm => "HkdfAes256Gcm",
+        CipherAlgorithm::Aes256GcmSiv => "Aes256GcmSiv",
+        CipherAlgorithm::XChaCha20Poly1305 => "XChaCha20Poly1305",
+        CipherAlgorithm::FpeFf1 => "FpeFf1",
+    }
+}
+
 /// Build the POST-001 server-side key posture report from key
 /// metadata (as returned by the key list endpoint). Counts keys by
 /// algorithm and state and flags, per key: FF1 (experimental, G3 gate
 /// open), rotation overdue (`next_rotation_at` in the past while
-/// active), pending deletion, and — only when `stale_after_days` is
+/// active), pending deletion, keys using an operator-declared
+/// deprecated algorithm, and — only when `stale_after_days` is
 /// given — active keys not updated within that window. Metadata only;
 /// no key material or payloads are read.
 fn build_key_posture(
@@ -1095,7 +1116,12 @@ fn build_key_posture(
     keys: &[Value],
     now: time::OffsetDateTime,
     stale_after_days: Option<u64>,
+    deprecated_algorithms: &[CipherAlgorithm],
 ) -> Value {
+    let deprecated: std::collections::HashSet<&'static str> = deprecated_algorithms
+        .iter()
+        .map(|a| algorithm_wire_name(*a))
+        .collect();
     let mut by_algorithm = std::collections::BTreeMap::new();
     let mut by_state = std::collections::BTreeMap::new();
     let mut findings = Vec::new();
@@ -1116,6 +1142,15 @@ fn build_key_posture(
                 "key": name,
                 "kind": "experimental_algorithm",
                 "detail": "FF1 is experimental and not cleared for production (G3 gate open)",
+            }));
+        }
+        if deprecated.contains(algorithm) {
+            findings.push(json!({
+                "key": name,
+                "kind": "deprecated_algorithm",
+                "detail": format!(
+                    "key uses {algorithm}, declared deprecated by operator policy"
+                ),
             }));
         }
         if state == "PendingDeletion" {
@@ -1600,6 +1635,7 @@ fn write_file_atomic(path: &std::path::Path, contents: &[u8]) -> Result<(), Stri
 /// `revoked_at`/`expires_at` only; no token values or hashes are
 /// read. Residency is not reported: the data model carries no region
 /// information, so this report makes no residency claim.
+#[allow(clippy::too_many_arguments)]
 fn build_encryption_inventory(
     namespace: &str,
     keys: &[Value],
@@ -1607,6 +1643,7 @@ fn build_encryption_inventory(
     tokens: &[Value],
     now: time::OffsetDateTime,
     stale_after_days: Option<u64>,
+    deprecated_algorithms: &[CipherAlgorithm],
     desired: Option<&[PolicyPlanPolicy]>,
 ) -> Result<Value, String> {
     let mut policy_names: Vec<String> = policies
@@ -1626,7 +1663,7 @@ fn build_encryption_inventory(
     }
     let mut report = json!({
         "namespace": namespace,
-        "keys": build_key_posture(namespace, keys, now, stale_after_days),
+        "keys": build_key_posture(namespace, keys, now, stale_after_days, deprecated_algorithms),
         "policies": {
             "total": policies.len(),
             "names": policy_names,
@@ -2435,14 +2472,22 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     .await?;
                 print_json(&res)
             }
-            KeyCommand::Posture { stale_after_days } => {
+            KeyCommand::Posture {
+                stale_after_days,
+                deprecated_algorithms,
+            } => {
                 let keys =
                     list_all_items(client, &format!("/v1/namespaces/{namespace}/keys")).await?;
+                let deprecated: Vec<CipherAlgorithm> = deprecated_algorithms
+                    .iter()
+                    .map(|a| CipherAlgorithm::from(*a))
+                    .collect();
                 print_json(&build_key_posture(
                     namespace,
                     &keys,
                     time::OffsetDateTime::now_utc(),
                     stale_after_days,
+                    &deprecated,
                 ))
             }
             KeyCommand::Versions { name } => {
@@ -3351,6 +3396,7 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
             }
             AuditCommand::Inventory {
                 stale_after_days,
+                deprecated_algorithms,
                 plan,
             } => {
                 // Parse the plan before any server call so a malformed
@@ -3382,6 +3428,10 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                         .await?;
                 let tokens =
                     list_all_items(client, &format!("/v1/namespaces/{namespace}/tokens")).await?;
+                let deprecated: Vec<CipherAlgorithm> = deprecated_algorithms
+                    .iter()
+                    .map(|a| CipherAlgorithm::from(*a))
+                    .collect();
                 print_json(&build_encryption_inventory(
                     namespace,
                     &keys,
@@ -3389,6 +3439,7 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                     &tokens,
                     time::OffsetDateTime::now_utc(),
                     stale_after_days,
+                    &deprecated,
                     desired.as_deref(),
                 )?)
             }
@@ -3877,7 +3928,7 @@ mod tests {
             json!({"name": "bad-ts", "algorithm": "HkdfAes256Gcm", "state": "Disabled",
                    "updated_at": "not-a-date", "rotation_policy": {}}),
         ];
-        let report = build_key_posture("default", &keys, now, Some(90));
+        let report = build_key_posture("default", &keys, now, Some(90), &[]);
         assert_eq!(report["total_keys"], 4);
         assert_eq!(report["by_algorithm"]["HkdfAes256Gcm"], 2);
         assert_eq!(report["by_state"]["Active"], 2);
@@ -3900,12 +3951,88 @@ mod tests {
             ]
         );
         // Without a stale threshold, stale_key is not flagged.
-        let report = build_key_posture("default", &keys, now, None);
+        let report = build_key_posture("default", &keys, now, None, &[]);
         assert_eq!(report["finding_count"], 4);
         assert_eq!(
-            build_key_posture("default", &[], now, Some(90))["total_keys"],
+            build_key_posture("default", &[], now, Some(90), &[])["total_keys"],
             0
         );
+
+        // Operator-declared deprecated algorithms flag exactly the
+        // keys using them (here the two HkdfAes256Gcm keys), in key
+        // order, and duplicates in the declaration change nothing.
+        let report = build_key_posture(
+            "default",
+            &keys,
+            now,
+            None,
+            &[
+                CipherAlgorithm::HkdfAes256Gcm,
+                CipherAlgorithm::HkdfAes256Gcm,
+            ],
+        );
+        let deprecated_keys: Vec<&str> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["kind"] == "deprecated_algorithm")
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(deprecated_keys, vec!["fresh", "bad-ts"]);
+        // Declaring FF1 deprecated adds to, not replaces, the
+        // experimental finding for that key.
+        let report = build_key_posture(
+            "default",
+            &keys,
+            now,
+            None,
+            &[CipherAlgorithm::FpeFf1],
+        );
+        let ff1_kinds: Vec<&str> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["key"] == "old-ff1")
+            .map(|f| f["kind"].as_str().unwrap())
+            .collect();
+        assert!(ff1_kinds.contains(&"experimental_algorithm"));
+        assert!(ff1_kinds.contains(&"deprecated_algorithm"));
+
+        // An algorithm this CLI doesn't know (a newer server) is
+        // counted in by_algorithm but never deprecated-flagged: it
+        // cannot match any declared value.
+        let future = vec![json!({"name": "future", "algorithm": "FutureAlg2027",
+                                 "state": "Active", "updated_at": "2026-05-01T00:00:00Z",
+                                 "rotation_policy": {}})];
+        let report = build_key_posture(
+            "default",
+            &future,
+            now,
+            None,
+            &[CipherAlgorithm::HkdfAes256Gcm],
+        );
+        assert_eq!(report["by_algorithm"]["FutureAlg2027"], 1);
+        assert_eq!(report["finding_count"], 0);
+    }
+
+    #[test]
+    fn algorithm_wire_names_match_serde_names() {
+        // `algorithm_wire_name` is a hand-written copy of the
+        // CipherAlgorithm serde names used to match server key
+        // metadata; pin them together so a serde rename fails here
+        // instead of silently zeroing posture findings.
+        for algorithm in [
+            CipherAlgorithm::HkdfAes256Gcm,
+            CipherAlgorithm::Aes256GcmSiv,
+            CipherAlgorithm::XChaCha20Poly1305,
+            CipherAlgorithm::FpeFf1,
+        ] {
+            let serde_name = serde_json::to_value(algorithm).unwrap();
+            assert_eq!(
+                algorithm_wire_name(algorithm),
+                serde_name.as_str().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -3924,7 +4051,7 @@ mod tests {
             json!({"name": "old", "expires_at": "2026-01-01T00:00:00Z", "revoked_at": null}),
         ];
         let report =
-            build_encryption_inventory("default", &keys, &policies, &tokens, now, None, None)
+            build_encryption_inventory("default", &keys, &policies, &tokens, now, None, &[], None)
                 .unwrap();
         assert_eq!(report["keys"]["total_keys"], 1);
         assert_eq!(report["policies"]["total"], 2);
@@ -3936,6 +4063,26 @@ mod tests {
         assert_eq!(report["tokens"]["active"], 1);
         assert_eq!(report["tokens"]["revoked"], 1);
         assert_eq!(report["tokens"]["expired"], 1);
+        // The deprecated list is forwarded into the embedded
+        // posture report.
+        let report = build_encryption_inventory(
+            "default",
+            &keys,
+            &policies,
+            &tokens,
+            now,
+            None,
+            &[CipherAlgorithm::HkdfAes256Gcm],
+            None,
+        )
+        .unwrap();
+        let kinds: Vec<&str> = report["keys"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["deprecated_algorithm"]);
         // Without a desired plan, no drift section is reported.
         assert!(report.get("policy_drift").is_none());
     }
@@ -3969,6 +4116,7 @@ mod tests {
             &[],
             now,
             None,
+            &[],
             Some(&desired),
         )
         .unwrap();
@@ -3991,6 +4139,7 @@ mod tests {
             &[],
             now,
             None,
+            &[],
             Some(&desired),
         )
         .unwrap_err();
@@ -4248,6 +4397,42 @@ mod tests {
         .is_ok());
         assert!(Harness::try_parse_from([vault_core::brand::CLI_NAME, "policy", "bindings", "app-policy"]).is_ok());
         assert!(Harness::try_parse_from([vault_core::brand::CLI_NAME, "key", "versions", "card-vault"]).is_ok());
+        // POST-001: deprecated-algorithm flags parse in comma and
+        // repeated forms on both surfaces.
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "key",
+            "posture",
+            "--deprecated-algorithms",
+            "hkdf-aes256-gcm,ff1"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "key",
+            "posture",
+            "--deprecated-algorithms",
+            "hkdf-aes256-gcm",
+            "--deprecated-algorithms",
+            "xchacha20-poly1305"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "audit",
+            "inventory",
+            "--deprecated-algorithms",
+            "aes256-gcm-siv"
+        ])
+        .is_ok());
+        assert!(Harness::try_parse_from([
+            vault_core::brand::CLI_NAME,
+            "key",
+            "posture",
+            "--deprecated-algorithms",
+            "not-an-algorithm"
+        ])
+        .is_err());
         assert!(Harness::try_parse_from([
             vault_core::brand::CLI_NAME,
             "ns",
