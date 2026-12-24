@@ -1,4 +1,4 @@
-use vault_core::{Action, CoreError, Effect, Namespace, Policy, Principal};
+use vault_core::{Action, CipherAlgorithm, CoreError, Effect, Namespace, Policy, Principal};
 use uuid::Uuid;
 
 /// Stateless RBAC policy evaluation and token-delegation validation engine.
@@ -44,6 +44,43 @@ impl PolicyEngine {
         key_spec_name: &str,
         action: Action,
     ) -> Result<(), CoreError> {
+        Self::evaluate_with_algorithm(principal, namespace, policies, key_spec_name, action, None)
+    }
+
+    /// Algorithm dimension of rule matching (POL-001). With a known
+    /// `algorithm`, a restricted rule matches only when listed. With
+    /// `None` (algorithm-free evaluation, used where no algorithm is
+    /// known or applicable — administration and other non-key
+    /// actions), a restricted rule never matches, so it can neither
+    /// grant nor deny there. Data-plane authorization runs in two
+    /// phases: a potential probe (see the service layer) followed by
+    /// exact evaluation with the key's algorithm.
+    fn algorithm_matches(
+        rule: &vault_core::PolicyRule,
+        algorithm: Option<CipherAlgorithm>,
+    ) -> bool {
+        if rule.algorithms.is_empty() {
+            return true;
+        }
+        match algorithm {
+            Some(a) => rule.algorithms.contains(&a),
+            None => false,
+        }
+    }
+
+    /// Like [`Self::evaluate`], but also evaluates each rule's
+    /// algorithm restriction against a known `algorithm` (POL-001):
+    /// a rule with a non-empty `algorithms` list matches only when
+    /// the algorithm is listed. Rules with an empty list match as
+    /// before.
+    pub fn evaluate_with_algorithm(
+        principal: &Principal,
+        namespace: &Namespace,
+        policies: &[Policy],
+        key_spec_name: &str,
+        action: Action,
+        algorithm: Option<CipherAlgorithm>,
+    ) -> Result<(), CoreError> {
         if !Self::principal_can_access_namespace(principal, namespace.id, &namespace.name) {
             return Err(CoreError::PermissionDenied);
         }
@@ -56,6 +93,7 @@ impl PolicyEngine {
             for rule in &policy.rules {
                 if Self::matches_pattern(&rule.key_spec_pattern, key_spec_name)
                     && rule.actions.contains(&action)
+                    && Self::algorithm_matches(rule, algorithm)
                 {
                     match rule.effect {
                         Effect::Deny => return Err(CoreError::PermissionDenied),
@@ -70,6 +108,28 @@ impl PolicyEngine {
         } else {
             Err(CoreError::PermissionDenied)
         }
+    }
+
+    /// Whether any policy in `policies` carries an explicit `Deny`
+    /// rule matching name, action, and the algorithm dimension (see
+    /// [`Self::algorithm_matches`]). Used for system-admin bypass
+    /// checks, where an explicit deny must win over the bypass.
+    pub fn has_explicit_deny(
+        policies: &[Policy],
+        namespace_id: Uuid,
+        key_spec_name: &str,
+        action: Action,
+        algorithm: Option<CipherAlgorithm>,
+    ) -> bool {
+        policies.iter().any(|policy| {
+            policy.namespace_id == namespace_id
+                && policy.rules.iter().any(|rule| {
+                    rule.effect == Effect::Deny
+                        && Self::matches_pattern(&rule.key_spec_pattern, key_spec_name)
+                        && rule.actions.contains(&action)
+                        && Self::algorithm_matches(rule, algorithm)
+                })
+        })
     }
 
     /// Validates that a `TokenAdmin` caller may attach `attached_policies` to a
@@ -102,7 +162,7 @@ impl PolicyEngine {
 mod tests {
     use super::*;
     use time::OffsetDateTime;
-    use vault_core::{AuthMethod, PolicyRule};
+    use vault_core::{AuthMethod, CipherAlgorithm, PolicyRule};
 
     fn test_namespace(name: &str) -> Namespace {
         Namespace {
@@ -147,6 +207,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::Encrypt, Action::GenerateDataKey],
+                algorithms: Vec::new(),
             }],
         );
 
@@ -198,6 +259,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::Encrypt, Action::Decrypt],
+                algorithms: Vec::new(),
             }],
         );
         let deny_decrypt = make_policy(
@@ -207,6 +269,7 @@ mod tests {
                 effect: Effect::Deny,
                 key_spec_pattern: "card-*".into(),
                 actions: vec![Action::Decrypt],
+                algorithms: Vec::new(),
             }],
         );
 
@@ -243,6 +306,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "payments-*".into(),
                 actions: vec![Action::Encrypt],
+                algorithms: Vec::new(),
             }],
         );
         assert!(PolicyEngine::evaluate(
@@ -271,6 +335,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::Encrypt],
+                algorithms: Vec::new(),
             }],
         );
         let policy_in_b = make_policy(
@@ -280,6 +345,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::Encrypt],
+                algorithms: Vec::new(),
             }],
         );
 
@@ -308,6 +374,129 @@ mod tests {
     }
 
     #[test]
+    fn policy_algorithm_restriction_matrix() {
+        let ns = test_namespace("payments");
+        let principal = test_principal(None, vec!["payments"], vec!["svc"]);
+        let aes_only = make_policy(
+            ns.id,
+            "aes-only",
+            vec![PolicyRule {
+                effect: Effect::Allow,
+                key_spec_pattern: "*".into(),
+                actions: vec![Action::Encrypt, Action::KeyCreate],
+                algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+            }],
+        );
+
+        // Matching algorithm is allowed; a different one is not.
+        assert!(PolicyEngine::evaluate_with_algorithm(
+            &principal,
+            &ns,
+            std::slice::from_ref(&aes_only),
+            "k1",
+            Action::Encrypt,
+            Some(CipherAlgorithm::HkdfAes256Gcm),
+        )
+        .is_ok());
+        assert_eq!(
+            PolicyEngine::evaluate_with_algorithm(
+                &principal,
+                &ns,
+                std::slice::from_ref(&aes_only),
+                "k1",
+                Action::Encrypt,
+                Some(CipherAlgorithm::XChaCha20Poly1305),
+            ),
+            Err(CoreError::PermissionDenied)
+        );
+        // With no algorithm being evaluated, a restricted rule never
+        // matches (the data-plane potential probe lives in the
+        // service layer; exact evaluation happens there too).
+        assert_eq!(
+            PolicyEngine::evaluate(
+                &principal,
+                &ns,
+                std::slice::from_ref(&aes_only),
+                "k1",
+                Action::Encrypt
+            ),
+            Err(CoreError::PermissionDenied)
+        );
+        // ...but it can never grant an action that carries no
+        // algorithm, such as policy administration.
+        let restricted_admin = make_policy(
+            ns.id,
+            "restricted-admin",
+            vec![PolicyRule {
+                effect: Effect::Allow,
+                key_spec_pattern: "*".into(),
+                actions: vec![Action::PolicyAdmin],
+                algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+            }],
+        );
+        assert_eq!(
+            PolicyEngine::evaluate(
+                &principal,
+                &ns,
+                std::slice::from_ref(&restricted_admin),
+                "*",
+                Action::PolicyAdmin
+            ),
+            Err(CoreError::PermissionDenied)
+        );
+
+        // A restricted Deny blocks only its algorithms; an
+        // unrestricted Allow still covers the rest.
+        let deny_aes = make_policy(
+            ns.id,
+            "deny-aes-decrypt",
+            vec![PolicyRule {
+                effect: Effect::Deny,
+                key_spec_pattern: "*".into(),
+                actions: vec![Action::Decrypt],
+                algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+            }],
+        );
+        let allow_decrypt = make_policy(
+            ns.id,
+            "allow-decrypt",
+            vec![PolicyRule {
+                effect: Effect::Allow,
+                key_spec_pattern: "*".into(),
+                actions: vec![Action::Decrypt],
+                algorithms: Vec::new(),
+            }],
+        );
+        let policies = [allow_decrypt, deny_aes];
+        assert_eq!(
+            PolicyEngine::evaluate_with_algorithm(
+                &principal,
+                &ns,
+                &policies,
+                "k1",
+                Action::Decrypt,
+                Some(CipherAlgorithm::HkdfAes256Gcm),
+            ),
+            Err(CoreError::PermissionDenied)
+        );
+        assert!(PolicyEngine::evaluate_with_algorithm(
+            &principal,
+            &ns,
+            &policies,
+            "k1",
+            Action::Decrypt,
+            Some(CipherAlgorithm::Aes256GcmSiv),
+        )
+        .is_ok());
+        // Algorithm-free evaluation does not see the restricted
+        // Deny at all; only the exact evaluation above applies it.
+        assert!(PolicyEngine::evaluate(
+            &principal, &ns, &policies, "k1", Action::Decrypt
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn token_admin_delegation_allows_namespace_encrypt_policy_and_rejects_system_admin_or_other_ns()
     {
         let ns_a = Uuid::now_v7();
@@ -320,6 +509,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::TokenAdmin],
+                algorithms: Vec::new(),
             }],
         );
         let ns_a_encrypt = make_policy(
@@ -329,6 +519,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::Encrypt],
+                algorithms: Vec::new(),
             }],
         );
         let ns_a_sysadmin = make_policy(
@@ -338,6 +529,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::SystemAdmin],
+                algorithms: Vec::new(),
             }],
         );
         let ns_b_encrypt = make_policy(
@@ -347,6 +539,7 @@ mod tests {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".into(),
                 actions: vec![Action::Encrypt],
+                algorithms: Vec::new(),
             }],
         );
 

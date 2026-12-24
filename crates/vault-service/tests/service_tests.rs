@@ -1219,6 +1219,7 @@ async fn datakey_usage_enforced_decrypt_cannot_unwrap_datakey_and_rewrap_checks_
                     effect: Effect::Allow,
                     key_spec_pattern: "dk-key".into(),
                     actions: vec![Action::Rewrap],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -1274,6 +1275,7 @@ async fn datakey_usage_enforced_decrypt_cannot_unwrap_datakey_and_rewrap_checks_
                     effect: Effect::Allow,
                     key_spec_pattern: "dk-key".into(),
                     actions: vec![Action::RewrapDataKey],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -1590,6 +1592,7 @@ async fn rbac_cross_namespace_and_token_admin_delegation() {
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::TokenAdmin],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -1606,6 +1609,7 @@ async fn rbac_cross_namespace_and_token_admin_delegation() {
                     effect: Effect::Allow,
                     key_spec_pattern: "k1".into(),
                     actions: vec![Action::Encrypt],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -1622,6 +1626,7 @@ async fn rbac_cross_namespace_and_token_admin_delegation() {
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::SystemAdmin],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -1638,6 +1643,7 @@ async fn rbac_cross_namespace_and_token_admin_delegation() {
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::Encrypt],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -2238,6 +2244,7 @@ async fn policy_admin_cannot_create_or_bind_system_admin_policy() {
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::SystemAdmin],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -2256,6 +2263,7 @@ async fn policy_admin_cannot_create_or_bind_system_admin_policy() {
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::PolicyAdmin],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -2296,6 +2304,7 @@ async fn policy_admin_cannot_create_or_bind_system_admin_policy() {
                         effect: Effect::Allow,
                         key_spec_pattern: "*".into(),
                         actions: vec![Action::SystemAdmin],
+                        algorithms: Vec::new(),
                     }],
                 },
             )
@@ -3211,6 +3220,7 @@ async fn forensic_audit_emits_failed_crypto_ops_and_safe_token_create_details() 
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::KeyRead],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -3311,6 +3321,7 @@ async fn day2_update_policy_list_bindings_and_key_versions_enforce_rbac_and_hygi
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::PolicyAdmin],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -3351,6 +3362,7 @@ async fn day2_update_policy_list_bindings_and_key_versions_enforce_rbac_and_hygi
                     effect: Effect::Allow,
                     key_spec_pattern: "app-*".into(),
                     actions: vec![Action::Encrypt],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -3381,6 +3393,7 @@ async fn day2_update_policy_list_bindings_and_key_versions_enforce_rbac_and_hygi
                 effect: Effect::Allow,
                 key_spec_pattern: "app-*".into(),
                 actions: vec![Action::Encrypt, Action::Decrypt],
+                algorithms: Vec::new(),
             }],
         )
         .await
@@ -3406,6 +3419,7 @@ async fn day2_update_policy_list_bindings_and_key_versions_enforce_rbac_and_hygi
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::SystemAdmin],
+                    algorithms: Vec::new(),
                 }],
             )
             .await
@@ -3423,6 +3437,7 @@ async fn day2_update_policy_list_bindings_and_key_versions_enforce_rbac_and_hygi
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::KeyRead],
+                    algorithms: Vec::new(),
                 }],
             )
             .await
@@ -3482,6 +3497,7 @@ async fn pagination_boundaries_across_list_apis() {
                         effect: Effect::Allow,
                         key_spec_pattern: "*".into(),
                         actions: vec![Action::KeyRead],
+                        algorithms: Vec::new(),
                     }],
                 },
             )
@@ -6763,6 +6779,7 @@ async fn validate_policy_dry_run_valid_rejects_escalation_and_does_not_persist()
                     effect: Effect::Allow,
                     key_spec_pattern: "app-*".into(),
                     actions: vec![Action::Encrypt, Action::Decrypt],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -6789,6 +6806,7 @@ async fn validate_policy_dry_run_valid_rejects_escalation_and_does_not_persist()
                         effect: Effect::Allow,
                         key_spec_pattern: "app-*-bad".into(),
                         actions: vec![Action::Encrypt],
+                        algorithms: Vec::new(),
                     }],
                 },
             )
@@ -6807,6 +6825,7 @@ async fn validate_policy_dry_run_valid_rejects_escalation_and_does_not_persist()
                     effect: Effect::Allow,
                     key_spec_pattern: "*".into(),
                     actions: vec![Action::PolicyAdmin],
+                    algorithms: Vec::new(),
                 }],
             },
         )
@@ -6845,6 +6864,7 @@ async fn validate_policy_dry_run_valid_rejects_escalation_and_does_not_persist()
                         effect: Effect::Allow,
                         key_spec_pattern: "*".into(),
                         actions: vec![Action::SystemAdmin],
+                        algorithms: Vec::new(),
                     }],
                 },
             )
@@ -6852,6 +6872,644 @@ async fn validate_policy_dry_run_valid_rejects_escalation_and_does_not_persist()
             .unwrap_err(),
         CoreError::PermissionDenied
     );
+}
+
+#[tokio::test]
+async fn policy_algorithm_restriction_enforced_on_crypto_and_key_create() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+    h.service
+        .create_namespace(&ctx(admin.clone(), "a1"), "algo-ns".into())
+        .await
+        .unwrap();
+
+    // One AES (HKDF) key and one ChaCha key, plus ciphertexts as admin.
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "a2"), default_key_req("algo-ns", "aes-key"))
+        .await
+        .unwrap();
+    let mut chacha_req = default_key_req("algo-ns", "chacha-key");
+    chacha_req.algorithm = CipherAlgorithm::XChaCha20Poly1305;
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "a3"), chacha_req)
+        .await
+        .unwrap();
+    let aes_ct = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "a4"),
+            EncryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                plaintext: SecretBytes::from_slice(b"aes-data"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+    let chacha_ct = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "a5"),
+            EncryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "chacha-key".into(),
+                plaintext: SecretBytes::from_slice(b"chacha-data"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Policy: encrypt/decrypt/create only for HKDF-AES keys.
+    let aes_policy = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "a6"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "aes-only".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Encrypt, Action::Decrypt, Action::KeyCreate],
+                    algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let restricted = Principal {
+        id: "restricted-svc".into(),
+        auth_method: AuthMethod::OidcJwt,
+        namespace_scope: None,
+        allowed_namespaces: vec!["algo-ns".into()],
+        roles: vec![],
+        direct_policy_ids: vec![aes_policy.id],
+    };
+
+    // Encrypt: AES key allowed, ChaCha key denied by algorithm.
+    h.service
+        .encrypt(
+            &ctx(restricted.clone(), "a7"),
+            EncryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                plaintext: SecretBytes::from_slice(b"ok"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .encrypt(
+                &ctx(restricted.clone(), "a8"),
+                EncryptRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "chacha-key".into(),
+                    plaintext: SecretBytes::from_slice(b"no"),
+                    aad: None,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+
+    // Decrypt: same split.
+    h.service
+        .decrypt(
+            &ctx(restricted.clone(), "a9"),
+            DecryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                ciphertext: aes_ct.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .decrypt(
+                &ctx(restricted.clone(), "a10"),
+                DecryptRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "chacha-key".into(),
+                    ciphertext: chacha_ct.ciphertext.clone(),
+                    aad: None,
+                    key_version: None,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+
+    // KeyCreate: requested algorithm is evaluated too.
+    h.service
+        .create_key_spec(
+            &ctx(restricted.clone(), "a11"),
+            default_key_req("algo-ns", "aes-key-2"),
+        )
+        .await
+        .unwrap();
+    let mut chacha_create = default_key_req("algo-ns", "chacha-key-2");
+    chacha_create.algorithm = CipherAlgorithm::XChaCha20Poly1305;
+    assert_eq!(
+        h.service
+            .create_key_spec(&ctx(restricted.clone(), "a12"), chacha_create)
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+
+    // A restricted Deny overrides an unrestricted Allow for its
+    // algorithm only.
+    let deny_aes_decrypt = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "a13"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "deny-aes-decrypt".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Deny,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Decrypt],
+                    algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let broad = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "a14"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "broad-decrypt".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Decrypt],
+                    algorithms: Vec::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let denied = Principal {
+        direct_policy_ids: vec![broad.id, deny_aes_decrypt.id],
+        ..restricted.clone()
+    };
+    assert_eq!(
+        h.service
+            .decrypt(
+                &ctx(denied.clone(), "a15"),
+                DecryptRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "aes-key".into(),
+                    ciphertext: aes_ct.ciphertext.clone(),
+                    aad: None,
+                    key_version: None,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+    h.service
+        .decrypt(
+            &ctx(denied, "a16"),
+            DecryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "chacha-key".into(),
+                ciphertext: chacha_ct.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Duplicate algorithms in a rule are rejected at write time.
+    assert!(matches!(
+        h.service
+            .create_policy(
+                &ctx(admin.clone(), "a17"),
+                CreatePolicyRequest {
+                    namespace: "algo-ns".into(),
+                    name: "dup-algos".into(),
+                    rules: vec![PolicyRule {
+                        effect: Effect::Allow,
+                        key_spec_pattern: "*".into(),
+                        actions: vec![Action::Encrypt],
+                        algorithms: vec![
+                            CipherAlgorithm::HkdfAes256Gcm,
+                            CipherAlgorithm::HkdfAes256Gcm,
+                        ],
+                    }],
+                },
+            )
+            .await,
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // A restriction combined with an action it can never apply to
+    // is likewise rejected instead of being stored inertly.
+    assert!(matches!(
+        h.service
+            .create_policy(
+                &ctx(admin.clone(), "a18"),
+                CreatePolicyRequest {
+                    namespace: "algo-ns".into(),
+                    name: "inert-deny".into(),
+                    rules: vec![PolicyRule {
+                        effect: Effect::Deny,
+                        key_spec_pattern: "*".into(),
+                        actions: vec![Action::KeyDelete],
+                        algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+                    }],
+                },
+            )
+            .await,
+        Err(CoreError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn policy_algorithm_restriction_batch_rewrap_rewrap_datakey_and_admin() {
+    let h = make_harness();
+    let (_shares, admin) = init_and_unseal(&h).await;
+    h.service
+        .create_namespace(&ctx(admin.clone(), "b1"), "algo-ns".into())
+        .await
+        .unwrap();
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "b2"), default_key_req("algo-ns", "aes-key"))
+        .await
+        .unwrap();
+    let mut chacha_req = default_key_req("algo-ns", "chacha-key");
+    chacha_req.algorithm = CipherAlgorithm::XChaCha20Poly1305;
+    h.service
+        .create_key_spec(&ctx(admin.clone(), "b3"), chacha_req)
+        .await
+        .unwrap();
+    let aes_ct = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "b4"),
+            EncryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                plaintext: SecretBytes::from_slice(b"aes-data"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+    let chacha_ct = h
+        .service
+        .encrypt(
+            &ctx(admin.clone(), "b5"),
+            EncryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "chacha-key".into(),
+                plaintext: SecretBytes::from_slice(b"chacha-data"),
+                aad: None,
+            },
+        )
+        .await
+        .unwrap();
+    h.service
+        .rotate_key_spec(&ctx(admin.clone(), "b6"), "algo-ns".into(), "aes-key".into())
+        .await
+        .unwrap();
+    h.service
+        .rotate_key_spec(&ctx(admin.clone(), "b7"), "algo-ns".into(), "chacha-key".into())
+        .await
+        .unwrap();
+
+    // Operations restricted to HKDF-AES keys.
+    let ops_policy = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "b8"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "aes-ops".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![
+                        Action::Rewrap,
+                        Action::RewrapDataKey,
+                        Action::GenerateDataKey,
+                        Action::DecryptDataKey,
+                    ],
+                    algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let svc = Principal {
+        id: "ops-svc".into(),
+        auth_method: AuthMethod::OidcJwt,
+        namespace_scope: None,
+        allowed_namespaces: vec!["algo-ns".into()],
+        roles: vec![],
+        direct_policy_ids: vec![ops_policy.id],
+    };
+
+    // Batch rewrap (H1 regression): AES items succeed; the ChaCha
+    // batch is denied outright by the algorithm phase.
+    let rw = h
+        .service
+        .batch_rewrap(
+            &ctx(svc.clone(), "b9"),
+            "algo-ns".into(),
+            "aes-key".into(),
+            vec![BatchRewrapItem {
+                ciphertext: aes_ct.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(rw[0].is_ok());
+    assert_eq!(
+        h.service
+            .batch_rewrap(
+                &ctx(svc.clone(), "b10"),
+                "algo-ns".into(),
+                "chacha-key".into(),
+                vec![BatchRewrapItem {
+                    ciphertext: chacha_ct.ciphertext.clone(),
+                    aad: None,
+                    key_version: None,
+                }],
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+
+    // Single rewrap follows the same split.
+    h.service
+        .rewrap(
+            &ctx(svc.clone(), "b11"),
+            RewrapRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                ciphertext: aes_ct.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .rewrap(
+                &ctx(svc.clone(), "b12"),
+                RewrapRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "chacha-key".into(),
+                    ciphertext: chacha_ct.ciphertext.clone(),
+                    aad: None,
+                    key_version: None,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+
+    // Data keys follow the same split, in both directions.
+    let aes_dk = h
+        .service
+        .generate_data_key(
+            &ctx(svc.clone(), "b13"),
+            GenerateDataKeyRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                aad: None,
+                return_plaintext: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .generate_data_key(
+                &ctx(svc.clone(), "b14"),
+                GenerateDataKeyRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "chacha-key".into(),
+                    aad: None,
+                    return_plaintext: true,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+    let chacha_dk = h
+        .service
+        .generate_data_key(
+            &ctx(admin.clone(), "b14a"),
+            GenerateDataKeyRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "chacha-key".into(),
+                aad: None,
+                return_plaintext: true,
+            },
+        )
+        .await
+        .unwrap();
+    h.service
+        .decrypt_data_key(
+            &ctx(svc.clone(), "b14b"),
+            DecryptDataKeyRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "aes-key".into(),
+                wrapped_key: aes_dk.wrapped_key.clone(),
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .decrypt_data_key(
+                &ctx(svc.clone(), "b14c"),
+                DecryptDataKeyRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "chacha-key".into(),
+                    wrapped_key: chacha_dk.wrapped_key.clone(),
+                    aad: None,
+                    key_version: None,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+
+    // A restricted Deny bound to the cluster admin blocks the AES
+    // key (deny beats the admin bypass in the exact phase) but not
+    // the ChaCha key.
+    h.service
+        .create_policy(
+            &ctx(admin.clone(), "b15"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "deny-aes-decrypt".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Deny,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Decrypt],
+                    algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    h.service
+        .bind_policy(
+            &ctx(admin.clone(), "b16"),
+            BindPolicyRequest {
+                namespace: "algo-ns".into(),
+                policy_name: "deny-aes-decrypt".into(),
+                subject_type: SubjectType::Principal,
+                subject_id: admin.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service
+            .decrypt(
+                &ctx(admin.clone(), "b17"),
+                DecryptRequest {
+                    namespace: "algo-ns".into(),
+                    key_spec: "aes-key".into(),
+                    ciphertext: aes_ct.ciphertext.clone(),
+                    aad: None,
+                    key_version: None,
+                },
+            )
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+    h.service
+        .decrypt(
+            &ctx(admin.clone(), "b18"),
+            DecryptRequest {
+                namespace: "algo-ns".into(),
+                key_spec: "chacha-key".into(),
+                ciphertext: chacha_ct.ciphertext.clone(),
+                aad: None,
+                key_version: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Existence probing: a caller under an unrestricted Deny gets
+    // PermissionDenied for a missing key (the probe fails before
+    // any load), while a plausible caller gets the NotFound.
+    let allow_enc = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "b19"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "allow-enc".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Encrypt],
+                    algorithms: Vec::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let deny_enc = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "b20"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "deny-enc".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Deny,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Encrypt],
+                    algorithms: Vec::new(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let plausible = Principal {
+        id: "plausible-svc".into(),
+        auth_method: AuthMethod::OidcJwt,
+        namespace_scope: None,
+        allowed_namespaces: vec!["algo-ns".into()],
+        roles: vec![],
+        direct_policy_ids: vec![allow_enc.id],
+    };
+    let denied_probe = Principal {
+        direct_policy_ids: vec![allow_enc.id, deny_enc.id],
+        ..plausible.clone()
+    };
+    let ghost = EncryptRequest {
+        namespace: "algo-ns".into(),
+        key_spec: "ghost-key".into(),
+        plaintext: SecretBytes::from_slice(b"x"),
+        aad: None,
+    };
+    assert_eq!(
+        h.service
+            .encrypt(&ctx(denied_probe, "b21"), ghost.clone())
+            .await,
+        Err(CoreError::PermissionDenied)
+    );
+    assert!(matches!(
+        h.service.encrypt(&ctx(plausible.clone(), "b22"), ghost.clone()).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    // Accepted tradeoff, pinned deliberately: an algorithm-scoped
+    // caller also gets NotFound for a missing key (their plausible
+    // grant passes the probe, so they can distinguish missing from
+    // denied for keys outside their algorithm scope).
+    let enc_aes = h
+        .service
+        .create_policy(
+            &ctx(admin.clone(), "b23"),
+            CreatePolicyRequest {
+                namespace: "algo-ns".into(),
+                name: "enc-aes-only".into(),
+                rules: vec![PolicyRule {
+                    effect: Effect::Allow,
+                    key_spec_pattern: "*".into(),
+                    actions: vec![Action::Encrypt],
+                    algorithms: vec![CipherAlgorithm::HkdfAes256Gcm],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let scoped = Principal {
+        direct_policy_ids: vec![enc_aes.id],
+        ..plausible.clone()
+    };
+    assert!(matches!(
+        h.service.encrypt(&ctx(scoped, "b24"), ghost).await,
+        Err(CoreError::NotFound(_))
+    ));
 }
 
 #[test]

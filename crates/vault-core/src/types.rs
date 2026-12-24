@@ -535,12 +535,41 @@ pub enum Action {
     SystemAdmin,
 }
 
+impl Action {
+    /// Whether this action targets a key (or a key-creation request)
+    /// whose algorithm is known when the action is authorized, so a
+    /// [`PolicyRule`] algorithm restriction can apply to it.
+    pub const fn is_algorithm_bearing(self) -> bool {
+        matches!(
+            self,
+            Action::Encrypt
+                | Action::Decrypt
+                | Action::Rewrap
+                | Action::RewrapDataKey
+                | Action::GenerateDataKey
+                | Action::DecryptDataKey
+                | Action::KeyCreate
+        )
+    }
+}
+
 /// Single rule inside a [`Policy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyRule {
     pub effect: Effect,
     pub key_spec_pattern: String,
     pub actions: Vec<Action>,
+    /// Algorithms this rule applies to (POL-001). Empty means the
+    /// rule applies regardless of the target key's algorithm. A
+    /// non-empty list restricts the rule to keys (or key-creation
+    /// requests) using one of the listed algorithms, enforced where
+    /// the algorithm is known — the data-plane operations and key
+    /// creation. Combining a restriction with any other action is
+    /// rejected at policy write time, so a stored restriction can
+    /// never be inert. Defaults to empty for policies written
+    /// before this field existed.
+    #[serde(default)]
+    pub algorithms: Vec<CipherAlgorithm>,
 }
 
 /// Namespace-scoped RBAC policy.

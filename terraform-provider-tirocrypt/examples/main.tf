@@ -31,6 +31,9 @@ resource "tirocrypt_policy" "app_crypto" {
     effect           = "Allow"
     key_spec_pattern = "card-*"
     actions          = ["Encrypt", "Decrypt", "Rewrap"]
+    # Optional POL-001 restriction: this rule applies only to keys
+    # using one of the listed algorithms. Omit for any algorithm.
+    algorithms = ["HkdfAes256Gcm", "Aes256GcmSiv"]
   }
 }
 

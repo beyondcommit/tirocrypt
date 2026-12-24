@@ -2602,6 +2602,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Action'
+        algorithms:
+          type: array
+          description: Algorithms this rule applies to; empty or absent means any algorithm.
+          items:
+            $ref: '#/components/schemas/CipherAlgorithm'
       required:
       - effect
       - key_spec_pattern

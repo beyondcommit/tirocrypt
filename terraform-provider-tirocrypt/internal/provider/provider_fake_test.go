@@ -247,6 +247,92 @@ func TestValidateNamespaceName(t *testing.T) {
 	}
 }
 
+func TestPolicyCreateCarriesAlgorithmRestriction(t *testing.T) {
+	policy := map[string]any{
+		"id":           "018f0000-0000-7000-8000-000000000002",
+		"namespace_id": "018f0000-0000-7000-8000-000000000001",
+		"name":         "aes-only",
+		"rules": []any{
+			map[string]any{
+				"effect":           "Allow",
+				"key_spec_pattern": "card-*",
+				"actions":          []any{"Encrypt"},
+				"algorithms":       []any{"HkdfAes256Gcm"},
+			},
+			map[string]any{
+				"effect":           "Allow",
+				"key_spec_pattern": "*",
+				"actions":          []any{"KeyRead"},
+			},
+		},
+		"created_at": "2026-01-01T00:00:00Z",
+		"updated_at": "2026-01-01T00:00:00Z",
+	}
+	var createBody map[string]any
+	c := testClient(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/namespaces/app/policies":
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal(raw, &createBody); err != nil {
+				return nil, err
+			}
+			return jsonResponse(http.StatusCreated, policy)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/namespaces/app/policies/aes-only":
+			return jsonResponse(http.StatusOK, policy)
+		default:
+			return jsonResponse(http.StatusNotFound, map[string]any{
+				"error": map[string]any{"code": "NOT_FOUND", "message": "not found"},
+			})
+		}
+	}))
+	d := schema.TestResourceDataRaw(t, resourcePolicy().Schema, map[string]any{
+		"namespace": "app",
+		"name":      "aes-only",
+		"rules": []any{
+			map[string]any{
+				"effect":           "Allow",
+				"key_spec_pattern": "card-*",
+				"actions":          []any{"Encrypt"},
+				"algorithms":       []any{"HkdfAes256Gcm"},
+			},
+			map[string]any{
+				"effect":           "Allow",
+				"key_spec_pattern": "*",
+				"actions":          []any{"KeyRead"},
+			},
+		},
+	})
+	if diags := policyCreate(context.Background(), d, c); diags.HasError() {
+		t.Fatalf("create diagnostics: %v", diags)
+	}
+	rules, ok := createBody["rules"].([]any)
+	if !ok || len(rules) != 2 {
+		t.Fatalf("create body rules = %v", createBody["rules"])
+	}
+	first := rules[0].(map[string]any)
+	if got := first["algorithms"]; len(got.([]any)) != 1 || got.([]any)[0] != "HkdfAes256Gcm" {
+		t.Fatalf("restricted rule algorithms = %v", got)
+	}
+	// Unrestricted rules keep the pre-POL-001 wire shape (no key).
+	second := rules[1].(map[string]any)
+	if _, present := second["algorithms"]; present {
+		t.Fatalf("unrestricted rule should omit algorithms, got %v", second)
+	}
+	// Read back: state carries the restriction.
+	stateRules := d.Get("rules").([]any)
+	if len(stateRules) != 2 {
+		t.Fatalf("state rules = %v", stateRules)
+	}
+	stateFirst := stateRules[0].(map[string]any)
+	algoSet := stateFirst["algorithms"].(*schema.Set)
+	if algoSet.Len() != 1 || !algoSet.Contains("HkdfAes256Gcm") {
+		t.Fatalf("state algorithms = %v", algoSet.List())
+	}
+}
+
 func TestPolicyBindingCreateReadAndDelete(t *testing.T) {
 	const bindingUUID = "018f0000-0000-7000-8000-000000000010"
 	binding := map[string]any{

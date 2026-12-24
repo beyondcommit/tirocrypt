@@ -353,6 +353,9 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
             effect: Effect::Allow,
             key_spec_pattern: "card-*".to_string(),
             actions: vec![Action::Encrypt],
+            // POL-001: algorithm restrictions must round-trip
+            // through storage unchanged.
+            algorithms: vec![CipherAlgorithm::HkdfAes256Gcm, CipherAlgorithm::Aes256GcmSiv],
         }],
         created_at: t0,
         updated_at: t0,
@@ -365,6 +368,7 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
             effect: Effect::Allow,
             key_spec_pattern: "card-vault".to_string(),
             actions: vec![Action::Decrypt],
+            algorithms: Vec::new(),
         }],
         created_at: t0,
         updated_at: t0,
@@ -377,6 +381,7 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
             effect: Effect::Allow,
             key_spec_pattern: "*".to_string(),
             actions: vec![Action::Encrypt],
+            algorithms: Vec::new(),
         }],
         created_at: t0,
         updated_at: t0,
@@ -473,6 +478,7 @@ async fn run_contract_suite(store: Arc<dyn StorageBackend>) {
         effect: Effect::Allow,
         key_spec_pattern: "card-*".to_string(),
         actions: vec![Action::Encrypt, Action::Decrypt],
+        algorithms: Vec::new(),
     }];
     let pol_enc_patch = Policy {
         id: pol_enc.id,

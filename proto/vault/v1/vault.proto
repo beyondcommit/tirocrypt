@@ -414,6 +414,8 @@ message PolicyRule {
   Effect effect = 1;
   string key_spec_pattern = 2;
   repeated Action actions = 3;
+  // Algorithms this rule applies to (POL-001); empty = any.
+  repeated CipherAlgorithm algorithms = 4;
 }
 
 message Policy {

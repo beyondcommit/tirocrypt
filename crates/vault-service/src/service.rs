@@ -179,7 +179,10 @@ pub struct CreateKeySpecRequest {
 }
 
 /// State of one ephemeral BYOK import token (KEY-009). The wrap key
-/// is single-use: the token is removed at the first import attempt.
+/// is single-use: the token is removed at the first import attempt
+/// that reaches the unwrap step — an attempt denied by policy
+/// authorization (including the POL-001 algorithm phase) runs
+/// before any unwrap and leaves the token live until expiry.
 struct ImportTokenState {
     namespace_id: Uuid,
     name: String,
@@ -584,14 +587,47 @@ fn check_key_state_for_decrypt(spec: &KeySpec) -> Result<(), CoreError> {
 }
 
 fn has_explicit_deny(policies: &[Policy], namespace_id: Uuid, key_spec_name: &str, action: Action) -> bool {
-    policies.iter().any(|policy| {
-        policy.namespace_id == namespace_id
-            && policy.rules.iter().any(|rule| {
-                rule.effect == Effect::Deny
-                    && PolicyEngine::matches_pattern(&rule.key_spec_pattern, key_spec_name)
-                    && rule.actions.contains(&action)
-            })
-    })
+    PolicyEngine::has_explicit_deny(policies, namespace_id, key_spec_name, action, None)
+}
+
+/// Like [`has_explicit_deny`], with the algorithm dimension evaluated
+/// against a known key algorithm (POL-001).
+fn has_explicit_deny_with_algorithm(
+    policies: &[Policy],
+    namespace_id: Uuid,
+    key_spec_name: &str,
+    action: Action,
+    algorithm: Option<CipherAlgorithm>,
+) -> bool {
+    PolicyEngine::has_explicit_deny(policies, namespace_id, key_spec_name, action, algorithm)
+}
+
+/// Policy write-time validation of a rule's algorithm list
+/// (POL-001): no duplicates (rejected instead of silently
+/// deduplicated, so stored policies mean exactly what was
+/// reviewed), and a restriction may only be combined with
+/// algorithm-bearing actions — on any other action the restriction
+/// could never apply, so accepting it would let an operator write
+/// a plausible-looking rule with no effect.
+fn validate_rule_algorithms(rule: &PolicyRule) -> Result<(), CoreError> {
+    let mut seen = std::collections::HashSet::new();
+    for algorithm in &rule.algorithms {
+        if !seen.insert(algorithm) {
+            return Err(CoreError::InvalidInput(
+                "policy rule algorithms must not contain duplicates".into(),
+            ));
+        }
+    }
+    if !rule.algorithms.is_empty()
+        && rule.actions.iter().any(|a| !a.is_algorithm_bearing())
+    {
+        return Err(CoreError::InvalidInput(
+            "policy rule algorithms may only restrict Encrypt, Decrypt, Rewrap, \
+             RewrapDataKey, GenerateDataKey, DecryptDataKey, or KeyCreate actions"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_rule_pattern(pattern: &str) -> Result<(), CoreError> {
@@ -1255,6 +1291,7 @@ impl VaultService {
                 effect: Effect::Allow,
                 key_spec_pattern: "*".to_string(),
                 actions: ALL_ACTIONS.to_vec(),
+                algorithms: Vec::new(),
             }],
             created_at: now,
             updated_at: now,
@@ -2355,7 +2392,9 @@ impl VaultService {
     ) -> Result<KeySpec, CoreError> {
         let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
-        self.authorize_namespace(ctx, &ns, &req.name, Action::KeyCreate)
+        self.authorize_namespace_potential(ctx, &ns, &req.name, Action::KeyCreate)
+            .await?;
+        self.authorize_key_algorithm(ctx, &ns, &req.name, Action::KeyCreate, req.algorithm)
             .await?;
 
         validate_key_spec_name(&req.name)?;
@@ -2480,7 +2519,11 @@ impl VaultService {
     ) -> Result<CreateImportTokenResponse, CoreError> {
         self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&namespace).await?;
-        self.authorize_namespace(ctx, &ns, &name, Action::KeyCreate)
+        // Potential phase only: the token does not bind an
+        // algorithm, so any plausible KeyCreate grant may obtain
+        // one — the import request itself runs the exact phase
+        // against its chosen algorithm before creating the key.
+        self.authorize_namespace_potential(ctx, &ns, &name, Action::KeyCreate)
             .await?;
         validate_key_spec_name(&name)?;
 
@@ -2514,12 +2557,14 @@ impl VaultService {
     }
 
     /// Import a caller-supplied DEK as version 1 of a new key spec
-    /// (KEY-009). The import token is consumed by the first attempt,
-    /// successful or not, which is what makes the fixed import nonce
-    /// safe. FF1 keys cannot be imported: their key material is
-    /// derived, not a raw DEK. Raw keys are never accepted by the
-    /// normal encrypt/decrypt paths; this is the only entry point
-    /// for caller-supplied key material.
+    /// (KEY-009). The import token is consumed by the first attempt
+    /// that reaches the unwrap step, which is what makes the fixed
+    /// import nonce safe; attempts rejected earlier (authorization,
+    /// validation, FF1) leave it live until expiry. FF1 keys cannot
+    /// be imported: their key material is derived, not a raw DEK.
+    /// Raw keys are never accepted by the normal encrypt/decrypt
+    /// paths; this is the only entry point for caller-supplied key
+    /// material.
     pub async fn import_key_spec(
         &self,
         ctx: &RequestContext,
@@ -2527,7 +2572,9 @@ impl VaultService {
     ) -> Result<KeySpec, CoreError> {
         let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
-        self.authorize_namespace(ctx, &ns, &req.name, Action::KeyCreate)
+        self.authorize_namespace_potential(ctx, &ns, &req.name, Action::KeyCreate)
+            .await?;
+        self.authorize_key_algorithm(ctx, &ns, &req.name, Action::KeyCreate, req.algorithm)
             .await?;
 
         validate_key_spec_name(&req.name)?;
@@ -2967,6 +3014,7 @@ impl VaultService {
         }
         for rule in &req.rules {
             validate_rule_pattern(&rule.key_spec_pattern)?;
+            validate_rule_algorithms(rule)?;
         }
 
         let now = self.clock.now();
@@ -3008,6 +3056,7 @@ impl VaultService {
         }
         for rule in &req.rules {
             validate_rule_pattern(&rule.key_spec_pattern)?;
+            validate_rule_algorithms(rule)?;
         }
 
         Ok(PolicyValidation {
@@ -3044,6 +3093,7 @@ impl VaultService {
 
         for rule in &rules {
             validate_rule_pattern(&rule.key_spec_pattern)?;
+            validate_rule_algorithms(rule)?;
         }
 
         let updated = Policy {
@@ -3400,10 +3450,12 @@ impl VaultService {
     ) -> Result<EncryptResponse, CoreError> {
         let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
-        self.authorize_namespace(ctx, &ns, &req.key_spec, Action::Encrypt)
+        self.authorize_namespace_potential(ctx, &ns, &req.key_spec, Action::Encrypt)
             .await?;
 
         let spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
+        self.authorize_key_algorithm(ctx, &ns, &spec.name, Action::Encrypt, spec.algorithm)
+            .await?;
         if !spec.allowed_ops.contains(KeyUsageFlags::ENCRYPT) {
             self.audit_denied(ctx, Some(ns.id), "data.encrypt", Some(&spec.name), None)
                 .await?;
@@ -3475,10 +3527,12 @@ impl VaultService {
     ) -> Result<DecryptResponse, CoreError> {
         let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
-        self.authorize_namespace(ctx, &ns, &req.key_spec, Action::Decrypt)
+        self.authorize_namespace_potential(ctx, &ns, &req.key_spec, Action::Decrypt)
             .await?;
 
         let mut spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
+        self.authorize_key_algorithm(ctx, &ns, &spec.name, Action::Decrypt, spec.algorithm)
+            .await?;
         let mut target_ver = req.key_version;
         let result = async {
             let engine = self.ciphers.get(spec.algorithm)?;
@@ -3578,6 +3632,23 @@ impl VaultService {
         }
 
         let mut spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
+        // Algorithm phase (POL-001): narrow the name-based rewrap
+        // permissions by the key's algorithm. Denials surface through
+        // the existing per-usage audit paths below.
+        let can_direct = can_direct
+            && self
+                .key_algorithm_allowed(ctx, &ns, &spec.name, Action::Rewrap, spec.algorithm)
+                .await?;
+        let can_datakey = can_datakey
+            && self
+                .key_algorithm_allowed(
+                    ctx,
+                    &ns,
+                    &spec.name,
+                    Action::RewrapDataKey,
+                    spec.algorithm,
+                )
+                .await?;
         let mut action_name = "data.rewrap";
         let mut target_ver = req.key_version;
         let result = async {
@@ -3701,9 +3772,11 @@ impl VaultService {
         self.check_batch_size(items.len())?;
 
         let ns = self.resolve_namespace(&namespace).await?;
-        self.authorize_namespace(ctx, &ns, &key_spec, Action::Encrypt)
+        self.authorize_namespace_potential(ctx, &ns, &key_spec, Action::Encrypt)
             .await?;
         let spec = self.get_key_spec_cached(ns.id, &key_spec).await?;
+        self.authorize_key_algorithm(ctx, &ns, &spec.name, Action::Encrypt, spec.algorithm)
+            .await?;
         if !spec.allowed_ops.contains(KeyUsageFlags::ENCRYPT) {
             self.audit_denied(ctx, Some(ns.id), "data.batch_encrypt", Some(&spec.name), None)
                 .await?;
@@ -3816,9 +3889,11 @@ impl VaultService {
         self.check_batch_size(items.len())?;
 
         let ns = self.resolve_namespace(&namespace).await?;
-        self.authorize_namespace(ctx, &ns, &key_spec, Action::Decrypt)
+        self.authorize_namespace_potential(ctx, &ns, &key_spec, Action::Decrypt)
             .await?;
         let mut spec = self.get_key_spec_cached(ns.id, &key_spec).await?;
+        self.authorize_key_algorithm(ctx, &ns, &spec.name, Action::Decrypt, spec.algorithm)
+            .await?;
         if !spec.allowed_ops.contains(KeyUsageFlags::DECRYPT) {
             self.audit_denied(ctx, Some(ns.id), "data.batch_decrypt", Some(&spec.name), None)
                 .await?;
@@ -3941,6 +4016,28 @@ impl VaultService {
         }
 
         let mut spec = self.get_key_spec_cached(ns.id, &key_spec).await?;
+        // Algorithm phase (POL-001), mirroring single rewrap: narrow
+        // the potential permissions by the key's algorithm before
+        // any item is processed.
+        let can_direct = can_direct
+            && self
+                .key_algorithm_allowed(ctx, &ns, &spec.name, Action::Rewrap, spec.algorithm)
+                .await?;
+        let can_datakey = can_datakey
+            && self
+                .key_algorithm_allowed(
+                    ctx,
+                    &ns,
+                    &spec.name,
+                    Action::RewrapDataKey,
+                    spec.algorithm,
+                )
+                .await?;
+        if !can_direct && !can_datakey {
+            self.audit_denied(ctx, Some(ns.id), "data.batch_rewrap", Some(&spec.name), None)
+                .await?;
+            return Err(CoreError::PermissionDenied);
+        }
         if !spec.allowed_ops.contains(KeyUsageFlags::REWRAP) {
             self.audit_denied(ctx, Some(ns.id), "data.batch_rewrap", Some(&spec.name), None)
                 .await?;
@@ -4070,10 +4167,18 @@ impl VaultService {
     ) -> Result<GenerateDataKeyResponse, CoreError> {
         let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
-        self.authorize_namespace(ctx, &ns, &req.key_spec, Action::GenerateDataKey)
+        self.authorize_namespace_potential(ctx, &ns, &req.key_spec, Action::GenerateDataKey)
             .await?;
 
         let spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
+        self.authorize_key_algorithm(
+            ctx,
+            &ns,
+            &spec.name,
+            Action::GenerateDataKey,
+            spec.algorithm,
+        )
+        .await?;
         if !spec.allowed_ops.contains(KeyUsageFlags::ENVELOPE) {
             self.audit_denied(ctx, Some(ns.id), "datakey.generate", Some(&spec.name), None)
                 .await?;
@@ -4149,10 +4254,18 @@ impl VaultService {
     ) -> Result<DecryptDataKeyResponse, CoreError> {
         let (root_key, cache_epoch) = self.ensure_unsealed().await?;
         let ns = self.resolve_namespace(&req.namespace).await?;
-        self.authorize_namespace(ctx, &ns, &req.key_spec, Action::DecryptDataKey)
+        self.authorize_namespace_potential(ctx, &ns, &req.key_spec, Action::DecryptDataKey)
             .await?;
 
         let mut spec = self.get_key_spec_cached(ns.id, &req.key_spec).await?;
+        self.authorize_key_algorithm(
+            ctx,
+            &ns,
+            &spec.name,
+            Action::DecryptDataKey,
+            spec.algorithm,
+        )
+        .await?;
         let mut target_ver = req.key_version;
         let result = async {
             let engine = self.ciphers.get(spec.algorithm)?;
@@ -4568,43 +4681,203 @@ impl VaultService {
         Err(CoreError::PermissionDenied)
     }
 
+    /// First authorization phase for data-plane operations whose
+    /// target key (or requested key) has an algorithm (POL-001).
+    /// Decides only whether the caller is *plausibly* authorized —
+    /// an Allow rule matching name and action while ignoring its
+    /// algorithm restriction, or cluster system-admin status — so
+    /// key existence is not revealed to callers with no plausible
+    /// grant. Denies and algorithm restrictions are decided exactly
+    /// by [`Self::authorize_key_algorithm`] once the key is loaded.
+    async fn authorize_namespace_potential(
+        &self,
+        ctx: &RequestContext,
+        ns: &Namespace,
+        key_spec_name: &str,
+        action: Action,
+    ) -> Result<Vec<Policy>, CoreError> {
+        let policies = self
+            .load_policies_for_principal(ns.id, &ctx.principal)
+            .await?;
+        let plausible = policies.iter().any(|policy| {
+            policy.namespace_id == ns.id
+                && policy.rules.iter().any(|rule| {
+                    rule.effect == Effect::Allow
+                        && PolicyEngine::matches_pattern(&rule.key_spec_pattern, key_spec_name)
+                        && rule.actions.contains(&action)
+                })
+        });
+        // An unrestricted Deny is algorithm-independent, so it can
+        // fail the probe without revealing whether the key exists;
+        // restricted denies are decided after the key loads.
+        let unrestricted_deny = policies.iter().any(|policy| {
+            policy.namespace_id == ns.id
+                && policy.rules.iter().any(|rule| {
+                    rule.effect == Effect::Deny
+                        && rule.algorithms.is_empty()
+                        && PolicyEngine::matches_pattern(&rule.key_spec_pattern, key_spec_name)
+                        && rule.actions.contains(&action)
+                })
+        });
+        if !unrestricted_deny
+            && (plausible || self.is_cluster_system_admin(&ctx.principal).await?)
+        {
+            return Ok(policies);
+        }
+        self.audit_denied(
+            ctx,
+            Some(ns.id),
+            &format!("authz.{action:?}"),
+            (key_spec_name != "*").then_some(key_spec_name),
+            None,
+        )
+        .await?;
+        Err(CoreError::PermissionDenied)
+    }
+
+    /// Second authorization phase for operations whose target key
+    /// (or requested key) has a known algorithm (POL-001): re-runs
+    /// policy evaluation with the algorithm so algorithm-restricted
+    /// rules apply. Mirrors the system-admin bypass of
+    /// [`Self::authorize_namespace`], with explicit denies evaluated
+    /// against the same algorithm. Callers first pass
+    /// [`Self::authorize_namespace_potential`], so key existence is
+    /// not probed before authorization.
+    async fn authorize_key_algorithm(
+        &self,
+        ctx: &RequestContext,
+        ns: &Namespace,
+        key_spec_name: &str,
+        action: Action,
+        algorithm: CipherAlgorithm,
+    ) -> Result<(), CoreError> {
+        let policies = self
+            .load_policies_for_principal(ns.id, &ctx.principal)
+            .await?;
+        if PolicyEngine::evaluate_with_algorithm(
+            &ctx.principal,
+            ns,
+            &policies,
+            key_spec_name,
+            action,
+            Some(algorithm),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        if !has_explicit_deny_with_algorithm(
+            &policies,
+            ns.id,
+            key_spec_name,
+            action,
+            Some(algorithm),
+        ) && self.is_cluster_system_admin(&ctx.principal).await?
+        {
+            return Ok(());
+        }
+        self.audit_denied(
+            ctx,
+            Some(ns.id),
+            &format!("authz.{action:?}"),
+            Some(key_spec_name),
+            None,
+        )
+        .await?;
+        Err(CoreError::PermissionDenied)
+    }
+
+    /// Boolean form of [`Self::authorize_key_algorithm`] for handlers
+    /// that combine per-usage permissions before auditing a denial
+    /// themselves (rewrap).
+    async fn key_algorithm_allowed(
+        &self,
+        ctx: &RequestContext,
+        ns: &Namespace,
+        key_spec_name: &str,
+        action: Action,
+        algorithm: CipherAlgorithm,
+    ) -> Result<bool, CoreError> {
+        let policies = self
+            .load_policies_for_principal(ns.id, &ctx.principal)
+            .await?;
+        if PolicyEngine::evaluate_with_algorithm(
+            &ctx.principal,
+            ns,
+            &policies,
+            key_spec_name,
+            action,
+            Some(algorithm),
+        )
+        .is_ok()
+        {
+            return Ok(true);
+        }
+        if has_explicit_deny_with_algorithm(
+            &policies,
+            ns.id,
+            key_spec_name,
+            action,
+            Some(algorithm),
+        ) {
+            return Ok(false);
+        }
+        self.is_cluster_system_admin(&ctx.principal).await
+    }
+
     async fn rewrap_permissions(
         &self,
         ctx: &RequestContext,
         ns: &Namespace,
         key_spec_name: &str,
     ) -> Result<(bool, bool), CoreError> {
+        // Potential phase (POL-001): an Allow matching name and
+        // action, ignoring algorithm restrictions, or system-admin
+        // status. The exact algorithm decision is applied by the
+        // caller once the key spec is loaded, so an explicit deny
+        // scoped to another algorithm cannot block probing here,
+        // and a deny scoped to this key's algorithm still wins
+        // there.
         let policies = self
             .load_policies_for_principal(ns.id, &ctx.principal)
             .await?;
-        let mut can_direct = PolicyEngine::evaluate(
-            &ctx.principal,
-            ns,
-            &policies,
-            key_spec_name,
-            Action::Rewrap,
-        )
-        .is_ok();
-        let mut can_datakey = PolicyEngine::evaluate(
-            &ctx.principal,
-            ns,
-            &policies,
-            key_spec_name,
-            Action::RewrapDataKey,
-        )
-        .is_ok();
-
-        if (!can_direct || !can_datakey) && self.is_cluster_system_admin(&ctx.principal).await? {
-            if !can_direct && !has_explicit_deny(&policies, ns.id, key_spec_name, Action::Rewrap) {
-                can_direct = true;
-            }
-            if !can_datakey
-                && !has_explicit_deny(&policies, ns.id, key_spec_name, Action::RewrapDataKey)
-            {
-                can_datakey = true;
-            }
-        }
-        Ok((can_direct, can_datakey))
+        let plausible = |action: Action| {
+            policies.iter().any(|policy| {
+                policy.namespace_id == ns.id
+                    && policy.rules.iter().any(|rule| {
+                        rule.effect == Effect::Allow
+                            && PolicyEngine::matches_pattern(
+                                &rule.key_spec_pattern,
+                                key_spec_name,
+                            )
+                            && rule.actions.contains(&action)
+                    })
+            })
+        };
+        // Unrestricted denies fail the probe (see
+        // authorize_namespace_potential); restricted denies are
+        // decided after the key loads.
+        let unrestricted_deny = |action: Action| {
+            policies.iter().any(|policy| {
+                policy.namespace_id == ns.id
+                    && policy.rules.iter().any(|rule| {
+                        rule.effect == Effect::Deny
+                            && rule.algorithms.is_empty()
+                            && PolicyEngine::matches_pattern(
+                                &rule.key_spec_pattern,
+                                key_spec_name,
+                            )
+                            && rule.actions.contains(&action)
+                    })
+            })
+        };
+        let is_admin = self.is_cluster_system_admin(&ctx.principal).await?;
+        Ok((
+            !unrestricted_deny(Action::Rewrap)
+                && (plausible(Action::Rewrap) || is_admin),
+            !unrestricted_deny(Action::RewrapDataKey)
+                && (plausible(Action::RewrapDataKey) || is_admin),
+        ))
     }
 
     async fn enforce_system_admin_escalation_guard(

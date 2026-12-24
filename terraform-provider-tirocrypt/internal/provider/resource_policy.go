@@ -74,6 +74,15 @@ func resourcePolicy() *schema.Resource {
 								ValidateFunc: validation.StringInSlice(policyActions, false),
 							},
 						},
+						"algorithms": {
+							Type:     schema.TypeSet,
+							Optional: true,
+							Elem: &schema.Schema{
+								Type:         schema.TypeString,
+								ValidateFunc: validation.StringInSlice(keyAlgorithms, false),
+							},
+							Description: "Restrict this rule to keys using one of these algorithms; empty means any algorithm. Only Encrypt, Decrypt, Rewrap, RewrapDataKey, GenerateDataKey, DecryptDataKey, and KeyCreate actions may be restricted; the server rejects other combinations.",
+						},
 					},
 				},
 			},
@@ -93,11 +102,21 @@ func expandRules(d *schema.ResourceData) []any {
 		for _, a := range rule["actions"].(*schema.Set).List() {
 			actions = append(actions, a.(string))
 		}
-		out = append(out, map[string]any{
+		body := map[string]any{
 			"effect":           rule["effect"].(string),
 			"key_spec_pattern": rule["key_spec_pattern"].(string),
 			"actions":          actions,
-		})
+		}
+		// Only send algorithms when set, so unrestricted rules keep
+		// the pre-POL-001 wire shape.
+		if set, ok := rule["algorithms"].(*schema.Set); ok && set.Len() > 0 {
+			var algorithms []any
+			for _, a := range set.List() {
+				algorithms = append(algorithms, a.(string))
+			}
+			body["algorithms"] = algorithms
+		}
+		out = append(out, body)
 	}
 	return out
 }
@@ -121,10 +140,19 @@ func flattenRules(raw any) []any {
 				}
 			}
 		}
+		var algorithms []any
+		if list, ok := rule["algorithms"].([]any); ok {
+			for _, a := range list {
+				if s, ok := a.(string); ok {
+					algorithms = append(algorithms, s)
+				}
+			}
+		}
 		out = append(out, map[string]any{
 			"effect":           rule["effect"],
 			"key_spec_pattern": rule["key_spec_pattern"],
 			"actions":          actions,
+			"algorithms":       algorithms,
 		})
 	}
 	return out

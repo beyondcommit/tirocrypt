@@ -469,6 +469,10 @@ pub enum PolicyCommand {
         pattern: Option<String>,
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
+        /// Restrict the inline rule to these key algorithms
+        /// (POL-001); empty means any algorithm.
+        #[arg(long, value_delimiter = ',')]
+        algorithms: Vec<AlgorithmArg>,
     },
     /// Dry-run validate policy rules without creating a policy.
     Validate {
@@ -483,6 +487,10 @@ pub enum PolicyCommand {
         pattern: Option<String>,
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
+        /// Restrict the inline rule to these key algorithms
+        /// (POL-001); empty means any algorithm.
+        #[arg(long, value_delimiter = ',')]
+        algorithms: Vec<AlgorithmArg>,
     },
     /// Update an existing policy's rules (PUT).
     Update {
@@ -497,6 +505,10 @@ pub enum PolicyCommand {
         pattern: Option<String>,
         #[arg(long, value_delimiter = ',')]
         actions: Vec<String>,
+        /// Restrict the inline rule to these key algorithms
+        /// (POL-001); empty means any algorithm.
+        #[arg(long, value_delimiter = ',')]
+        algorithms: Vec<AlgorithmArg>,
     },
     /// Dry-run validate every policy in a declarative JSON plan file.
     Plan {
@@ -869,6 +881,7 @@ fn resolve_policy_rules(
     effect: EffectArg,
     pattern: Option<String>,
     actions: Vec<String>,
+    algorithms: Vec<AlgorithmArg>,
 ) -> Result<Vec<PolicyRule>, String> {
     if let Some(raw) = rules_json {
         serde_json::from_str(&raw).map_err(|e| format!("invalid --rules-json: {e}"))
@@ -889,6 +902,7 @@ fn resolve_policy_rules(
             effect: effect.into(),
             key_spec_pattern: pat,
             actions: parsed_actions,
+            algorithms: algorithms.into_iter().map(CipherAlgorithm::from).collect(),
         }])
     } else {
         Err("provide --rules-json, --rules-file, or (--pattern and --actions)".into())
@@ -954,7 +968,7 @@ fn policy_plan_hash(policies: &[PolicyPlanPolicy]) -> Result<String, String> {
         .iter()
         .map(|policy| {
             serde_json::to_value(&policy.rules)
-                .map(|rules| json!({ "name": policy.name, "rules": rules }))
+                .map(|rules| json!({ "name": policy.name, "rules": canonical_rules(&rules) }))
         })
         .collect::<Result<_, _>>()
         .map_err(|e| format!("failed to encode policy plan for hashing: {e}"))?;
@@ -963,10 +977,48 @@ fn policy_plan_hash(policies: &[PolicyPlanPolicy]) -> Result<String, String> {
     Ok(crate::sigv4::sha256_hex(&bytes))
 }
 
+/// Canonicalize a rules JSON array for drift comparison and plan
+/// hashing: an empty `algorithms` list (POL-001) is the same
+/// restriction as the field being absent, which is how policies
+/// written before the field existed are serialized by older
+/// servers, and a non-empty list is a set, so its order is not
+/// meaningful (Terraform emits set order, plan authors may reorder).
+fn canonical_rules(rules: &Value) -> Value {
+    let Some(items) = rules.as_array() else {
+        return rules.clone();
+    };
+    let items = items
+        .iter()
+        .map(|rule| {
+            let mut rule = rule.clone();
+            if let Some(obj) = rule.as_object_mut() {
+                match obj.get_mut("algorithms") {
+                    Some(Value::Array(list)) if list.is_empty() => {
+                        obj.remove("algorithms");
+                    }
+                    Some(Value::Array(list)) => {
+                        list.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                    }
+                    _ => {}
+                }
+            }
+            rule
+        })
+        .collect();
+    Value::Array(items)
+}
+
 fn policy_apply_action(existing: Option<&Value>, desired_rules: &Value) -> PolicyApplyAction {
+    let desired_rules = canonical_rules(desired_rules);
     match existing {
         None => PolicyApplyAction::Create,
-        Some(policy) if policy.get("rules") == Some(desired_rules) => {
+        Some(policy)
+            if policy
+                .get("rules")
+                .map(canonical_rules)
+                .as_ref()
+                == Some(&desired_rules) =>
+        {
             PolicyApplyAction::Unchanged
         }
         Some(_) => PolicyApplyAction::Update,
@@ -2522,9 +2574,16 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 effect,
                 pattern,
                 actions,
+                algorithms,
             } => {
-                let rules =
-                    resolve_policy_rules(rules_json, rules_file, effect, pattern, actions)?;
+                let rules = resolve_policy_rules(
+                    rules_json,
+                    rules_file,
+                    effect,
+                    pattern,
+                    actions,
+                    algorithms,
+                )?;
                 let res = client
                     .post_json(
                         &format!("/v1/namespaces/{namespace}/policies"),
@@ -2541,9 +2600,16 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 effect,
                 pattern,
                 actions,
+                algorithms,
             } => {
-                let rules =
-                    resolve_policy_rules(rules_json, rules_file, effect, pattern, actions)?;
+                let rules = resolve_policy_rules(
+                    rules_json,
+                    rules_file,
+                    effect,
+                    pattern,
+                    actions,
+                    algorithms,
+                )?;
                 let res = client
                     .post_json(
                         &format!("/v1/namespaces/{namespace}/policies/validate"),
@@ -2821,9 +2887,16 @@ pub async fn execute(client: &VaultClient, namespace: &str, cmd: Command) -> Res
                 effect,
                 pattern,
                 actions,
+                algorithms,
             } => {
-                let rules =
-                    resolve_policy_rules(rules_json, rules_file, effect, pattern, actions)?;
+                let rules = resolve_policy_rules(
+                    rules_json,
+                    rules_file,
+                    effect,
+                    pattern,
+                    actions,
+                    algorithms,
+                )?;
                 let res = client
                     .put_json(
                         &format!("/v1/namespaces/{namespace}/policies/{name}"),
@@ -3424,6 +3497,58 @@ mod tests {
     }
 
     #[test]
+    fn policy_rules_carry_algorithm_restrictions() {
+        // Plan files may carry POL-001 algorithm restrictions...
+        let policies = parse_policy_plan_str(
+            r#"{
+                "policies": [{
+                    "name": "aes-only",
+                    "rules": [{
+                        "effect": "Allow",
+                        "key_spec_pattern": "app-*",
+                        "actions": ["Encrypt"],
+                        "algorithms": ["HkdfAes256Gcm", "Aes256GcmSiv"]
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            policies[0].rules[0].algorithms,
+            vec![CipherAlgorithm::HkdfAes256Gcm, CipherAlgorithm::Aes256GcmSiv]
+        );
+        // ...and plan files written before the field existed still
+        // parse, with an unrestricted (empty) algorithm list.
+        let legacy = parse_policy_plan_str(
+            r#"{
+                "policies": [{
+                    "name": "legacy",
+                    "rules": [{
+                        "effect": "Allow",
+                        "key_spec_pattern": "app-*",
+                        "actions": ["Encrypt"]
+                    }]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy[0].rules[0].algorithms.is_empty());
+
+        // The inline --pattern/--actions form maps --algorithms
+        // through the same algorithm names as key creation.
+        let rules = resolve_policy_rules(
+            None,
+            None,
+            EffectArg::Allow,
+            Some("app-*".into()),
+            vec!["Encrypt".into()],
+            vec![AlgorithmArg::XChaCha20Poly1305],
+        )
+        .unwrap();
+        assert_eq!(rules[0].algorithms, vec![CipherAlgorithm::XChaCha20Poly1305]);
+    }
+
+    #[test]
     fn policy_plan_parses_valid_document_and_rejects_duplicates_and_empty() {
         let policies = parse_policy_plan_str(
             r#"{
@@ -3477,6 +3602,35 @@ mod tests {
         assert_eq!(
             policy_apply_action(Some(&json!({ "rules": [] })), &rules),
             PolicyApplyAction::Update
+        );
+
+        // POL-001: a reordered algorithms set, or an absent field
+        // versus an empty list, is unchanged — not an update.
+        let restricted = json!([{
+            "effect": "Allow",
+            "key_spec_pattern": "app-*",
+            "actions": ["Encrypt"],
+            "algorithms": ["HkdfAes256Gcm", "Aes256GcmSiv"]
+        }]);
+        let reordered = json!([{
+            "effect": "Allow",
+            "key_spec_pattern": "app-*",
+            "actions": ["Encrypt"],
+            "algorithms": ["Aes256GcmSiv", "HkdfAes256Gcm"]
+        }]);
+        assert_eq!(
+            policy_apply_action(Some(&json!({ "rules": reordered })), &restricted),
+            PolicyApplyAction::Unchanged
+        );
+        let empty_list = json!([{
+            "effect": "Allow",
+            "key_spec_pattern": "app-*",
+            "actions": ["Encrypt"],
+            "algorithms": []
+        }]);
+        assert_eq!(
+            policy_apply_action(Some(&json!({ "rules": rules })), &empty_list),
+            PolicyApplyAction::Unchanged
         );
     }
 
@@ -3869,6 +4023,42 @@ mod tests {
         assert_ne!(
             policy_plan_hash(&a).unwrap(),
             policy_plan_hash(&changed).unwrap()
+        );
+
+        // POL-001: changing a rule's algorithms changes the hash,
+        // but reordering the set — or writing an empty list instead
+        // of omitting the field — does not.
+        let restricted = parse(
+            r#"{"policies":[
+                {"name":"a","rules":[{"effect":"Allow","key_spec_pattern":"a-*","actions":["Encrypt"],"algorithms":["HkdfAes256Gcm","Aes256GcmSiv"]}]}
+            ]}"#,
+        );
+        let reordered = parse(
+            r#"{"policies":[
+                {"name":"a","rules":[{"effect":"Allow","key_spec_pattern":"a-*","actions":["Encrypt"],"algorithms":["Aes256GcmSiv","HkdfAes256Gcm"]}]}
+            ]}"#,
+        );
+        let unrestricted = parse(
+            r#"{"policies":[
+                {"name":"a","rules":[{"effect":"Allow","key_spec_pattern":"a-*","actions":["Encrypt"]}]}
+            ]}"#,
+        );
+        let empty_list = parse(
+            r#"{"policies":[
+                {"name":"a","rules":[{"effect":"Allow","key_spec_pattern":"a-*","actions":["Encrypt"],"algorithms":[]}]}
+            ]}"#,
+        );
+        assert_eq!(
+            policy_plan_hash(&restricted).unwrap(),
+            policy_plan_hash(&reordered).unwrap()
+        );
+        assert_ne!(
+            policy_plan_hash(&restricted).unwrap(),
+            policy_plan_hash(&unrestricted).unwrap()
+        );
+        assert_eq!(
+            policy_plan_hash(&unrestricted).unwrap(),
+            policy_plan_hash(&empty_list).unwrap()
         );
     }
 

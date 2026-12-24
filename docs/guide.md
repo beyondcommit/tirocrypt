@@ -117,7 +117,9 @@ printf '%s' "$SHARE_1" | tirocrypt-cli rekey update --nonce "$REKEY_NONCE" --std
 tirocrypt-cli rekey status
 
 # 5. Update an RBAC policy and inspect bindings (actions accept kebab/snake/Pascal/lowercase)
-tirocrypt-cli policy update app-policy --pattern "card-*" --actions encrypt,generate-data-key
+#    --algorithms optionally restricts a rule to keys using one of the listed
+#    algorithms (POL-001); omit it for any algorithm.
+tirocrypt-cli policy update app-policy --pattern "card-*" --actions encrypt,generate-data-key --algorithms hkdf-aes256-gcm,aes256-gcm-siv
 tirocrypt-cli policy bindings app-policy
 
 # 6. Verify the JSONL audit log completely offline

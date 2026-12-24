@@ -506,6 +506,7 @@ fn to_proto_policy(policy: Policy) -> proto::Policy {
                 effect: to_proto_effect(r.effect),
                 key_spec_pattern: r.key_spec_pattern,
                 actions: r.actions.into_iter().map(to_proto_action).collect(),
+                algorithms: r.algorithms.iter().map(|a| to_proto_algorithm(*a)).collect(),
             })
             .collect(),
         created_at: Some(to_proto_ts(policy.created_at)),
@@ -613,10 +614,23 @@ fn parse_policy_rules(rules: Vec<proto::PolicyRule>) -> Result<Vec<PolicyRule>, 
         for act in rule.actions {
             actions.push(from_proto_action(act)?);
         }
+        let mut algorithms = Vec::with_capacity(rule.algorithms.len());
+        for raw in rule.algorithms {
+            // Unlike key specs (where Unspecified defaults), an
+            // unspecified entry in a restriction list must not
+            // silently become a concrete algorithm.
+            if raw == proto::CipherAlgorithm::Unspecified as i32 {
+                return Err(CoreError::InvalidInput(
+                    "policy rule algorithm must not be unspecified".into(),
+                ));
+            }
+            algorithms.push(from_proto_algorithm(raw)?);
+        }
         parsed.push(PolicyRule {
             effect,
             key_spec_pattern: rule.key_spec_pattern,
             actions,
+            algorithms,
         });
     }
     Ok(parsed)
