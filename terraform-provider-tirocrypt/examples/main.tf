@@ -7,12 +7,15 @@ terraform {
 }
 
 # Address and token come from TIROCRYPT_ADDR / TIROCRYPT_TOKEN when
-# not set here. The namespace must already exist (create it with
-# `tirocrypt-cli ns create app` or the REST API).
+# not set here.
 provider "tirocrypt" {}
 
+resource "tirocrypt_namespace" "app" {
+  name = "app"
+}
+
 resource "tirocrypt_key_spec" "card" {
-  namespace     = "app"
+  namespace     = tirocrypt_namespace.app.name
   name          = "card-key"
   algorithm     = "HkdfAes256Gcm"
   require_aad   = true
@@ -21,7 +24,7 @@ resource "tirocrypt_key_spec" "card" {
 }
 
 resource "tirocrypt_policy" "app_crypto" {
-  namespace = "app"
+  namespace = tirocrypt_namespace.app.name
   name      = "app-crypto"
 
   rules {

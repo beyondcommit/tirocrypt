@@ -1,20 +1,28 @@
 # TiroCrypt Terraform Provider (INT-006, partial)
 
-Manage TiroCrypt key specs and RBAC policies as code through the
-REST API. The provider manages metadata only; it never sees key
-material or plaintext.
+Manage TiroCrypt namespaces, key specs, and RBAC policies as code
+through the REST API. The provider manages metadata only; it never
+sees key material or plaintext.
 
 ## Resources
 
 | Resource | Maps to | Delete behavior |
 | --- | --- | --- |
+| `tirocrypt_namespace` | `POST /v1/namespaces`; `GET /v1/namespaces/{ns}` | Removes the namespace from Terraform state only; the server has no namespace deletion API |
 | `tirocrypt_key_spec` | `POST/GET/PATCH /v1/namespaces/{ns}/keys` | Schedules server-side deletion (recovery window); versions are not purged |
-| `tirocrypt_policy` | `POST/GET/PUT/DELETE /v1/namespaces/{ns}/policies` | Deletes the policy |
+| `tirocrypt_policy` | `POST/GET/PUT/DELETE /v1/namespaces/{ns}/policies` | Deletes the policy and its bindings |
 
-Namespaces are not managed by this provider yet; create them first
-(`tirocrypt-cli ns create <name>`). Resource IDs are
-`<namespace>/<name>` and both resources support `terraform import`
-with that ID.
+Key and policy resource IDs are `<namespace>/<name>`. The namespace
+resource ID is its name. All three resources support
+`terraform import`.
+
+Because namespace destroy only removes Terraform state, applying
+the same namespace name again fails with `ALREADY_EXISTS`. Recover
+by importing the surviving namespace before applying again:
+
+```sh
+terraform import tirocrypt_namespace.app app
+```
 
 ## Configuration
 
@@ -43,9 +51,10 @@ EOF
 TF_CLI_CONFIG_FILE=/tmp/dev.tfrc TIROCRYPT_TOKEN=<token> terraform -chdir=examples apply
 ```
 
-Verified end to end against a local `tirocryptd --dev`: apply
-creates both example resources, a second plan reports no changes,
-`terraform import` of pre-existing resources into a fresh state
-also plans clean, and destroy removes them. Server-side approval workflows for
-Terraform changes are not part of this provider; use the CLI's
-hash-bound policy plan/apply for reviewed policy changes.
+Earlier key/policy resources were verified end to end against a
+local `tirocryptd --dev`: apply created both resources, a second
+plan reported no changes, `terraform import` into a fresh state
+also planned clean, and destroy removed them. The namespace
+resource is covered by local provider tests. Server-side approval
+workflows for Terraform changes are not part of this provider; use
+the CLI's hash-bound policy plan/apply for reviewed policy changes.

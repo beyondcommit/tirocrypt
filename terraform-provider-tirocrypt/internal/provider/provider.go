@@ -1,5 +1,6 @@
 // Package provider implements the TiroCrypt Terraform provider:
-// key spec and RBAC policy resources over the vault REST API.
+// namespace, key spec, and RBAC policy resources over the vault
+// REST API.
 package provider
 
 import (
@@ -35,8 +36,9 @@ func New() *schema.Provider {
 			},
 		},
 		ResourcesMap: map[string]*schema.Resource{
-			"tirocrypt_key_spec": resourceKeySpec(),
-			"tirocrypt_policy":   resourcePolicy(),
+			"tirocrypt_namespace": resourceNamespace(),
+			"tirocrypt_key_spec":  resourceKeySpec(),
+			"tirocrypt_policy":    resourcePolicy(),
 		},
 		ConfigureContextFunc: configure,
 	}

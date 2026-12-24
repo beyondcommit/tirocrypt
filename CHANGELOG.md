@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added a Terraform provider in `terraform-provider-tirocrypt/` (INT-006, partial): `tirocrypt_key_spec` and `tirocrypt_policy` resources over the REST API with import support and a sensitive token setting, verified end to end against a dev server (apply, empty second plan, destroy). Namespaces remain a prerequisite created outside Terraform.
+- Added a Terraform provider in `terraform-provider-tirocrypt/` (INT-006, partial): `tirocrypt_namespace`, `tirocrypt_key_spec`, and `tirocrypt_policy` resources over the REST API with import support and a sensitive token setting. Key/policy resources were verified against a local dev server (apply, empty second plan, destroy); namespace support is covered by local provider tests. Namespace destroy removes state only because the server has no namespace deletion API.
 
 - Documented the security advisory publishing process in `SECURITY.md` (OPS-005, partial): private GHSA drafting, CVSS/CVE assessment, fix verification against CI gates, signed patch release followed by advisory publication, and embargo discipline. The independent assessment half of OPS-005 remains open.
 

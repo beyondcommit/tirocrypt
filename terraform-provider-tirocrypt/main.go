@@ -1,7 +1,7 @@
 // Command terraform-provider-tirocrypt is a Terraform provider for
-// managing TiroCrypt key specs and RBAC policies through the REST
-// API (INT-006). It manages metadata only; it never sees key
-// material or plaintext.
+// managing TiroCrypt namespaces, key specs, and RBAC policies
+// through the REST API (INT-006). It manages metadata only; it
+// never sees key material or plaintext.
 package main
 
 import (
