@@ -1623,9 +1623,11 @@ type ProtectionEvaluation struct {
 // and LeftExposed counts findings whose policy action is Leave.
 // Recall is 1.0 when Expected is 0, otherwise
 // (Expected-Missed)/Expected. This measures these recognizers and
-// this policy only; it is not a general privacy claim.
-// Malicious-prompt, malicious-document, and compromised-agent
-// evaluation is out of scope.
+// this policy only; it is not a general privacy claim. A shipped
+// adversarial corpus (malicious prompts and documents,
+// compromised-agent output, and model-generated text) is asserted
+// through this helper by every SDK's conformance suite; see
+// docs/protection-benchmark.md.
 func EvaluateProtection(cases []ScanCase, policy PromptPolicy, pseudonymKey []byte, context string) (ProtectionEvaluation, error) {
 	evaluation := ProtectionEvaluation{Cases: len(cases), Recall: 1.0}
 	for _, c := range cases {

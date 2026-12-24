@@ -877,10 +877,12 @@ def evaluate_protection(cases, policy=None, pseudonym_key=None,
     deliberately left unchanged (``PromptAction.LEAVE``). ``recall``
     is vacuously 1.0 when nothing was expected. This measures the
     shipped recognizers and the given policy only; it is not a
-    general privacy claim, and evaluation of malicious prompts,
-    documents, or compromised agents is out of scope. Propagates
-    ``protect_text`` errors (for example, a pseudonymize action
-    without a pseudonym key)."""
+    general privacy claim. A shipped adversarial corpus (malicious
+    prompts and documents, compromised-agent output, and
+    model-generated text) is asserted through this helper by every
+    SDK's conformance suite; see ``docs/protection-benchmark.md``.
+    Propagates ``protect_text`` errors (for example, a pseudonymize
+    action without a pseudonym key)."""
     policy = policy or PromptPolicy()
     cases = list(cases)
     expected = missed = left_exposed = 0

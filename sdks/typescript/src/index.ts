@@ -1137,8 +1137,11 @@ export interface ProtectionEvaluation {
  * `"leave"`. `recall` is `(expected - missed) / expected`, vacuously 1
  * when `expected` is 0. This measures the shipped recognizers and the
  * caller's policy on the caller's fixtures only; it is not a general
- * privacy claim. Malicious prompt, document, and agent evaluation are
- * out of scope. Errors from `protectText` propagate to the caller. */
+ * privacy claim. A shipped adversarial corpus (malicious prompts and
+ * documents, compromised-agent output, and model-generated text) is
+ * asserted through this helper by every SDK's conformance suite; see
+ * `docs/protection-benchmark.md`. Errors from `protectText` propagate
+ * to the caller. */
 export async function evaluateProtection(
   cases: ScanCase[],
   policy: PromptPolicy,

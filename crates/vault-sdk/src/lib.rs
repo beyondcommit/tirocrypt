@@ -623,9 +623,11 @@ pub fn evaluate_scan(cases: &[ScanCase]) -> ScanEvaluation {
 /// the policy deliberately left unchanged (`PromptAction::Leave`).
 /// `recall` is vacuously 1.0 when nothing was expected. This measures
 /// the shipped recognizers and the given policy against the caller's
-/// synthetic fixtures only — it is not a general privacy claim, and
-/// malicious prompts, documents, or compromised agents are out of
-/// scope for this helper.
+/// synthetic fixtures only — it is not a general privacy claim. A
+/// shipped adversarial corpus (malicious prompts and documents,
+/// compromised-agent output, and model-generated text) is asserted
+/// through this helper by every SDK's conformance suite; see
+/// `docs/protection-benchmark.md`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProtectionEvaluation {
     pub cases: usize,

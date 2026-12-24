@@ -785,6 +785,10 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
       kinds: PiiKind[];
       expected: { kind: PiiKind; action: string; count: number }[];
     };
+    protection_adversarial: {
+      context: string;
+      cases: { name: string; category: string; text: string; kinds: PiiKind[] }[];
+    };
     local_envelope: {
       dek_hex: string; namespace: string; key: string; aad: string;
       envelope: string; plaintext: string;
@@ -834,6 +838,44 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
     fixtures.protection_events.expected,
     "protectionEvents fixture",
   );
+
+  // AI-007 adversarial corpus: hostile wrappers must not defeat
+  // protection; nothing labeled may be missed or left exposed.
+  const adversarial = fixtures.protection_adversarial;
+  // Pin the corpus size so a deleted case fails here instead of
+  // silently shrinking coverage.
+  assert.equal(adversarial.cases.length, 12, "adversarial corpus case count changed");
+  const knownKinds = new Set(["email", "credit_card", "ssn", "phone"]);
+  for (const c of adversarial.cases) {
+    for (const kind of c.kinds) {
+      assert.ok(knownKinds.has(kind), `case ${c.name}: unknown kind ${kind}`);
+    }
+    // Verify labels directly against the scanner, per case:
+    // evaluateProtection has no false-positive term, so without
+    // this the no-PII controls could not fail.
+    assert.deepEqual(
+      scanText(c.text).map((f) => f.kind).sort(),
+      [...c.kinds].sort(),
+      `scan labels for case ${c.name}`,
+    );
+  }
+  const categories = new Set(adversarial.cases.map((c) => c.category));
+  assert.deepEqual(
+    [...categories].sort(),
+    ["compromised_agent", "malicious_document", "malicious_prompt", "model_generated"],
+    "adversarial corpus categories",
+  );
+  const adversarialEvaluation = await evaluateProtection(
+    adversarial.cases.map((c) => ({ text: c.text, expected: c.kinds })),
+    defaultPromptPolicy(),
+    key,
+    adversarial.context,
+  );
+  assert.equal(adversarialEvaluation.cases, adversarial.cases.length);
+  assert.equal(adversarialEvaluation.expected, 17, "adversarial corpus label total changed");
+  assert.equal(adversarialEvaluation.missed, 0, "adversarial cases must not be missed");
+  assert.equal(adversarialEvaluation.leftExposed, 0, "default policy must not leave adversarial entities exposed");
+  assert.equal(adversarialEvaluation.recall, 1);
 
   const toolCase = fixtures.protect_tool_calls;
   const protectedToolCalls = await protectToolCalls(

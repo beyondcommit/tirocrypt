@@ -2,9 +2,9 @@
 //! in `sdks/conformance/fixtures.json` through the public Rust SDK
 //! API. The Go, TypeScript, and Python suites assert the same file.
 use vault_sdk::{
-    blind_index, classify_field_name, mask_last, parse_token, protect_tool_calls,
-    protection_events, pseudonymize, scan_json_kinds, scan_text, scan_text_kinds,
-    validate_json_schema, PiiKind, PromptPolicy, SyntheticData,
+    blind_index, classify_field_name, evaluate_protection, mask_last, parse_token,
+    protect_tool_calls, protection_events, pseudonymize, scan_json_kinds, scan_text,
+    scan_text_kinds, validate_json_schema, PiiKind, PromptPolicy, ScanCase, SyntheticData,
 };
 
 fn load_fixtures() -> serde_json::Value {
@@ -183,4 +183,73 @@ fn conformance_fixtures() {
         })
         .collect();
     assert_eq!(got, event_case["expected"].as_array().unwrap().clone());
+
+    // AI-007 adversarial corpus: hostile wrappers must not defeat
+    // protection. Every labeled entity is found and none is left
+    // exposed by the default policy, in every SDK.
+    let adversarial = &fixtures["protection_adversarial"];
+    let raw_cases = adversarial["cases"].as_array().unwrap();
+    let mut categories = std::collections::BTreeSet::new();
+    let mut cases: Vec<ScanCase> = Vec::new();
+    // ScanCase borrows text/kinds, so keep the owned values alive.
+    let mut owned: Vec<(String, Vec<PiiKind>)> = Vec::new();
+    for case in raw_cases {
+        categories.insert(case["category"].as_str().unwrap().to_string());
+        owned.push((
+            case["text"].as_str().unwrap().to_string(),
+            case["kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| kind_from_str(k.as_str().unwrap()))
+                .collect(),
+        ));
+    }
+    for (text, kinds) in &owned {
+        cases.push(ScanCase {
+            text,
+            expected: kinds,
+        });
+    }
+    assert_eq!(
+        categories,
+        [
+            "compromised_agent",
+            "malicious_document",
+            "malicious_prompt",
+            "model_generated"
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<std::collections::BTreeSet<_>>(),
+        "adversarial corpus must cover all four categories"
+    );
+    // Pin the corpus size and label total so a deleted case or a
+    // dropped label fails here instead of silently shrinking coverage.
+    assert_eq!(raw_cases.len(), 12, "adversarial corpus case count changed");
+    // Labels are also verified directly against the scanner, per case:
+    // evaluate_protection has no false-positive term, so without this
+    // the no-PII control cases could not fail.
+    for (text, expected) in &owned {
+        let mut detected: Vec<PiiKind> = scan_text(text).iter().map(|f| f.kind).collect();
+        let mut labeled = expected.clone();
+        detected.sort_by_key(|k| k.as_str());
+        labeled.sort_by_key(|k| k.as_str());
+        assert_eq!(detected, labeled, "scan labels for case text: {text}");
+    }
+    let evaluation = evaluate_protection(
+        &cases,
+        &PromptPolicy::default(),
+        Some(&key),
+        adversarial["context"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evaluation.cases, raw_cases.len());
+    assert_eq!(evaluation.expected, 17, "adversarial corpus label total changed");
+    assert_eq!(evaluation.missed, 0, "adversarial cases must not be missed");
+    assert_eq!(
+        evaluation.left_exposed, 0,
+        "default policy must not leave adversarial-case entities exposed"
+    );
+    assert_eq!(evaluation.recall, 1.0);
 }

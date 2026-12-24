@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -1411,15 +1412,24 @@ func TestConformanceFixtures(t *testing.T) {
 			Seed     uint64            `json:"seed"`
 			Expected map[string]string `json:"expected"`
 		} `json:"synthetic_record"`
-		ScanText          []scanCase           `json:"scan_text"`
-		ScanKinds         []scanKindsCase      `json:"scan_kinds"`
-		ClassifyFieldName []classifyCase       `json:"classify_field_name"`
-		ValidateSchema    []schemaCase         `json:"validate_schema"`
-		ParseToken        []tokenCase          `json:"parse_token"`
-		ParseTokenInvalid []string             `json:"parse_token_invalid"`
-		LocalEnvelope     localEnvelopeCase    `json:"local_envelope"`
-		ProtectionEvents  protectionEventsCase `json:"protection_events"`
-		ProtectToolCalls  protectToolCallsCase `json:"protect_tool_calls"`
+		ScanText              []scanCase           `json:"scan_text"`
+		ScanKinds             []scanKindsCase      `json:"scan_kinds"`
+		ClassifyFieldName     []classifyCase       `json:"classify_field_name"`
+		ValidateSchema        []schemaCase         `json:"validate_schema"`
+		ParseToken            []tokenCase          `json:"parse_token"`
+		ParseTokenInvalid     []string             `json:"parse_token_invalid"`
+		LocalEnvelope         localEnvelopeCase    `json:"local_envelope"`
+		ProtectionEvents      protectionEventsCase `json:"protection_events"`
+		ProtectToolCalls      protectToolCallsCase `json:"protect_tool_calls"`
+		ProtectionAdversarial struct {
+			Context string `json:"context"`
+			Cases   []struct {
+				Name     string   `json:"name"`
+				Category string   `json:"category"`
+				Text     string   `json:"text"`
+				Kinds    []string `json:"kinds"`
+			} `json:"cases"`
+		} `json:"protection_adversarial"`
 	}
 
 	// Resolve fixtures relative to this source file (sdks/go/) so the
@@ -1660,6 +1670,58 @@ func TestConformanceFixtures(t *testing.T) {
 			if string(got[i].Kind) != want.Kind || string(got[i].Action) != want.Action || got[i].Count != want.Count {
 				t.Errorf("event %d: got %+v, want %+v", i, got[i], want)
 			}
+		}
+	})
+
+	// AI-007 adversarial corpus: hostile wrappers must not defeat
+	// protection; nothing labeled may be missed or left exposed.
+	t.Run("protection_adversarial", func(t *testing.T) {
+		adv := fixtures.ProtectionAdversarial
+		// Pin the corpus size so a deleted case fails here instead
+		// of silently shrinking coverage.
+		if len(adv.Cases) != 12 {
+			t.Fatalf("adversarial corpus: got %d cases, want 12", len(adv.Cases))
+		}
+		knownKinds := map[string]bool{"email": true, "credit_card": true, "ssn": true, "phone": true}
+		cases := make([]ScanCase, len(adv.Cases))
+		categories := map[string]bool{}
+		for i, c := range adv.Cases {
+			categories[c.Category] = true
+			kinds := make([]PiiKind, len(c.Kinds))
+			for j, k := range c.Kinds {
+				if !knownKinds[k] {
+					t.Fatalf("case %q: unknown kind %q", c.Name, k)
+				}
+				kinds[j] = PiiKind(k)
+			}
+			cases[i] = ScanCase{Text: c.Text, Expected: kinds}
+			// Verify labels directly against the scanner, per case:
+			// EvaluateProtection has no false-positive term, so
+			// without this the no-PII controls could not fail.
+			detected := ScanText(c.Text)
+			detectedKinds := make([]string, len(detected))
+			for j, f := range detected {
+				detectedKinds[j] = string(f.Kind)
+			}
+			sortedDetected := append([]string(nil), detectedKinds...)
+			sort.Strings(sortedDetected)
+			sortedLabeled := append([]string(nil), c.Kinds...)
+			sort.Strings(sortedLabeled)
+			if !reflect.DeepEqual(sortedDetected, sortedLabeled) {
+				t.Errorf("case %q: scan kinds %v, want labels %v", c.Name, sortedDetected, sortedLabeled)
+			}
+		}
+		for _, want := range []string{"malicious_prompt", "malicious_document", "compromised_agent", "model_generated"} {
+			if !categories[want] {
+				t.Errorf("adversarial corpus missing category %q", want)
+			}
+		}
+		got, err := EvaluateProtection(cases, DefaultPromptPolicy(), key, adv.Context)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Cases != len(adv.Cases) || got.Expected != 17 || got.Missed != 0 || got.LeftExposed != 0 || got.Recall != 1.0 {
+			t.Fatalf("adversarial evaluation: got %+v, want %d cases, 17 expected, 0 missed, 0 left exposed, recall 1.0", got, len(adv.Cases))
 		}
 	})
 

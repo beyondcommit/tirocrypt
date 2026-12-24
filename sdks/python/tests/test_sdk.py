@@ -881,6 +881,45 @@ class ConformanceTests(unittest.TestCase):
         ]
         self.assertEqual(got, section["expected"])
 
+    def test_conformance_protection_adversarial(self):
+        # AI-007 adversarial corpus: hostile wrappers must not defeat
+        # protection; nothing labeled may be missed or left exposed.
+        section = self.fixtures["protection_adversarial"]
+        categories = {case["category"] for case in section["cases"]}
+        self.assertEqual(
+            categories,
+            {"malicious_prompt", "malicious_document",
+             "compromised_agent", "model_generated"},
+        )
+        # Pin the corpus size so a deleted case fails here instead
+        # of silently shrinking coverage.
+        self.assertEqual(len(section["cases"]), 12)
+        kind_by_name = {
+            "email": PiiKind.EMAIL,
+            "credit_card": PiiKind.CREDIT_CARD,
+            "ssn": PiiKind.SSN,
+            "phone": PiiKind.PHONE,
+        }
+        cases = []
+        for case in section["cases"]:
+            # Verify labels directly against the scanner, per case:
+            # evaluate_protection has no false-positive term, so
+            # without this the no-PII controls could not fail.
+            detected = sorted(
+                self._kind_name(f.kind) for f in scan_text(case["text"]))
+            self.assertEqual(detected, sorted(case["kinds"]),
+                             f"scan labels for case {case['name']}")
+            cases.append(ScanCase(
+                case["text"],
+                tuple(kind_by_name[kind] for kind in case["kinds"])))
+        evaluation = evaluate_protection(
+            cases, PromptPolicy(), self.key, section["context"])
+        self.assertEqual(evaluation.cases, len(section["cases"]))
+        self.assertEqual(evaluation.expected, 17)
+        self.assertEqual(evaluation.missed, 0)
+        self.assertEqual(evaluation.left_exposed, 0)
+        self.assertEqual(evaluation.recall, 1.0)
+
     def test_conformance_local_envelope(self):
         section = self.fixtures["local_envelope"]
         dek = bytes.fromhex(section["dek_hex"])
