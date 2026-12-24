@@ -136,6 +136,25 @@
       { "kind": "phone", "action": "mask", "count": 1 }
     ]
   },
+  "evaluate_scan": {
+    "comment": "DISC-003 scanner evaluation corpus, previously hardcoded identically in the Go, TypeScript, and Python suites. Case 3 (bare 10-digit phone) is a labeled miss and case 6 (tracking text around a test card) a labeled false positive, so the aggregates pin precision/recall below 1.0 on purpose.",
+    "cases": [
+      { "text": "Contact ada@example.com", "kinds": ["email"] },
+      { "text": "Card 4111 1111 1111 1111", "kinds": ["credit_card"] },
+      { "text": "call 4155550132", "kinds": ["phone"] },
+      { "text": "noted 2026-12-20", "kinds": [] },
+      { "text": "SSN 078-05-1120 and ada@example.com", "kinds": ["ssn", "email"] },
+      { "text": "tracking test card 4111 1111 1111 1111 shipped", "kinds": [] }
+    ],
+    "expected": {
+      "cases": 6,
+      "true_positives": 4,
+      "false_positives": 1,
+      "false_negatives": 1,
+      "precision": 0.8,
+      "recall": 0.8
+    }
+  },
   "protection_adversarial": {
     "comment": "AI-007 adversarial protection corpus: synthetic labeled cases in hostile wrappers (malicious prompts, malicious documents, compromised-agent output, model-generated text). Every SDK runs evaluate_protection with the default policy over these cases and asserts missed=0 and left_exposed=0. Synthetic data only: example domains, NANP 555-01XX numbers, public test card numbers, and the conventional placeholder SSN 123-45-6789.",
     "context": "adversarial-eval",

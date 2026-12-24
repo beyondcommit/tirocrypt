@@ -312,25 +312,6 @@ test("dataLineage POST-002 lineage from content and name", () => {
   assert.deepEqual(dataLineage({}), []);
 });
 
-test("evaluate scan shared corpus", () => {
-  const got = evaluateScan([
-    { text: "Contact ada@example.com", expected: ["email"] },
-    { text: "Card 4111 1111 1111 1111", expected: ["credit_card"] },
-    { text: "call 4155550132", expected: ["phone"] },
-    { text: "noted 2026-12-20", expected: [] },
-    { text: "SSN 078-05-1120 and ada@example.com", expected: ["ssn", "email"] },
-    { text: "tracking test card 4111 1111 1111 1111 shipped", expected: [] },
-  ]);
-  assert.deepEqual(got, {
-    cases: 6, truePositives: 4, falsePositives: 1, falseNegatives: 1,
-    precision: 0.8, recall: 0.8,
-  });
-  const empty = evaluateScan([]);
-  assert.equal(empty.cases, 0);
-  assert.equal(empty.precision, 1);
-  assert.equal(empty.recall, 1);
-});
-
 test("evaluateProtection AI-007 missed-entity evaluation", async () => {
   const key = new Uint8Array(32).fill(3);
   // Email case under the default policy is detected and protected.
@@ -789,6 +770,13 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
       context: string;
       cases: { name: string; category: string; text: string; kinds: PiiKind[] }[];
     };
+    evaluate_scan: {
+      cases: { text: string; kinds: PiiKind[] }[];
+      expected: {
+        cases: number; true_positives: number; false_positives: number;
+        false_negatives: number; precision: number; recall: number;
+      };
+    };
     local_envelope: {
       dek_hex: string; namespace: string; key: string; aad: string;
       envelope: string; plaintext: string;
@@ -871,6 +859,34 @@ test("cross-SDK conformance fixtures (INT-001)", async () => {
     key,
     adversarial.context,
   );
+  // DISC-003 scanner evaluation corpus: one labeled miss and one
+  // labeled false positive pin precision/recall at 0.8.
+  const scanEval = fixtures.evaluate_scan;
+  // Pin the corpus size so a deleted case fails here instead of
+  // silently shrinking the below-1.0 pin.
+  assert.equal(scanEval.cases.length, 6, "evaluate_scan corpus size changed");
+  const scanKinds = new Set(["email", "credit_card", "ssn", "phone"]);
+  for (const c of scanEval.cases) {
+    for (const kind of c.kinds) {
+      assert.ok(scanKinds.has(kind), `evaluate_scan case: unknown kind ${kind}`);
+    }
+  }
+  const scanEvaluation = evaluateScan(
+    scanEval.cases.map((c) => ({ text: c.text, expected: c.kinds })),
+  );
+  assert.deepEqual(scanEvaluation, {
+    cases: scanEval.expected.cases,
+    truePositives: scanEval.expected.true_positives,
+    falsePositives: scanEval.expected.false_positives,
+    falseNegatives: scanEval.expected.false_negatives,
+    precision: scanEval.expected.precision,
+    recall: scanEval.expected.recall,
+  });
+  const emptyScan = evaluateScan([]);
+  assert.equal(emptyScan.cases, 0);
+  assert.equal(emptyScan.precision, 1);
+  assert.equal(emptyScan.recall, 1);
+
   assert.equal(adversarialEvaluation.cases, adversarial.cases.length);
   assert.equal(adversarialEvaluation.expected, 17, "adversarial corpus label total changed");
   assert.equal(adversarialEvaluation.missed, 0, "adversarial cases must not be missed");

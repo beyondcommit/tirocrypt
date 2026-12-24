@@ -2,7 +2,7 @@
 //! in `sdks/conformance/fixtures.json` through the public Rust SDK
 //! API. The Go, TypeScript, and Python suites assert the same file.
 use vault_sdk::{
-    blind_index, classify_field_name, evaluate_protection, mask_last, parse_token,
+    blind_index, classify_field_name, evaluate_protection, evaluate_scan, mask_last, parse_token,
     protect_tool_calls, protection_events, pseudonymize, scan_json_kinds, scan_text,
     scan_text_kinds, validate_json_schema, PiiKind, PromptPolicy, ScanCase, SyntheticData,
 };
@@ -245,11 +245,64 @@ fn conformance_fixtures() {
     )
     .unwrap();
     assert_eq!(evaluation.cases, raw_cases.len());
-    assert_eq!(evaluation.expected, 17, "adversarial corpus label total changed");
+    assert_eq!(
+        evaluation.expected, 17,
+        "adversarial corpus label total changed"
+    );
     assert_eq!(evaluation.missed, 0, "adversarial cases must not be missed");
     assert_eq!(
         evaluation.left_exposed, 0,
         "default policy must not leave adversarial-case entities exposed"
     );
     assert_eq!(evaluation.recall, 1.0);
+
+    // DISC-003 scanner evaluation corpus: one labeled miss and one
+    // labeled false positive pin precision/recall at 0.8 in every SDK.
+    let scan_eval = &fixtures["evaluate_scan"];
+    let mut scan_owned: Vec<(String, Vec<PiiKind>)> = Vec::new();
+    for case in scan_eval["cases"].as_array().unwrap() {
+        scan_owned.push((
+            case["text"].as_str().unwrap().to_string(),
+            case["kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| kind_from_str(k.as_str().unwrap()))
+                .collect(),
+        ));
+    }
+    let scan_cases: Vec<ScanCase> = scan_owned
+        .iter()
+        .map(|(text, expected)| ScanCase { text, expected })
+        .collect();
+    // Pin the corpus size so a deleted case fails here instead of
+    // silently shrinking the below-1.0 pin.
+    assert_eq!(scan_owned.len(), 6, "evaluate_scan corpus size changed");
+    let scan_evaluation = evaluate_scan(&scan_cases);
+    let want = &scan_eval["expected"];
+    assert_eq!(
+        scan_evaluation.cases as u64,
+        want["cases"].as_u64().unwrap()
+    );
+    assert_eq!(
+        scan_evaluation.true_positives as u64,
+        want["true_positives"].as_u64().unwrap()
+    );
+    assert_eq!(
+        scan_evaluation.false_positives as u64,
+        want["false_positives"].as_u64().unwrap()
+    );
+    assert_eq!(
+        scan_evaluation.false_negatives as u64,
+        want["false_negatives"].as_u64().unwrap()
+    );
+    assert_eq!(
+        scan_evaluation.precision,
+        want["precision"].as_f64().unwrap()
+    );
+    assert_eq!(scan_evaluation.recall, want["recall"].as_f64().unwrap());
+    let empty = evaluate_scan(&[]);
+    assert_eq!(empty.cases, 0);
+    assert_eq!(empty.precision, 1.0);
+    assert_eq!(empty.recall, 1.0);
 }

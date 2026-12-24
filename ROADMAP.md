@@ -221,7 +221,7 @@ flowchart TD
 
 ### Interface and deployment
 
-- [ ] INT-001 (partial — Rust, Go, TypeScript and Python SDKs ship, and a shared cross-SDK conformance suite now ships in `sdks/conformance/` (one fixtures file asserted by all four SDK test suites); Java/.NET do not): Stable SDK contracts and conformance suites; Java and TypeScript following existing Go/Python SDKs. Add .NET and other languages based on contribution readiness.
+- [ ] INT-001 (partial — Rust, Go, TypeScript and Python SDKs ship, and a shared cross-SDK conformance suite now ships in `sdks/conformance/` (one fixtures file asserted by all four SDK test suites; the DISC-003 `evaluate_scan` corpus, previously hardcoded identically in three suites, is now asserted from that single source by all four); Java/.NET do not): Stable SDK contracts and conformance suites; Java and TypeScript following existing Go/Python SDKs. Add .NET and other languages based on contribution readiness.
 - [x] INT-002 (partial — gRPC mirrors REST policy semantics; async bulk-job API does not): gRPC and asynchronous bulk-job APIs with the same policy and authorization semantics.
 - [ ] INT-003 (partial — SDK local envelope mode ships with documented cache trade-offs; sidecar mode does not): Local sidecar/agent and embedded SDK modes; verify that local execution cannot bypass access controls, quotas or revocation guarantees.
 - [ ] INT-004: HTTP gateway, request/response protection and supported JSON selectors; explicit failure behavior and redacted diagnostics.

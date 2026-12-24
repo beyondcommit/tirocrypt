@@ -418,22 +418,6 @@ class EnvelopeTests(unittest.TestCase):
             review_scan_findings(findings, [ReviewDecision.CONFIRM, "reject", ReviewDecision.PENDING])
         self.assertEqual(review_scan_findings([], []), ScanReview([], 0, 0))
 
-    def test_evaluate_scan_shared_corpus(self):
-        got = evaluate_scan([
-            ScanCase("Contact ada@example.com", (PiiKind.EMAIL,)),
-            ScanCase("Card 4111 1111 1111 1111", (PiiKind.CREDIT_CARD,)),
-            ScanCase("call 4155550132", (PiiKind.PHONE,)),
-            ScanCase("noted 2026-12-20", ()),
-            ScanCase("SSN 078-05-1120 and ada@example.com", (PiiKind.SSN, PiiKind.EMAIL)),
-            ScanCase("tracking test card 4111 1111 1111 1111 shipped", ()),
-        ])
-        self.assertEqual((got.cases, got.true_positives, got.false_positives,
-                          got.false_negatives), (6, 4, 1, 1))
-        self.assertAlmostEqual(got.precision, 0.8)
-        self.assertAlmostEqual(got.recall, 0.8)
-        empty = evaluate_scan([])
-        self.assertEqual((empty.cases, empty.precision, empty.recall), (0, 1.0, 1.0))
-
     def test_evaluate_protection_missed_and_left_exposed(self):
         key = bytes([3]) * 32
         cases = [
@@ -880,6 +864,35 @@ class ConformanceTests(unittest.TestCase):
             for event in events
         ]
         self.assertEqual(got, section["expected"])
+
+    def test_conformance_evaluate_scan(self):
+        # DISC-003 scanner evaluation corpus: one labeled miss and
+        # one labeled false positive pin precision/recall at 0.8.
+        section = self.fixtures["evaluate_scan"]
+        # Pin the corpus size so a deleted case fails here instead
+        # of silently shrinking the below-1.0 pin.
+        self.assertEqual(len(section["cases"]), 6)
+        kind_by_name = {
+            "email": PiiKind.EMAIL,
+            "credit_card": PiiKind.CREDIT_CARD,
+            "ssn": PiiKind.SSN,
+            "phone": PiiKind.PHONE,
+        }
+        cases = [
+            ScanCase(case["text"],
+                     tuple(kind_by_name[kind] for kind in case["kinds"]))
+            for case in section["cases"]
+        ]
+        got = evaluate_scan(cases)
+        want = section["expected"]
+        self.assertEqual(got.cases, want["cases"])
+        self.assertEqual(got.true_positives, want["true_positives"])
+        self.assertEqual(got.false_positives, want["false_positives"])
+        self.assertEqual(got.false_negatives, want["false_negatives"])
+        self.assertAlmostEqual(got.precision, want["precision"])
+        self.assertAlmostEqual(got.recall, want["recall"])
+        empty = evaluate_scan([])
+        self.assertEqual((empty.cases, empty.precision, empty.recall), (0, 1.0, 1.0))
 
     def test_conformance_protection_adversarial(self):
         # AI-007 adversarial corpus: hostile wrappers must not defeat

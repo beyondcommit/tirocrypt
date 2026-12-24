@@ -5,11 +5,10 @@
 //! in `src/lib.rs` unit tests.
 
 use vault_sdk::{
-    blind_index, evaluate_scan, posture_json, protect_text, protect_tool_calls,
-    protection_events, pseudonymize, remediation_plan, scan_json, scan_json_kinds, scan_text,
-    scan_text_kinds, validate_json_schema, Client, ClientConfig, PiiKind, PromptAction,
-    PromptPolicy, ScanCase, SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput,
-    LOCAL_ENVELOPE_PREFIX,
+    blind_index, posture_json, protect_text, protect_tool_calls, protection_events, pseudonymize,
+    remediation_plan, scan_json, scan_json_kinds, scan_text, scan_text_kinds,
+    validate_json_schema, Client, ClientConfig, PiiKind, PromptAction, PromptPolicy,
+    SyntheticData, TransformJsonRequest, TransformMethod, TransformOutput, LOCAL_ENVELOPE_PREFIX,
 };
 
 #[test]
@@ -451,35 +450,6 @@ fn posture_and_remediation_plan_shared_fixture() {
     assert_eq!(empty.string_fields, 0);
     assert_eq!(empty.protected_ratio(), 1.0);
     assert!(remediation_plan(&serde_json::json!({"amount": 42})).is_empty());
-}
-
-#[test]
-fn pii_evaluate_scan_shared_corpus() {
-    let cases = [
-        ScanCase { text: "Contact ada@example.com", expected: &[PiiKind::Email] },
-        ScanCase { text: "Card 4111 1111 1111 1111", expected: &[PiiKind::CreditCard] },
-        // Unformatted phone numbers are a known miss (formatting required).
-        ScanCase { text: "call 4155550132", expected: &[PiiKind::Phone] },
-        ScanCase { text: "noted 2026-12-20", expected: &[] },
-        ScanCase {
-            text: "SSN 078-05-1120 and ada@example.com",
-            expected: &[PiiKind::Ssn, PiiKind::Email],
-        },
-        // The synthetic test card is ground-truth negative here.
-        ScanCase { text: "tracking test card 4111 1111 1111 1111 shipped", expected: &[] },
-    ];
-    let evaluation = evaluate_scan(&cases);
-    assert_eq!(evaluation.cases, 6);
-    assert_eq!(evaluation.true_positives, 4);
-    assert_eq!(evaluation.false_positives, 1);
-    assert_eq!(evaluation.false_negatives, 1);
-    assert!((evaluation.precision - 0.8).abs() < 1e-9);
-    assert!((evaluation.recall - 0.8).abs() < 1e-9);
-
-    let empty = evaluate_scan(&[]);
-    assert_eq!(empty.cases, 0);
-    assert_eq!(empty.precision, 1.0);
-    assert_eq!(empty.recall, 1.0);
 }
 
 #[test]

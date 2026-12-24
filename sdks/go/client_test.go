@@ -804,26 +804,6 @@ func TestDataLineageCombinesContentAndNameEvidence(t *testing.T) {
 	}
 }
 
-func TestEvaluateScanSharedCorpus(t *testing.T) {
-	cases := []ScanCase{
-		{Text: "Contact ada@example.com", Expected: []PiiKind{PiiEmail}},
-		{Text: "Card 4111 1111 1111 1111", Expected: []PiiKind{PiiCreditCard}},
-		{Text: "call 4155550132", Expected: []PiiKind{PiiPhone}},
-		{Text: "noted 2026-12-20", Expected: nil},
-		{Text: "SSN 078-05-1120 and ada@example.com", Expected: []PiiKind{PiiSSN, PiiEmail}},
-		{Text: "tracking test card 4111 1111 1111 1111 shipped", Expected: nil},
-	}
-	got := EvaluateScan(cases)
-	want := ScanEvaluation{Cases: 6, TruePositives: 4, FalsePositives: 1, FalseNegatives: 1, Precision: 0.8, Recall: 0.8}
-	if got != want {
-		t.Fatalf("got %+v want %+v", got, want)
-	}
-	empty := EvaluateScan(nil)
-	if empty.Cases != 0 || empty.Precision != 1 || empty.Recall != 1 {
-		t.Fatalf("empty: %+v", empty)
-	}
-}
-
 func TestBlindIndexSharedVectorAndScoping(t *testing.T) {
 	key := make([]byte, 32)
 	for i := range key {
@@ -1412,15 +1392,26 @@ func TestConformanceFixtures(t *testing.T) {
 			Seed     uint64            `json:"seed"`
 			Expected map[string]string `json:"expected"`
 		} `json:"synthetic_record"`
-		ScanText              []scanCase           `json:"scan_text"`
-		ScanKinds             []scanKindsCase      `json:"scan_kinds"`
-		ClassifyFieldName     []classifyCase       `json:"classify_field_name"`
-		ValidateSchema        []schemaCase         `json:"validate_schema"`
-		ParseToken            []tokenCase          `json:"parse_token"`
-		ParseTokenInvalid     []string             `json:"parse_token_invalid"`
-		LocalEnvelope         localEnvelopeCase    `json:"local_envelope"`
-		ProtectionEvents      protectionEventsCase `json:"protection_events"`
-		ProtectToolCalls      protectToolCallsCase `json:"protect_tool_calls"`
+		ScanText          []scanCase           `json:"scan_text"`
+		ScanKinds         []scanKindsCase      `json:"scan_kinds"`
+		ClassifyFieldName []classifyCase       `json:"classify_field_name"`
+		ValidateSchema    []schemaCase         `json:"validate_schema"`
+		ParseToken        []tokenCase          `json:"parse_token"`
+		ParseTokenInvalid []string             `json:"parse_token_invalid"`
+		LocalEnvelope     localEnvelopeCase    `json:"local_envelope"`
+		ProtectionEvents  protectionEventsCase `json:"protection_events"`
+		ProtectToolCalls  protectToolCallsCase `json:"protect_tool_calls"`
+		EvaluateScan      struct {
+			Cases    []scanCase `json:"cases"`
+			Expected struct {
+				Cases          int     `json:"cases"`
+				TruePositives  int     `json:"true_positives"`
+				FalsePositives int     `json:"false_positives"`
+				FalseNegatives int     `json:"false_negatives"`
+				Precision      float64 `json:"precision"`
+				Recall         float64 `json:"recall"`
+			} `json:"expected"`
+		} `json:"evaluate_scan"`
 		ProtectionAdversarial struct {
 			Context string `json:"context"`
 			Cases   []struct {
@@ -1670,6 +1661,41 @@ func TestConformanceFixtures(t *testing.T) {
 			if string(got[i].Kind) != want.Kind || string(got[i].Action) != want.Action || got[i].Count != want.Count {
 				t.Errorf("event %d: got %+v, want %+v", i, got[i], want)
 			}
+		}
+	})
+
+	// DISC-003 scanner evaluation corpus: one labeled miss and one
+	// labeled false positive pin precision/recall at 0.8.
+	t.Run("evaluate_scan", func(t *testing.T) {
+		es := fixtures.EvaluateScan
+		// Pin the corpus size so a deleted case fails here instead
+		// of silently shrinking the below-1.0 pin.
+		if len(es.Cases) != 6 {
+			t.Fatalf("evaluate_scan corpus: got %d cases, want 6", len(es.Cases))
+		}
+		knownKinds := map[string]bool{"email": true, "credit_card": true, "ssn": true, "phone": true}
+		cases := make([]ScanCase, len(es.Cases))
+		for i, c := range es.Cases {
+			kinds := make([]PiiKind, len(c.Kinds))
+			for j, k := range c.Kinds {
+				if !knownKinds[k] {
+					t.Fatalf("evaluate_scan case %d: unknown kind %q", i, k)
+				}
+				kinds[j] = PiiKind(k)
+			}
+			cases[i] = ScanCase{Text: c.Text, Expected: kinds}
+		}
+		got := EvaluateScan(cases)
+		want := ScanEvaluation{
+			Cases: es.Expected.Cases, TruePositives: es.Expected.TruePositives,
+			FalsePositives: es.Expected.FalsePositives, FalseNegatives: es.Expected.FalseNegatives,
+			Precision: es.Expected.Precision, Recall: es.Expected.Recall,
+		}
+		if got != want {
+			t.Fatalf("EvaluateScan: got %+v want %+v", got, want)
+		}
+		if empty := EvaluateScan(nil); empty.Cases != 0 || empty.Precision != 1 || empty.Recall != 1 {
+			t.Fatalf("empty: %+v", empty)
 		}
 	})
 
