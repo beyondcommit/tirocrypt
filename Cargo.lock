@@ -3333,7 +3333,7 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "http",
  "prost",
  "prost-types",
@@ -3384,7 +3384,7 @@ name = "vault-auth"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "jsonwebtoken",
  "rand_core 0.6.4",
  "reqwest",
@@ -3406,7 +3406,7 @@ dependencies = [
 name = "vault-cli"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "hmac 0.12.1",
  "reqwest",
@@ -3447,7 +3447,7 @@ dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chacha20poly1305",
  "ed25519-dalek",
  "hkdf 0.12.4",
@@ -3468,7 +3468,7 @@ dependencies = [
 name = "vault-pkcs11"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "cryptoki",
  "serde",
@@ -3486,7 +3486,7 @@ name = "vault-sdk"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
- "base64 0.22.1",
+ "base64 0.23.1",
  "hmac 0.12.1",
  "rand_core 0.6.4",
  "regex",
@@ -3505,7 +3505,7 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "http",
  "reqwest",
@@ -3535,7 +3535,7 @@ name = "vault-service"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "rand_core 0.6.4",
  "serde",
