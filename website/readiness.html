@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Launch readiness | TiroCrypt</title>
+<meta name="description" content="An honest assessment of whether TiroCrypt is ready for open-source launch: what's in place, what blocks the switch, and what stays experimental.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="deployment.html">Deployment</a>
+      <a href="developers.html">Developers</a>
+      <a href="security.html">Security</a>
+      <a href="readiness.html" aria-current="page">Launch readiness</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Launch readiness</h1>
+    <p class="lede">Verdict: <strong>ready to launch publicly as v0.1.0, an early, alpha-grade open-source release.</strong> Not ready to claim 1.0, production FF1, or any compliance certification, and this project doesn't claim those. The full assessment lives in the repo at <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/oss-readiness.md">docs/oss-readiness.md</a>; this page is the summary.</p>
+
+    <h2>What's in place</h2>
+    <table>
+      <thead><tr><th>Area</th><th>Evidence</th></tr></thead>
+      <tbody>
+        <tr><td>License &amp; community</td><td>Apache-2.0, code of conduct, contributing and governance docs, issue/PR templates, CODEOWNERS, Dependabot</td></tr>
+        <tr><td>Security process</td><td>Private GHSA reporting with response timelines, a maintainer advisory-publication runbook, and a threat model that states residual risks plainly</td></tr>
+        <tr><td>CI gates</td><td>Clippy with warnings denied, workspace tests on PostgreSQL 16, a CI-enforced dependency allowlist, OpenAPI/Helm contract checks, SoftHSM2 PKCS#11 tests, and a 3-node HA backup/DR suite</td></tr>
+        <tr><td>Security CI</td><td><code>cargo audit</code>, <code>cargo deny</code>, <code>npm audit</code>, Trivy image scans, OpenSSF Scorecard</td></tr>
+        <tr><td>Release pipeline</td><td>Tag-driven multi-arch binaries and images, cosign signatures, SPDX SBOMs, provenance/attestations, and a documented air-gapped upgrade path</td></tr>
+        <tr><td>Product depth</td><td>REST + gRPC, CLI, Admin Portal, four SDKs with shared conformance fixtures, Terraform provider, Kubernetes KMS plugin, Helm chart</td></tr>
+      </tbody>
+    </table>
+    <p>Local verification behind this page: clippy is clean, the Portal's 78 tests pass and it builds, and the core crates (core, crypto, service, storage, audit, auth, SDK) pass their suites. A handful of network/socket tests fail only under this machine's sandbox, loopback binds and long temp paths, which is why CI on standard runners is the authoritative signal for those.</p>
+
+    <h2>Before flipping the switch</h2>
+    <ol>
+      <li><strong>Push and prove the release path.</strong> Confirm CI and security workflows are green on the exact commit being launched, enable private vulnerability reporting, restrict release-tag creation, confirm GHCR permissions, and rehearse one end-to-end <code>v0.1.0</code> release with the verification commands in <code>docs/releases.md</code>.</li>
+      <li><strong>Keep the two open gates visibly open.</strong> The independent FF1 cryptographic review (gate G3) and the independent application/crypto assessment (OPS-005) haven't happened yet. FF1 stays labelled experimental everywhere, guide, CLI posture output, compliance doc, and this site.</li>
+      <li><strong>Point the README at this site</strong> and add status badges once Pages is enabled, so the repository front page carries the same story.</li>
+    </ol>
+
+    <h2>Known non-blockers</h2>
+    <ul class="tight">
+      <li>No <code>examples/</code> directory yet, runnable samples live in the operator guide and the Terraform provider's examples.</li>
+      <li>SDKs are source-only for now; they aren't published to PyPI, npm, or pkg.go.dev, and the docs say so.</li>
+      <li>The Portal's production bundle (~513 kB, ~141 kB gzipped) trips a Vite chunk-size warning, cosmetic, worth code-splitting later.</li>
+    </ul>
+
+    <div class="note"><p><strong>How to read this page:</strong> it's a snapshot, not a promise. Gate statuses, the roadmap, and the hardening log in the repository are the living record, if this page and the repo ever disagree, the repo wins.</p></div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>

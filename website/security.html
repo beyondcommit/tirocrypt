@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security | TiroCrypt</title>
+<meta name="description" content="TiroCrypt's threat model, sealing and key hierarchy, audit integrity, algorithm inventory, and how to report a vulnerability.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="deployment.html">Deployment</a>
+      <a href="developers.html">Developers</a>
+      <a href="security.html" aria-current="page">Security</a>
+      <a href="readiness.html">Launch readiness</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Security</h1>
+    <p class="lede">What TiroCrypt protects, what it deliberately doesn't claim, and what remains your job as the operator. This page summarizes the repo's <a href="https://github.com/beyondcommit/tirocrypt/blob/main/THREAT_MODEL.md">threat model</a> and <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/compliance.md">compliance notes</a>, those documents govern.</p>
+
+    <div class="doc-layout" style="margin-top:32px">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#trust">Trust boundaries</a>
+        <a href="#keys">Key hierarchy &amp; sealing</a>
+        <a href="#audit">Audit integrity</a>
+        <a href="#algorithms">Algorithm inventory</a>
+        <a href="#limits">Stated limits</a>
+        <a href="#report">Reporting a vulnerability</a>
+      </aside>
+      <div>
+
+        <h2 id="trust" style="margin-top:0">Trust boundaries</h2>
+        <p>Clients send credentials, plaintext, and associated data to the daemon over TLS 1.3. An unsealed daemon can access root material, cached data keys, and plaintext, so the host, runtime, release process, and that host's administrators are inside the trust boundary. A database administrator can see metadata and wrapped keys, but never usable key material. Operators holding a threshold of Shamir shares can reconstruct the seal key for that generation; keep shares on separate systems, away from backups and from each other.</p>
+        <table>
+          <thead><tr><th>Scenario</th><th>Controls</th><th>Your action</th></tr></thead>
+          <tbody>
+            <tr><td>Stolen bearer token</td><td>Scope, policy checks, expiry, revocation</td><td>Short lifetimes; revoke promptly; review audit</td></tr>
+            <tr><td>AI agent misuse or prompt injection</td><td>Per-workload scoped tokens, namespace policy, SDK-side prompt/data protection before data reaches a model</td><td>Give agents the narrowest token that works; never a human's credentials; review agent activity in the audit log</td></tr>
+            <tr><td>Proxy impersonation</td><td>Explicit trusted-proxy CIDRs, right-to-left <code>X-Forwarded-For</code> evaluation</td><td>Restrict ingress; an IP is never a credential</td></tr>
+            <tr><td>Cross-tenant access</td><td>Namespace checks, key policies, AEAD with AAD</td><td>Use application-specific AAD; review privileged policy changes</td></tr>
+            <tr><td>Backup theft / rollback</td><td>Wrapped-only storage, seal generations, signed audit links</td><td>Protect backups; retain audit heads separately to detect truncation</td></tr>
+            <tr><td>Denial of service</td><td>Size/concurrency bounds, per-IP rate limits, readiness probes</td><td>Limit upstream traffic; watch disk and audit-failure signals</td></tr>
+            <tr><td>Supply chain</td><td>Locked builds, pinned actions, dependency allowlist, signed checksums + SBOMs</td><td>Verify artifacts before deploying them</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="keys">Key hierarchy &amp; sealing</h2>
+        <div class="flow">Shamir shares (T-of-N, held by operators, out of band)
+        └─▶ seal key (per generation) ──▶ 32-byte root key (RK, memory only)
+                └─▶ namespace keys ──▶ wrapped data-encryption keys (DEKs)
+                        └─▶ AEAD ciphertext  (tc:v1: envelope)
+
+auto-unseal (optional): RK additionally wrapped by an external KMS/HSM:
+the Shamir path always remains as recovery.</div>
+        <p>Engineering rules the codebase holds itself to: unsafe Rust is forbidden workspace-wide; key material lives in zeroizing types and stays out of logs, metrics, errors, and test output; ciphertext framing, KDF domain separation, and signed audit serialization are kept backward-compatible; rekey persists the new generation before any in-memory switch; and the dependency budget is an explicit CI-checked allowlist, with the vendor PKCS#11 dependency isolated to a single helper crate and process.</p>
+
+        <h2 id="audit">Audit integrity</h2>
+        <p>Every security-relevant operation appends an event to a SHA-256 hash chain signed with Ed25519, across file, stdout, and PostgreSQL sinks. Verification is fully offline, <code>tirocrypt-cli audit verify --pubkey … audit.jsonl</code>, the Portal's in-browser verifier (native Web Crypto), or an exported evidence bundle, and covers cross-boot continuity, so a truncated or reordered log fails rather than passing quietly. One honest caveat: events written before the first unseal are unsigned, and a lone audit file cannot by itself prove its tail is complete.</p>
+
+        <h2 id="algorithms">Algorithm inventory</h2>
+        <table>
+          <thead><tr><th>Key algorithm</th><th>Construction</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td><code>hkdf-aes256-gcm</code></td><td>HKDF-SHA-512 derived keys + AES-256-GCM</td><td>Approved constructions (SP 800-56C / 800-38D); module not validated</td></tr>
+            <tr><td><code>aes256-gcm-siv</code></td><td>AES-256-GCM-SIV</td><td>RFC 8452; not a FIPS-approved mode</td></tr>
+            <tr><td><code>xchacha20-poly1305</code></td><td>XChaCha20-Poly1305</td><td>RFC 8439; not a FIPS-approved algorithm</td></tr>
+            <tr><td><code>ff1</code> (experimental)</td><td>FF1 format-preserving encryption</td><td>SP 800-38G construction; <strong>unauthenticated</strong>, independent review open, not cleared for production</td></tr>
+          </tbody>
+        </table>
+        <p>Supporting primitives: SHA-2, HMAC, HKDF, Ed25519 audit signatures, rustls for TLS. Shamir secret sharing is not a FIPS mechanism. <code>tirocrypt-cli key posture</code> flags FF1 keys as <code>experimental_algorithm</code> so exceptions stay visible in inventories.</p>
+        <div class="callout"><p><strong>No FIPS claim.</strong> An approved algorithm is not a validated module. TiroCrypt's data plane runs on RustCrypto crates, which are not CMVP-validated, so no TiroCrypt configuration is a FIPS-validated configuration, including when the seal is anchored in an external HSM. Deployments that must avoid non-approved algorithms should restrict key creation to <code>hkdf-aes256-gcm</code>.</p></div>
+        <p>About FF1 specifically: it preserves format (a token looks like a card number, SSN, or IBAN) but provides no authentication, a wrong tweak or modified token can yield plausible-looking data. The original 8–64 byte tweak and key version must be retained for recovery, tweak reuse under one key version reveals equality, and inputs need an external integrity check. Use synthetic data while evaluating it.</p>
+
+        <h2 id="limits">Stated limits</h2>
+        <ul class="tight">
+          <li>An attacker controlling the live process, a privileged debugger, the kernel, or the build identity is outside the isolation boundary.</li>
+          <li>Old Shamir shares paired with matching old backups remain sensitive, share and backup retention must be planned together.</li>
+          <li>Dev mode (<code>--dev</code>) prints an admin credential and serves plaintext loopback; never run it on shared hosts or with sensitive data.</li>
+          <li>Format validation preserves syntax only, it does not validate card issuance, national account rules, or similar semantics.</li>
+        </ul>
+
+        <h2 id="report">Reporting a vulnerability</h2>
+        <p>Don't open a public issue. Use <a href="https://github.com/beyondcommit/tirocrypt/security/advisories/new">GitHub Private Vulnerability Reporting</a>, with synthetic inputs and credentials, shares, keys, and customer data redacted. Maintainers acknowledge within 2 business days and triage within 5, then follow the advisory process in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">SECURITY.md</a>: private fix with a regression test against the full CI gates, a signed patch release, and only then a published GHSA with affected/fixed versions. In scope: crypto flaws, auth/RBAC/tenant-isolation bypasses, secret leakage, memory hygiene, storage integrity, and TLS/DoS defects in the APIs.</p>
+
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>

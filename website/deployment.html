@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deployment | TiroCrypt</title>
+<meta name="description" content="Host TiroCrypt: signed releases, Docker, Helm/Kubernetes, configuration reference, auto-unseal with KMS or HSM, backup, restore, and high availability.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="deployment.html" aria-current="page">Deployment</a>
+      <a href="developers.html">Developers</a>
+      <a href="security.html">Security</a>
+      <a href="readiness.html">Launch readiness</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Deployment</h1>
+    <p class="lede">Four supported ways to host the daemon, verified release artifacts, containers, Helm, or a source build, plus the configuration, sealing, and backup decisions each one needs.</p>
+
+    <div class="doc-layout" style="margin-top:32px">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#artifacts">Release artifacts</a>
+        <a href="#production">Production hosting, step by step</a>
+        <a href="#containers">Containers</a>
+        <a href="#your-cloud">On the cloud you chose</a>
+        <a href="#kubernetes">Kubernetes (Helm)</a>
+        <a href="#config">Configuration</a>
+        <a href="#sealing">Sealing &amp; auto-unseal</a>
+        <a href="#backup-ha">Backup, restore, HA</a>
+        <a href="#airgap">Air-gapped sites</a>
+      </aside>
+      <div>
+
+        <h2 id="artifacts" style="margin-top:0">Release artifacts</h2>
+        <p>Releases are cut from stable tags (<code>vMAJOR.MINOR.PATCH</code>) and ship per-architecture Linux archives (daemon + CLI + KMS plugin, plus a separate PKCS#11 helper archive), multi-platform GHCR images, SPDX SBOMs, and a cosign-signed checksum manifest. Verify before you deploy, stop at the first failure:</p>
+        <pre><code>set -eu
+TAG=v0.1.0
+repo=beyondcommit/tirocrypt
+identity="https://github.com/$repo/.github/workflows/release.yml@refs/tags/${TAG}"
+issuer=https://token.actions.githubusercontent.com
+
+gh release download "$TAG" -R "$repo"
+cosign verify-blob --bundle SHA256SUMS.bundle \
+  --certificate-identity "$identity" \
+  --certificate-oidc-issuer "$issuer" SHA256SUMS
+sha256sum --check SHA256SUMS</code></pre>
+        <p>For containers, pin and verify the image index digest the same way, then deploy by digest. Full commands, including attestation checks, are in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/releases.md">docs/releases.md</a>. A valid signature proves the workflow identity, it does not certify the build is free of defects.</p>
+
+        <h2 id="production">Production hosting, step by step</h2>
+        <p>This is the single-server production layout. It assumes a Linux host with Docker, a DNS name (for example <code>vault.internal.example.com</code>), and TLS certificates from your internal CA or a public CA. Every step uses Docker, nothing is built from source.</p>
+
+        <h3>Step 1: Verify and pin the images</h3>
+        <p>Pull by version, verify the signature, then record the digest and deploy only by that digest, so what you run can never silently change:</p>
+        <pre><code>TAG=v0.1.0
+repo=beyondcommit/tirocrypt
+identity="https://github.com/$repo/.github/workflows/release.yml@refs/tags/${TAG}"
+issuer=https://token.actions.githubusercontent.com
+
+docker pull "ghcr.io/beyondcommit/tirocrypt:${TAG}"
+docker pull "ghcr.io/beyondcommit/tirocrypt-portal:${TAG}"
+cosign verify --certificate-identity "$identity" \
+  --certificate-oidc-issuer "$issuer" \
+  "ghcr.io/beyondcommit/tirocrypt:${TAG}"
+docker image inspect "ghcr.io/beyondcommit/tirocrypt:${TAG}" \
+  --format '{{index .RepoDigests 0}}'   # record this digest; use it below</code></pre>
+
+        <h3>Step 2: Prepare TLS, storage, and secrets on the host</h3>
+        <pre><code>sudo install -d -o 10001 -g 10001 /etc/tirocrypt/tls /var/lib/tirocrypt /var/log/tirocrypt
+# Place your certificate chain and key, readable only by the service user:
+#   /etc/tirocrypt/tls/server.crt   /etc/tirocrypt/tls/server.key
+sudo chown 10001:10001 /etc/tirocrypt/tls/server.*
+sudo chmod 600 /etc/tirocrypt/tls/server.key</code></pre>
+        <p>The containers run as non-root user <code>10001</code>. TLS 1.3 is mandatory in this layout: the service refuses to start without certificates, and your operators' unlock shares, tokens, and plaintext are never on the wire in the clear.</p>
+
+        <h3>Step 3: Run the service (single node, encrypted-file storage)</h3>
+        <pre><code>docker run -d --name tirocrypt --restart unless-stopped \
+  -p 8200:8200 -p 8201:8201 \
+  -v /var/lib/tirocrypt:/var/lib/tirocrypt \
+  -v /var/log/tirocrypt:/var/log/tirocrypt \
+  -v /etc/tirocrypt/tls:/etc/tirocrypt/tls:ro \
+  -e TIROCRYPT_REST_LISTEN_ADDR=0.0.0.0:8200 \
+  -e TIROCRYPT_GRPC_LISTEN_ADDR=0.0.0.0:8201 \
+  -e TIROCRYPT_STORAGE_BACKEND=sqlite \
+  -e TIROCRYPT_DATABASE_URL=sqlite:///var/lib/tirocrypt/tirocrypt.db \
+  -e TIROCRYPT_AUDIT_JSON_FILE_PATH=/var/log/tirocrypt/audit.jsonl \
+  "ghcr.io/beyondcommit/tirocrypt@${DIGEST:?recorded in step 1}"</code></pre>
+        <p>The database file holds only wrapped keys and configuration, never usable key material, but protect it like a secret anyway, because it is half of every decryption.</p>
+
+        <h3>Step 4: Run the console behind your reverse proxy</h3>
+        <pre><code>docker run -d --name tirocrypt-portal --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -e VAULT_UPSTREAM_URL="https://host.docker.internal:8200" \
+  --add-host host.docker.internal:host-gateway \
+  "ghcr.io/beyondcommit/tirocrypt-portal@${PORTAL_DIGEST:?recorded in step 1}"</code></pre>
+        <p>Terminate your public/internal TLS at your usual reverse proxy (nginx, Caddy, a cloud load balancer) in front of port 8080, restrict the console to your operator network or SSO-protected range, and never expose the console to the public internet. Applications talk directly to port 8200/8201 over TLS; the console is only for people. If your service certificate comes from an internal CA, mount that CA into the console container and set <code>VAULT_UPSTREAM_CA_CERT</code> to its path so the console can verify it.</p>
+
+        <h3>Step 5: The unlock ceremony (once, with witnesses)</h3>
+        <pre><code>alias tc='docker exec -e TIROCRYPT_ADDR=https://127.0.0.1:8200 tirocrypt tirocrypt-cli'
+tc init --threshold 3 --shares 5</code></pre>
+        <p>Hand one share each to five different key holders, stored in five different places (for example, two hardware tokens, two sealed envelopes in separate safes, one password-manager vault). Record the one-time admin token, create named operator and application tokens with least-privilege policies, then revoke or let the bootstrap token expire. To unlock after any restart, any three holders submit their shares, plan for people being on holiday.</p>
+
+        <h3>Step 6: Network rules</h3>
+        <table>
+          <thead><tr><th>Port</th><th>Who may reach it</th></tr></thead>
+          <tbody>
+            <tr><td>8200 / 8201 (API)</td><td>Your application servers and operator workstations only</td></tr>
+            <tr><td>8080 (console, via proxy)</td><td>Operator network / SSO range only</td></tr>
+            <tr><td>Everything else</td><td>Closed. TiroCrypt makes no outbound calls in this layout, no telemetry, no licence check, nothing to allow-list.</td></tr>
+          </tbody>
+        </table>
+
+        <h3>Step 7: Day-two operations</h3>
+        <ul class="tight">
+          <li><strong>Health:</strong> point your load balancer and monitoring at <code>GET /v1/sys/health/ready</code> (ready only when unlocked) and <code>/v1/sys/health/live</code>.</li>
+          <li><strong>Metrics:</strong> scrape Prometheus metrics (<code>tirocrypt_*</code>) from <code>/metrics</code>; alert on the vault being sealed, audit failures, and disk growth.</li>
+          <li><strong>Backups (daily):</strong> snapshot the database while running using the online procedure in <a href="#backup-ha">Backup, restore, HA</a> below, encrypt the bundle, and store it in a different failure domain, never alongside unlock shares.</li>
+          <li><strong>Certificate rotation:</strong> replace the files in <code>/etc/tirocrypt/tls</code>; the service reloads them automatically (checked every 60 seconds, and on <code>SIGHUP</code>) with no restart and no re-unlock.</li>
+          <li><strong>Upgrades:</strong> verify the new release (Step 1), back up, replace the image digest, restart one node, confirm health and a test decryption, then continue. Rollback is re-running the previous digest, keep it pulled.</li>
+          <li><strong>Restarts:</strong> after any restart the vault is locked by design. Either three key holders unlock it, or configure auto-unseal with an HSM/KMS (see <a href="#sealing">Sealing &amp; auto-unseal</a>), the manual shares always remain as your recovery path.</li>
+        </ul>
+
+        <h3>Production checklist</h3>
+        <table>
+          <thead><tr><th>Item</th><th>Done when</th></tr></thead>
+          <tbody>
+            <tr><td>Images verified and pinned by digest</td><td>Cosign verification passed; digests recorded in your change log</td></tr>
+            <tr><td>TLS everywhere</td><td>No <code>--insecure-allow-plaintext</code> anywhere; certificates reload-tested</td></tr>
+            <tr><td>Unlock ceremony completed</td><td>5 shares with 5 holders; bootstrap token replaced by named, least-privilege tokens</td></tr>
+            <tr><td>Network locked down</td><td>Only application and operator ranges can reach the ports above</td></tr>
+            <tr><td>Backups proven</td><td>A restore into a scratch host has been performed and a test decryption verified, untested backups don't count</td></tr>
+            <tr><td>Monitoring live</td><td>Alerts fire on sealed state, audit failure, and failed health checks</td></tr>
+          </tbody>
+        </table>
+        <p>For more than one server, or Kubernetes, skip to <a href="#kubernetes">Kubernetes (Helm)</a> and the high-availability notes in <a href="#backup-ha">Backup, restore, HA</a>. The operating model (unlock ceremony, backups, verification) stays the same; only the plumbing grows.</p>
+
+        <h2 id="containers">Containers</h2>
+        <pre><code>docker compose up --build   # local evaluation stack (plaintext, dev only)</code></pre>
+        <p>The production image runs as non-root <code>10001:10001</code>, expects TLS material under <code>/etc/tirocrypt/tls</code>, and refuses to start without certificates unless you explicitly pass <code>--insecure-allow-plaintext</code>. The daemon also refuses to combine plaintext mode with mTLS auth, zeroizes its root key on <code>SIGINT</code>/<code>SIGTERM</code>, and hot-reloads TLS certificates and reopens audit files on <code>SIGHUP</code> (with optional 60-second mtime polling).</p>
+        <p>Health and observability endpoints: <code>GET /v1/sys/health</code> (200 unsealed / 503 sealed), <code>/v1/sys/health/live</code> and <code>/v1/sys/health/ready</code> for Kubernetes probes, and Prometheus <code>GET /metrics</code> (<code>tirocrypt_*</code>).</p>
+
+        <h2 id="your-cloud">On the cloud you chose</h2>
+        <p>TiroCrypt asks a cloud for exactly three ordinary things, somewhere to run containers, optionally a managed PostgreSQL, and certificates you issue, and nothing proprietary. That is the whole portability story, and it's testable before you commit:</p>
+        <table>
+          <thead><tr><th>Provider</th><th>Run it on</th><th>Database (for HA)</th><th>Optional second lock</th></tr></thead>
+          <tbody>
+            <tr><td>AWS</td><td>ECS, EKS, or EC2 with Docker</td><td>RDS for PostgreSQL 16 (Multi-AZ)</td><td>CloudHSM or another PKCS#11 HSM; or a Vault/OpenBao Transit endpoint</td></tr>
+            <tr><td>Azure</td><td>AKS, Container Apps, or a VM with Docker</td><td>Azure Database for PostgreSQL Flexible Server</td><td>A Managed HSM / PKCS#11 HSM; or a Vault/OpenBao Transit endpoint</td></tr>
+            <tr><td>Google Cloud</td><td>GKE, Cloud Run, or a VM with Docker</td><td>Cloud SQL for PostgreSQL (HA)</td><td>Cloud HSM or another PKCS#11 HSM; or a Vault/OpenBao Transit endpoint</td></tr>
+            <tr><td>On-prem / air-gapped</td><td>Any Linux host or Kubernetes cluster</td><td>Your own PostgreSQL, or single-file SQLite</td><td>Your existing HSM via the PKCS#11 helper</td></tr>
+          </tbody>
+        </table>
+        <ul class="tight">
+          <li><strong>Identity stays yours too.</strong> Authenticate operators with your existing OIDC provider (Entra ID, Okta, Google, Keycloak…) and applications with scoped tokens or mTLS, TiroCrypt doesn't require the cloud's IAM to function.</li>
+          <li><strong>Changing clouds is a plumbing exercise:</strong> redeploy the same verified image digests, restore the database backup, hold the unlock ceremony. Ciphertext, key versions, policies, and audit history carry over because none of them are encoded in a provider's proprietary format.</li>
+          <li><strong>Costs stay predictable:</strong> two containers and a database you already know how to pay for. There is no per-request encryption bill growing with your success.</li>
+        </ul>
+
+        <h2 id="kubernetes">Kubernetes (Helm)</h2>
+        <pre><code>helm lint deploy/helm/tirocrypt --set tlsSecret=test-tls
+helm install tirocrypt deploy/helm/tirocrypt --set tlsSecret=my-tls</code></pre>
+        <p>Default is a single node on SQLite. For high availability set <code>replicas &gt;= 2</code> with <code>storage.backend: postgres</code> against an external, cloud-managed PostgreSQL, replicas are stateless and active-active with no leader election, synchronizing through PostgreSQL <code>LISTEN/NOTIFY</code>. The chart adds a PodDisruptionBudget, anti-affinity, and optional <code>http_kms</code> or native sidecar <code>pkcs11_uds</code> sealing. PostgreSQL's own HA (failover, replication) is deliberately out of scope: use RDS Multi-AZ, Cloud SQL HA, Azure Flexible Server, or equivalent. The chart README documents a Minikube workflow for macOS.</p>
+
+        <h2 id="config">Configuration</h2>
+        <p>One TOML file (<code>config/tirocrypt.example.toml</code> in the repo is the annotated reference) with <code>TIROCRYPT_*</code> environment overrides for everything. The sections that matter:</p>
+        <table>
+          <thead><tr><th>Section</th><th>Decisions it holds</th></tr></thead>
+          <tbody>
+            <tr><td><code>[server]</code></td><td>Node ID, REST/gRPC listen addresses, trusted proxy CIDRs, body/concurrency limits, metrics</td></tr>
+            <tr><td><code>[tls]</code></td><td>Certificate/key/client-CA paths, require-client-cert, reload interval</td></tr>
+            <tr><td><code>[seal]</code></td><td><code>shamir</code> (default), <code>http_kms</code>, or <code>pkcs11_uds</code>, plus retry behaviour</td></tr>
+            <tr><td><code>[storage]</code></td><td><code>memory</code> / <code>sqlite</code> / <code>postgres</code>, database URL, pool size</td></tr>
+            <tr><td><code>[audit]</code></td><td>Composite sink mode, JSON file / stdout / PostgreSQL sinks</td></tr>
+            <tr><td><code>[auth.*]</code></td><td>mTLS rules (SPIFFE/DNS/CN), OIDC issuers and role mapping</td></tr>
+            <tr><td><code>[rate_limit]</code>, <code>[service]</code></td><td>Per-IP token buckets (stricter on unseal), payload/batch limits, token TTLs, deletion grace, rotation scheduler</td></tr>
+          </tbody>
+        </table>
+
+        <h2 id="sealing">Sealing &amp; auto-unseal</h2>
+        <p>Every deployment keeps mandatory T-of-N Shamir recovery shares. Auto-unseal adds an external wrapper around the same root key; it never replaces the shares.</p>
+        <table>
+          <thead><tr><th>Option</th><th>How it works</th><th>Watch out for</th></tr></thead>
+          <tbody>
+            <tr><td><code>http_kms</code> (generic)</td><td><code>POST {endpoint}/wrap|unwrap</code> with a bearer token, generation- and seal-type-bound AAD</td><td>HTTPS enforced unless you explicitly allow insecure HTTP (dev only)</td></tr>
+            <tr><td><code>http_kms</code> (transit)</td><td>HashiCorp Vault / OpenBao Transit encrypt/decrypt endpoints</td><td>The Transit key <strong>must</strong> be created with <code>derived=true</code>: TiroCrypt always sends the AAD as <code>context</code></td></tr>
+            <tr><td><code>pkcs11_uds</code></td><td>Separate <code>tirocrypt-pkcs11</code> process loads the vendor HSM library and serves wrap/unwrap over a <code>0600</code> Unix socket, the vendor <code>.so</code> never enters the daemon</td><td>Same non-root UID for both processes, PIN via <code>--pin-file</code>, <code>aes-gcm</code> or <code>aes-key-wrap-pad</code></td></tr>
+          </tbody>
+        </table>
+        <p>If the external wrapper is unreachable at boot, the daemon stays sealed rather than crash-looping; operators recover with Shamir shares, then re-run auto-unseal or migrate the seal while unsealed (<code>tirocrypt-cli seal migrate</code>) without re-encrypting any stored data keys. When rotating a wrapping key, keep retired IDs in <code>previous_key_ids</code> until every backup wrapped under them has expired.</p>
+
+        <h2 id="backup-ha">Backup, restore, HA</h2>
+        <ul class="tight">
+          <li><strong>PostgreSQL:</strong> rely on your provider's encrypted snapshots/PITR, plus periodic logical exports (<code>pg_dump -Fc</code> with PG16-matched tools) wrapped in authenticated encryption and stored off-site.</li>
+          <li><strong>SQLite:</strong> never copy a live WAL database file, take an online snapshot (<code>VACUUM INTO</code> / <code>.backup</code>), rotate the audit log with <code>SIGHUP</code>, and encrypt the bundle before it leaves the host.</li>
+          <li><strong>Never</strong> store Shamir shares with backups, in the same bucket, or under the same backup key.</li>
+          <li><strong>After restore:</strong> start against the restored store in isolation, unseal, check <code>seal-status</code> and generation, smoke-decrypt a known ciphertext, and verify the audit chain offline before cutting over.</li>
+        </ul>
+        <p>The repo's <code>scripts/check-ha-backup.py</code> exercises the whole story, 3-node Postgres HA, live node loss, encrypted backup and restore, and runs in CI.</p>
+
+        <h2 id="airgap">Air-gapped sites</h2>
+        <p>Release assets are self-contained, so offline upgrade is a verify-transfer-deploy flow with no network on the target host: verify signatures on a connected machine, record image digests, transfer assets and digests on approved media, re-verify checksums after transfer, back up, then upgrade one replica at a time pinned by digest. A single-node air-gapped profile needs nothing external: SQLite storage, Shamir sealing, loopback listeners. Offline source builds via <code>cargo vendor</code> + <code>--offline --locked</code> are documented in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/releases.md">docs/releases.md</a>.</p>
+
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>

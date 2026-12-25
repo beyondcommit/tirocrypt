@@ -1,6 +1,11 @@
 # Release and verification
 
 The release workflow accepts stable tags of the form `vMAJOR.MINOR.PATCH`.
+To publish only the three container images (`tirocrypt`, `tirocrypt-portal`,
+`tirocrypt-pkcs11`) without binaries or the Helm chart, run the
+**Docker Release** workflow (`.github/workflows/docker-release.yml`) from the
+Actions tab with a stable tag; it builds multi-platform images, pushes them to
+GHCR, signs each index digest with cosign, and attaches SBOM/provenance.
 Before the first tag, enable private vulnerability reporting and GitHub Actions,
 grant the repository permission to publish both GHCR packages, review the
 CODEOWNERS account's write access, and restrict creation of release tags.

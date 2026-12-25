@@ -27,6 +27,8 @@ Look for `"status":"ready"`. Development mode uses plaintext on loopback and dis
 
 ## Documentation
 
+- [Website](website/README.md), marketing overview and hosted docs source for GitHub Pages (`website/`, deployed by `.github/workflows/pages.yml`)
+- [OSS launch readiness](docs/oss-readiness.md)
 - [Server and CLI guide](docs/guide.md) · [Admin Portal](docs/guide.md#admin-portal)
 - [REST API](docs/openapi.yaml) · [gRPC API](proto/vault/v1/vault.proto)
 - [Kubernetes deployment](deploy/helm/tirocrypt/README.md) · [Verify a release](docs/releases.md)

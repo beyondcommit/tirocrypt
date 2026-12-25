@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Developers | TiroCrypt</title>
+<meta name="description" content="Integrate TiroCrypt: REST and gRPC APIs, the tirocrypt-cli command map, Rust/Python/TypeScript/Go SDKs, Terraform provider, and the Kubernetes KMS plugin.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="deployment.html">Deployment</a>
+      <a href="developers.html" aria-current="page">Developers</a>
+      <a href="security.html">Security</a>
+      <a href="readiness.html">Launch readiness</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Developers</h1>
+    <p class="lede">Two transports with one service core, a CLI that covers the whole lifecycle, SDKs that share conformance fixtures, and infrastructure integrations for Terraform and Kubernetes.</p>
+
+    <div class="doc-layout" style="margin-top:32px">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#api">REST &amp; gRPC API</a>
+        <a href="#cli">CLI command map</a>
+        <a href="#sdks">SDKs</a>
+        <a href="#terraform">Terraform</a>
+        <a href="#kubernetes-kms">Kubernetes KMS</a>
+        <a href="#transit">Transit compatibility</a>
+      </aside>
+      <div>
+
+        <h2 id="api" style="margin-top:0">REST &amp; gRPC API</h2>
+        <p>REST (Axum, port 8200) and gRPC (<code>vault.v1.VaultService</code>, port 8201) are thin transports over the same service layer, so authorization, seal checks, key policy, and audit decisions behave identically on both. The contracts are the repo's <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/openapi.yaml">OpenAPI spec</a> and <a href="https://github.com/beyondcommit/tirocrypt/blob/main/proto/vault/v1/vault.proto">protobuf definitions</a>; CI checks that OpenAPI paths and methods match the implementation.</p>
+        <table>
+          <thead><tr><th>Plane</th><th>Representative endpoints</th></tr></thead>
+          <tbody>
+            <tr><td>System</td><td><code>sys/health</code>, <code>sys/init</code>, <code>sys/unseal</code>, <code>sys/unseal/auto</code>, <code>sys/seal</code>, <code>sys/seal/migrate</code>, <code>sys/rekey/*</code>, <code>sys/seal-status</code>, <code>sys/audit-pubkey</code></td></tr>
+            <tr><td>Control</td><td><code>namespaces</code>, <code>namespaces/{ns}/keys</code> (+ versions, rotate, delete/cancel-delete, purge, import), <code>policies</code> (+ validate, bindings), <code>tokens</code>, <code>namespaces/{ns}/audit</code></td></tr>
+            <tr><td>Data</td><td><code>keys/{key}/encrypt</code>, <code>decrypt</code>, <code>rewrap</code>, <code>batch-*</code>, <code>datakey</code>, <code>datakey/decrypt</code></td></tr>
+          </tbody>
+        </table>
+        <p>Authentication is a bearer credential per request: scoped service tokens (<code>tc_tok_…</code>), an OIDC JWT validated against the issuer's JWKS, or an mTLS client certificate mapped by SPIFFE URI, DNS SAN, or CN rules. Policies then decide per namespace, key-name patterns, allowed actions, and optional algorithm restrictions, before any cryptographic work happens.</p>
+        <pre><code># Generate a data key: plaintext key for local use + wrapped copy to store
+curl -fsS "$TIROCRYPT_ADDR/v1/namespaces/default/keys/card-vault/datakey" \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{}'</code></pre>
+
+        <h2 id="cli">CLI command map</h2>
+        <p><code>tirocrypt-cli</code> talks REST and covers operations the data-plane APIs deliberately don't. Point it with <code>--addr</code>/<code>TIROCRYPT_ADDR</code> and <code>--token</code>/<code>TIROCRYPT_TOKEN</code>, with optional CA and client-certificate flags.</p>
+        <table>
+          <thead><tr><th>Group</th><th>Commands</th></tr></thead>
+          <tbody>
+            <tr><td>System</td><td><code>init</code>, <code>unseal [--auto]</code>, <code>seal [migrate]</code>, <code>status</code>, <code>rekey {init,update,cancel,status}</code>, <code>audit-pubkey</code></td></tr>
+            <tr><td>Namespaces &amp; keys</td><td><code>ns {create,list,get}</code>; <code>key {create,get,list,versions,rotate,update,delete,cancel-delete,purge-versions,import,posture}</code></td></tr>
+            <tr><td>Policies &amp; tokens</td><td><code>policy {create,update,get,list,bindings,delete,bind,unbind,plan,apply,drift}</code> (JSON or YAML rule files, hash-bound plan/apply); <code>token {create,list,revoke}</code></td></tr>
+            <tr><td>Data plane</td><td><code>encrypt</code>, <code>decrypt</code>, <code>rewrap</code>, <code>datakey {generate,decrypt}</code></td></tr>
+            <tr><td>Audit</td><td><code>audit {query,verify,bundle,inventory}</code>: <code>verify</code> checks the signed hash chain fully offline from a public key and a JSONL file</td></tr>
+          </tbody>
+        </table>
+        <pre><code># Offline audit verification, no vault connection needed
+PUBKEY_B64=$(tirocrypt-cli audit-pubkey | jq -r .public_key)
+tirocrypt-cli audit verify --pubkey "$PUBKEY_B64" /tmp/tirocrypt-audit.jsonl</code></pre>
+
+        <h2 id="sdks">SDKs</h2>
+        <table>
+          <thead><tr><th>SDK</th><th>Location</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>Rust</td><td><code>crates/vault-sdk</code></td><td>Workspace crate; remote crypto plus local envelope helpers</td></tr>
+            <tr><td>Python</td><td><code>sdks/python</code> (<code>tirocrypt</code>, ≥3.10)</td><td>Remote crypto plus local envelope encryption with DEK caching; depends on <code>cryptography</code></td></tr>
+            <tr><td>TypeScript</td><td><code>sdks/typescript</code> (<code>@tirocrypt/sdk</code>)</td><td>ES module, tested with <code>node --test</code></td></tr>
+            <tr><td>Go</td><td><code>sdks/go</code></td><td>Standard-library-style client with tests</td></tr>
+          </tbody>
+        </table>
+        <p>All SDKs run against shared conformance fixtures (<code>sdks/conformance/</code>), so envelope framing and crypto behaviour can't quietly drift between languages. Beyond plain encrypt/decrypt, the SDKs carry the data-side tooling from the roadmap: field inventory and discovery over caller-supplied JSON, policy-driven protection of structured data and prompt text (redact / mask / pseudonymize), protected tool-call inputs and outputs for AI workloads, posture and remediation reporting, and data lineage, all metadata-only, never logging payload values. A standalone prompt gateway is roadmap work and does not ship yet; today the protection runs in your application via the SDK.</p>
+        <div class="note"><p><strong>Distribution status:</strong> SDKs currently ship as source in this repository; they are not yet published to PyPI, npm, or pkg.go.dev. Vendor or build them from the repo until publishing lands.</p></div>
+
+        <h2 id="terraform">Terraform</h2>
+        <p>The provider in <code>terraform-provider-tirocrypt/</code> manages metadata only, it never sees key material or plaintext.</p>
+        <pre><code>provider "tirocrypt" {
+  address = "http://127.0.0.1:8200" # or TIROCRYPT_ADDR
+  token   = var.tirocrypt_token     # or TIROCRYPT_TOKEN; sensitive
+}</code></pre>
+        <table>
+          <thead><tr><th>Resource</th><th>Maps to</th><th>Delete behaviour</th></tr></thead>
+          <tbody>
+            <tr><td><code>tirocrypt_namespace</code></td><td>Namespace create/get</td><td>State-only removal (the server has no namespace delete API, re-import to recover)</td></tr>
+            <tr><td><code>tirocrypt_key_spec</code></td><td>Key spec create/get/patch</td><td>Schedules server-side deletion inside its grace window</td></tr>
+            <tr><td><code>tirocrypt_policy</code> / <code>tirocrypt_policy_binding</code></td><td>Policy and binding CRUD</td><td>Deletes the policy/binding</td></tr>
+          </tbody>
+        </table>
+        <p>For reviewed policy changes, prefer the CLI's hash-bound <code>policy plan</code>/<code>apply</code> flow; the provider intentionally has no approval workflow of its own.</p>
+
+        <h2 id="kubernetes-kms">Kubernetes KMS plugin</h2>
+        <p>The <code>tirocrypt-kms</code> binary serves the Kubernetes KMS v2 API on a private Unix socket and forwards to the vault over TLS with a scoped token, so etcd contents can be encrypted with TiroCrypt-held keys. It protects Kubernetes' seeds, the vault itself still needs its own unseal procedure. <code>scripts/check-kms-etcd.py</code> builds a disposable control plane and verifies what's actually stored in etcd, plus recovery after rotation.</p>
+
+        <h2 id="transit">Transit compatibility</h2>
+        <p>An optional compatibility layer exposes Vault/OpenBao-style transit routes (<code>/v1/transit/encrypt/{name}</code>, <code>decrypt</code>, <code>rewrap</code>, <code>datakey</code>, key management) over native namespaces, so existing transit-shaped integrations can move without a rewrite. It is off by default. Migration limits and an authorized decrypt/re-encrypt exit procedure, including FF1 tweak/version metadata and non-exportable wrapped keys, are documented in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/vendor-exit.md">docs/vendor-exit.md</a>: schemes are not assumed to interoperate just because the routes look alike.</p>
+
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>

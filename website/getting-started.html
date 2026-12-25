@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting started | TiroCrypt</title>
+<meta name="description" content="Run TiroCrypt with Docker, open the management console, create your first protected key, and encrypt sample data.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html" aria-current="page">Getting started</a>
+      <a href="deployment.html">Deployment</a>
+      <a href="developers.html">Developers</a>
+      <a href="security.html">Security</a>
+      <a href="readiness.html">Launch readiness</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Getting started</h1>
+    <p class="lede">Everything runs in Docker. In about five minutes you'll have the encryption service and its management console running on your own machine.</p>
+
+    <div class="doc-layout" style="margin-top:32px">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#run">1. Start the stack</a>
+        <a href="#console">2. Open the console</a>
+        <a href="#cli">3. Protect data from the CLI container</a>
+        <a href="#api">4. Call the API</a>
+        <a href="#next">Next steps</a>
+      </aside>
+      <div>
+
+        <h2 id="run" style="margin-top:0">1. Start the stack</h2>
+        <p>You need Docker (with the Compose plugin). Nothing else, no Rust, Node, or database to install.</p>
+        <pre><code>git clone https://github.com/beyondcommit/tirocrypt.git
+cd tirocrypt
+docker compose up --build</code></pre>
+        <p>That starts three containers: PostgreSQL, the TiroCrypt service, and the management console. When the logs settle, check the service is healthy:</p>
+        <pre><code>curl -fsS http://127.0.0.1:8200/v1/sys/health/live
+docker compose ps</code></pre>
+        <table>
+          <thead><tr><th>What</th><th>Where</th></tr></thead>
+          <tbody>
+            <tr><td>Management console (Portal)</td><td>http://localhost:8080</td></tr>
+            <tr><td>Encryption API (REST)</td><td>http://localhost:8200</td></tr>
+            <tr><td>Encryption API (gRPC)</td><td>localhost:8201</td></tr>
+          </tbody>
+        </table>
+        <div class="callout"><p><strong>This local stack is for evaluation.</strong> It speaks plain HTTP on your machine so you can explore without certificates. Production hosting uses signed images and TLS, see the <a href="deployment.html">deployment guide</a>. Use sample data only here.</p></div>
+
+        <h2 id="console">2. Open the console</h2>
+        <p>Open <code>http://localhost:8080</code>. The console walks you through the same lifecycle your operators will use in production:</p>
+        <ol>
+          <li><strong>Initialize</strong> the vault with a 3-of-5 unlock threshold, and save the five shares separately.</li>
+          <li><strong>Unseal</strong> it by entering any three shares.</li>
+          <li>Create a <strong>namespace</strong> (for example <code>payments</code>) and a <strong>key</strong> (for example <code>card-vault</code>).</li>
+          <li>Open the <strong>Crypto Playground</strong> and encrypt a sample value, you'll see ciphertext starting with <code>tc:v1:</code>, which decrypts back only through TiroCrypt.</li>
+          <li>Visit the <strong>Audit</strong> page: every action you just took is in the signed log, and you can verify it in the browser.</li>
+        </ol>
+        <p>The console keeps your credentials in memory only, nothing is written to browser storage or cookies.</p>
+
+        <h2 id="cli">3. Protect data from the CLI container</h2>
+        <p>The command-line tool ships inside the service image, so you run it with <code>docker compose exec</code>: nothing to install. Pass it the service address and the admin token from your console sign-in:</p>
+        <pre><code>export TOKEN="&lt;admin token from the console&gt;"
+alias tc='docker compose exec -e TIROCRYPT_ADDR=http://127.0.0.1:8200 \
+  -e TIROCRYPT_TOKEN=$TOKEN tirocrypt tirocrypt-cli'
+
+tc status
+tc key create card-vault --algorithm hkdf-aes256-gcm
+printf 'hello tirocrypt' | docker compose exec -T \
+  -e TIROCRYPT_ADDR=http://127.0.0.1:8200 -e TIROCRYPT_TOKEN=$TOKEN \
+  tirocrypt tirocrypt-cli encrypt card-vault --stdin
+# → tc:v1:...   (copy the ciphertext)
+
+tc decrypt card-vault "tc:v1:..."
+# → hello tirocrypt</code></pre>
+
+        <h2 id="api">4. Call the API</h2>
+        <p>Your applications call the same API the console uses. Plaintext and associated data (AAD) travel as standard base64:</p>
+        <pre><code>curl -fsS http://127.0.0.1:8200/v1/namespaces/default/keys/card-vault/encrypt \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"plaintext":"aGVsbG8gdGlyb2NyeXB0","aad":"dGVuYW50MDE="}'</code></pre>
+        <p>Send the returned ciphertext, the same AAD, and the returned key version to the matching <code>decrypt</code> call to recover the plaintext. AAD is authenticated but never stored, losing it means the data can't be decrypted, by design. Ready-made clients for Python, TypeScript, Go, and Rust are covered on the <a href="developers.html">Developers page</a>.</p>
+
+        <h2 id="next">Next steps</h2>
+        <ul class="tight">
+          <li><a href="deployment.html">Production hosting</a>, signed images, TLS, single-server and highly available layouts, backups, upgrades.</li>
+          <li><a href="developers.html">Developers</a>, API reference, SDKs, Terraform, Kubernetes.</li>
+          <li><a href="security.html">Security</a>, the trust model, in business and technical terms.</li>
+          <li><a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/guide.md">Operator guide</a>, the complete canonical runbook this site summarizes.</li>
+        </ul>
+
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>
