@@ -23,7 +23,7 @@ license = "Apache-2.0"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 aes-gcm-siv = "0.11"
 async-trait = "0.1"
 axum = "0.8"
