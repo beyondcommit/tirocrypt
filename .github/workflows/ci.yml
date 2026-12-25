@@ -33,7 +33,7 @@ jobs:
               "base64", "chacha20poly1305", "clap", "ed25519-dalek",
               "futures-core", "futures-util", "hkdf", "hmac", "http",
               "jsonwebtoken", "proptest", "prost", "prost-types",
-              "protoc-bin-vendored", "rand_core", "reqwest", "rustls",
+              "protoc-bin-vendored", "rand_core", "regex", "reqwest", "rustls",
               "rustls-pki-types", "serde", "serde_json",
               "sha2", "sqlx", "subtle", "thiserror", "time", "toml",
               "tokio", "tokio-rustls", "tokio-stream", "tonic", "tonic-build",

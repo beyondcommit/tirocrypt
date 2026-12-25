@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -430,7 +431,12 @@ func refInSet(refs []string, ref string) bool {
 
 // ValidateJSONSchema validates the supported subset: type, required,
 // properties, additionalProperties, min/maxProperties, enum, const,
-// min/maxLength, minimum, maximum, numeric exclusiveMinimum/
+// min/maxLength, pattern (unanchored; RE2 engine — backreferences
+// and look-around are schema errors, and \d/\w/\s, $ anchor, and .
+// newline handling diverge across SDK engines; portable schemas
+// should use explicit ASCII classes such as [0-9] and [a-z]),
+// minimum, maximum,
+// numeric exclusiveMinimum/
 // exclusiveMaximum, min/maxItems, items, allOf, anyOf, oneOf, not,
 // and $ref (local refs only). Unsupported types and malformed keyword
 // values fail closed.
@@ -567,6 +573,22 @@ func validateJSONSchema(value any, schema any, path string, rootSchema any, expa
 			return err
 		}
 	}
+	// `pattern` form is validated fail-closed (string, compilable)
+	// even when the value is not a string. The engine is Go's RE2
+	// (no backreferences or look-around); patterns using unsupported
+	// constructs are schema errors here.
+	var pattern *regexp.Regexp
+	if rawPattern, present := obj["pattern"]; present {
+		patternText, ok := rawPattern.(string)
+		if !ok {
+			return fmt.Errorf("schema pattern at %s must be a string", path)
+		}
+		compiled, err := regexp.Compile(patternText)
+		if err != nil {
+			return fmt.Errorf("schema pattern at %s is invalid: %s", path, err)
+		}
+		pattern = compiled
+	}
 	if rawItems, present := obj["items"]; present {
 		if _, ok := rawItems.(map[string]any); !ok {
 			return fmt.Errorf("schema items at %s must be an object", path)
@@ -609,6 +631,10 @@ func validateJSONSchema(value any, schema any, path string, rootSchema any, expa
 			return err
 		} else if present && length > max {
 			return fmt.Errorf("value at %s is longer than schema maxLength %d", path, max)
+		}
+		// JSON Schema `pattern` is an unanchored search.
+		if pattern != nil && !pattern.MatchString(text) {
+			return fmt.Errorf("value at %s does not match schema pattern", path)
 		}
 	}
 	if number, ok := jsonNumber(value); ok {

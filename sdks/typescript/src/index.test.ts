@@ -452,6 +452,17 @@ test("JSON Schema subset v2 keywords", () => {
   }
 });
 
+test("JSON Schema pattern engine divergence (per-SDK pin)", () => {
+  // Shared conformance fixtures stay within the common RE2 subset.
+  // This engine (native RegExp) accepts backreferences, which the
+  // Rust/Go RE2 engines reject as schema errors — pinned here so
+  // the divergence is explicit, not discovered by users.
+  validateJsonSchema("aa", { pattern: "^(a)\\1$" });
+  assert.throws(() => validateJsonSchema("aaa", { pattern: "^(a)\\1$" }));
+  validateJsonSchema("a", { pattern: "^(?=a)a$" });
+  assert.throws(() => validateJsonSchema("b", { pattern: "^(?=a)a$" }));
+});
+
 test("JSON Schema combinators allOf anyOf oneOf not", () => {
   // allOf pass + fail
   validateJsonSchema("abc", { allOf: [{ type: "string" }, { minLength: 3 }] });

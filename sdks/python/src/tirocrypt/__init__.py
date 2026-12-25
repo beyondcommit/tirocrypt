@@ -384,6 +384,16 @@ def _validate_json_schema(value, schema, path: str, root_schema, expanding_refs)
         _schema_non_neg_int(schema, _key, path)
     for _key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
         _schema_number(schema, _key, path)
+    # `pattern` form is validated fail-closed (string, compilable)
+    # even when the value is not a string.
+    _pattern = None
+    if "pattern" in schema:
+        if not isinstance(schema["pattern"], str):
+            raise ValueError(f"schema pattern at {path} must be a string")
+        try:
+            _pattern = re.compile(schema["pattern"])
+        except re.error as _err:
+            raise ValueError(f"schema pattern at {path} is invalid: {_err}") from _err
     if "items" in schema and not isinstance(schema["items"], dict):
         raise ValueError(f"schema items at {path} must be an object")
     if "additionalProperties" in schema and not isinstance(schema["additionalProperties"], (bool, dict)):
@@ -404,6 +414,9 @@ def _validate_json_schema(value, schema, path: str, root_schema, expanding_refs)
         maximum_len = _schema_non_neg_int(schema, "maxLength", path)
         if maximum_len is not None and length > maximum_len:
             raise ValueError(f"value at {path} is longer than schema maxLength {maximum_len}")
+        # JSON Schema `pattern` is an unanchored search.
+        if _pattern is not None and _pattern.search(value) is None:
+            raise ValueError(f"value at {path} does not match schema pattern")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum = _schema_number(schema, "minimum", path)
         if minimum is not None and value < minimum:
@@ -469,7 +482,12 @@ def _validate_json_schema(value, schema, path: str, root_schema, expanding_refs)
 def validate_json_schema(value, schema, path: str = "$") -> None:
     """Validate the supported JSON Schema subset: type, required,
     properties, additionalProperties, min/maxProperties, enum, const,
-    min/maxLength, minimum, maximum, numeric exclusiveMinimum/
+    min/maxLength, pattern (unanchored; Python re accepts
+    backreferences and look-around that the Rust/Go RE2 engines
+    reject, and \\d/\\w/\\s, $ anchor, and . newline handling diverge
+    across engines — portable schemas should use explicit ASCII
+    classes such as [0-9] and [a-z]), minimum, maximum, numeric
+    exclusiveMinimum/
     exclusiveMaximum, min/maxItems, items, allOf, anyOf, oneOf, not,
     and $ref (local refs only). Unsupported types and malformed
     keyword values fail closed."""

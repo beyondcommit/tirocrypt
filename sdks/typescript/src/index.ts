@@ -440,6 +440,19 @@ function validateJsonSchemaInternal(
   for (const key of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
     schemaNumberValue(obj, key, path);
   }
+  // `pattern` form is validated fail-closed (string, compilable)
+  // even when the value is not a string.
+  let pattern: RegExp | undefined;
+  if ("pattern" in obj) {
+    if (typeof obj.pattern !== "string") {
+      throw new Error(`schema pattern at ${path} must be a string`);
+    }
+    try {
+      pattern = new RegExp(obj.pattern);
+    } catch (err) {
+      throw new Error(`schema pattern at ${path} is invalid: ${(err as Error).message}`);
+    }
+  }
   if ("items" in obj && (!obj.items || typeof obj.items !== "object" || Array.isArray(obj.items))) {
     throw new Error(`schema items at ${path} must be an object`);
   }
@@ -464,6 +477,10 @@ function validateJsonSchemaInternal(
     if (min !== undefined && length < min) throw new Error(`value at ${path} is shorter than schema minLength ${min}`);
     const max = schemaNonNegInt(obj, "maxLength", path);
     if (max !== undefined && length > max) throw new Error(`value at ${path} is longer than schema maxLength ${max}`);
+    // JSON Schema `pattern` is an unanchored search.
+    if (pattern !== undefined && !pattern.test(value)) {
+      throw new Error(`value at ${path} does not match schema pattern`);
+    }
   }
   if (typeof value === "number") {
     const minimum = schemaNumberValue(obj, "minimum", path);
@@ -538,7 +555,12 @@ function validateJsonSchemaInternal(
 
 /** Validate the supported JSON Schema subset: type, required, properties,
  * additionalProperties, min/maxProperties, enum, const, min/maxLength,
- * minimum, maximum, numeric exclusiveMinimum/exclusiveMaximum,
+ * pattern (unanchored; native RegExp accepts backreferences and
+ * look-around that the Rust/Go RE2 engines reject, and \d/\w/\s,
+ * $ anchor, and . newline handling diverge across engines —
+ * portable schemas should use explicit ASCII classes such as
+ * [0-9] and [a-z]), minimum, maximum, numeric
+ * exclusiveMinimum/exclusiveMaximum,
  * min/maxItems, items, allOf, anyOf, oneOf, not, and $ref (local refs
  * only). Unsupported types and malformed keyword values fail closed. */
 export function validateJsonSchema(value: unknown, schema: unknown, path = "$"): void {

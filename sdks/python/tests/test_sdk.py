@@ -554,6 +554,19 @@ class EnvelopeTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"must fail closed {bad_schema}"):
                 validate_json_schema(valid, bad_schema)
 
+    def test_json_schema_pattern_engine_divergence(self):
+        # Shared conformance fixtures stay within the common RE2
+        # subset. This engine (Python re) accepts backreferences,
+        # which the Rust/Go RE2 engines reject as schema errors —
+        # pinned here so the divergence is explicit, not discovered
+        # by users.
+        validate_json_schema("aa", {"pattern": r"^(a)\1$"})
+        with self.assertRaises(ValueError):
+            validate_json_schema("aaa", {"pattern": r"^(a)\1$"})
+        validate_json_schema("a", {"pattern": r"^(?=a)a$"})
+        with self.assertRaises(ValueError):
+            validate_json_schema("b", {"pattern": r"^(?=a)a$"})
+
     def test_json_schema_combinators_and_refs(self):
         # allOf: pass and fail
         all_of = {"allOf": [{"type": "integer"}, {"minimum": 10}]}

@@ -99,6 +99,46 @@
       "value": "x",
       "schema": { "$ref": "https://example.com/schema.json" },
       "valid": false
+    },
+    {
+      "value": "abc-1234",
+      "schema": { "type": "string", "pattern": "^[a-z]+-[0-9]+$" },
+      "valid": true
+    },
+    {
+      "value": "ABC-1234",
+      "schema": { "type": "string", "pattern": "^[a-z]+-[0-9]+$" },
+      "valid": false
+    },
+    {
+      "value": "prefix-abc-1234-suffix",
+      "schema": { "pattern": "[a-z]+-[0-9]+" },
+      "valid": true
+    },
+    {
+      "value": 42,
+      "schema": { "pattern": "^[0-9]+$" },
+      "valid": true
+    },
+    {
+      "value": 42,
+      "schema": { "pattern": 5 },
+      "valid": false
+    },
+    {
+      "value": 42,
+      "schema": { "pattern": "([" },
+      "valid": false
+    },
+    {
+      "value": "abc",
+      "schema": { "pattern": "([" },
+      "valid": false
+    },
+    {
+      "value": "abc",
+      "schema": { "pattern": 5 },
+      "valid": false
     }
   ],
   "local_envelope": {

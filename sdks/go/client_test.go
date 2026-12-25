@@ -942,6 +942,27 @@ func TestJSONSchemaSubsetV2Keywords(t *testing.T) {
 	}
 }
 
+func TestJSONSchemaPatternEngineDivergence(t *testing.T) {
+	// Shared conformance fixtures stay within the common RE2
+	// subset. Engine-divergent constructs (backreferences,
+	// look-around) are schema errors here, fail-closed; the
+	// TypeScript/Python engines accept some of them, pinned in
+	// their own suites so the divergence is explicit.
+	for _, divergent := range []string{`^(a)\1$`, `^(?=a)a$`} {
+		schema := map[string]any{"pattern": divergent}
+		if err := ValidateJSONSchema("aa", schema, "$"); err == nil {
+			t.Fatalf("engine-divergent pattern must be a schema error: %s", divergent)
+		}
+	}
+	portable := map[string]any{"pattern": "[a-z]+-[0-9]+"}
+	if err := ValidateJSONSchema("x abc-123 y", portable, "$"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateJSONSchema(42, portable, "$"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestJSONSchemaCombinatorsAndRefs(t *testing.T) {
 	// allOf: pass and fail.
 	allOf := map[string]any{"allOf": []any{

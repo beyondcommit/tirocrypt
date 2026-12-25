@@ -1842,10 +1842,11 @@ impl Client {
     /// `number`, `integer`, `boolean`, `array`, `null`), `required`,
     /// nested `properties`, `additionalProperties`, `minProperties`,
     /// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`,
-    /// `minimum`, `maximum`, numeric `exclusiveMinimum`/`exclusiveMaximum`,
-    /// `minItems`, `maxItems`, `items`, `allOf`, `anyOf`, `oneOf`, `not`,
-    /// and `$ref` (local refs only). Unsupported types and malformed
-    /// keyword values fail closed.
+    /// `pattern`, `minimum`, `maximum`, numeric
+    /// `exclusiveMinimum`/`exclusiveMaximum`, `minItems`, `maxItems`,
+    /// `items`, `allOf`, `anyOf`, `oneOf`, `not`, and `$ref` (local
+    /// refs only). Unsupported types and malformed keyword values
+    /// fail closed.
     pub async fn transform_json_with_schema(
         &self,
         document: &mut serde_json::Value,
@@ -2130,11 +2131,18 @@ fn schema_number(
 /// Validate a value against the supported JSON Schema subset (see
 /// `Client::transform_json_with_schema`). Supported keywords: `type`,
 /// `required`, `properties`, `additionalProperties`, `minProperties`,
-/// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`, `minimum`,
-/// `maximum`, `exclusiveMinimum`, `exclusiveMaximum` (numeric form),
-/// `minItems`, `maxItems`, `items`, `allOf`, `anyOf`, `oneOf`, `not`,
-/// and `$ref` (local refs only: `#` or `#/...` into the root schema).
-/// Fails closed on unsupported schema types, malformed keyword values,
+/// `maxProperties`, `enum`, `const`, `minLength`, `maxLength`, `pattern`
+/// (unanchored search; RE2-style engine, so backreferences and
+/// look-around are schema errors — and even portable-looking
+/// constructs diverge across engines: `\d` and `\w` are
+/// Unicode-aware here but ASCII-only in JavaScript, and `\s`, `$`
+/// anchor, and `.` newline handling also differ; portable schemas
+/// should use explicit ASCII classes such as `[0-9]` and `[a-z]`),
+/// `minimum`, `maximum`,
+/// `exclusiveMinimum`, `exclusiveMaximum` (numeric form), `minItems`,
+/// `maxItems`, `items`, `allOf`, `anyOf`, `oneOf`, `not`, and `$ref`
+/// (local refs only: `#` or `#/...` into the root schema). Fails
+/// closed on unsupported schema types, malformed keyword values,
 /// unsupported or unresolvable refs, and any mismatch.
 pub fn validate_json_schema(
     value: &serde_json::Value,
@@ -2327,6 +2335,21 @@ fn validate_json_schema_inner<'a>(
     ] {
         schema_number(schema_obj, key, path)?;
     }
+    // `pattern` form is validated fail-closed (string, compilable)
+    // even when the value is not a string. The engine is the Rust
+    // `regex` crate (RE2-style: no backreferences or look-around);
+    // patterns using unsupported constructs are schema errors here.
+    let pattern = match schema_obj.get("pattern") {
+        Some(raw) => {
+            let raw = raw.as_str().ok_or_else(|| {
+                SdkError::InvalidInput(format!("schema pattern at {path} must be a string"))
+            })?;
+            Some(regex::Regex::new(raw).map_err(|e| {
+                SdkError::InvalidInput(format!("schema pattern at {path} is invalid: {e}"))
+            })?)
+        }
+        None => None,
+    };
     if let Some(items) = schema_obj.get("items") {
         if !items.is_object() {
             return Err(SdkError::InvalidInput(format!(
@@ -2373,6 +2396,14 @@ fn validate_json_schema_inner<'a>(
             if len > max {
                 return Err(SdkError::InvalidInput(format!(
                     "value at {path} is longer than schema maxLength {max}"
+                )));
+            }
+        }
+        if let Some(pattern) = &pattern {
+            // JSON Schema `pattern` is an unanchored search.
+            if !pattern.is_match(text) {
+                return Err(SdkError::InvalidInput(format!(
+                    "value at {path} does not match schema pattern"
                 )));
             }
         }
@@ -3088,6 +3119,25 @@ mod tests {
                 "must reject: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn validate_json_schema_pattern_engine_divergence() {
+        // The shared conformance fixtures stay within the common
+        // RE2 subset; engine-divergent constructs (backreferences,
+        // look-around) are pinned per SDK instead. The Rust engine
+        // rejects them as schema errors, fail-closed.
+        for divergent in [r"^(a)\1$", r"^(?=a)a$"] {
+            let schema = serde_json::json!({ "pattern": divergent });
+            assert!(
+                validate_json_schema(&serde_json::json!("aa"), &schema, "$").is_err(),
+                "engine-divergent pattern must be a schema error: {divergent}"
+            );
+        }
+        // Portable subset behaves as JSON Schema requires.
+        let schema = serde_json::json!({ "pattern": "[a-z]+-[0-9]+" });
+        assert!(validate_json_schema(&serde_json::json!("x abc-123 y"), &schema, "$").is_ok());
+        assert!(validate_json_schema(&serde_json::json!(42), &schema, "$").is_ok());
     }
 
     #[test]
