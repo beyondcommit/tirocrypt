@@ -461,7 +461,7 @@ pub enum KeyCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum PolicyCommand {
-    /// Create a policy from JSON rules or inline flags.
+    /// Create a policy from JSON rules, a rules file (JSON, or YAML for `.yaml`/`.yml`), or inline flags.
     Create {
         name: String,
         #[arg(long, conflicts_with = "rules_file")]
@@ -515,15 +515,15 @@ pub enum PolicyCommand {
         #[arg(long, value_delimiter = ',')]
         algorithms: Vec<AlgorithmArg>,
     },
-    /// Dry-run validate every policy in a declarative JSON plan file.
+    /// Dry-run validate every policy in a declarative plan file (JSON, or YAML for `.yaml`/`.yml`).
     Plan {
-        /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
+        /// Plan file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }` (JSON, or YAML for `.yaml`/`.yml`).
         #[arg(long)]
         file: PathBuf,
     },
-    /// Validate then atomically (verified rollback) create or update policies from a declarative JSON plan file.
+    /// Validate then atomically (verified rollback) create or update policies from a declarative plan file (JSON, or YAML for `.yaml`/`.yml`).
     Apply {
-        /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
+        /// Plan file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }` (JSON, or YAML for `.yaml`/`.yml`).
         #[arg(long)]
         file: PathBuf,
         /// Refuse to apply unless the plan's canonical hash (printed
@@ -532,9 +532,9 @@ pub enum PolicyCommand {
         #[arg(long)]
         approved_hash: Option<String>,
     },
-    /// Report drift between a declarative JSON plan file and current policies.
+    /// Report drift between a declarative plan file (JSON, or YAML for `.yaml`/`.yml`) and current policies.
     Drift {
-        /// JSON file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }`.
+        /// Plan file shaped as `{ "policies": [{ "name": "...", "rules": [...] }] }` (JSON, or YAML for `.yaml`/`.yml`).
         #[arg(long)]
         file: PathBuf,
     },
@@ -706,7 +706,7 @@ pub enum AuditCommand {
         /// one are flagged in the embedded posture report.
         #[arg(long, value_delimiter = ',')]
         deprecated_algorithms: Vec<AlgorithmArg>,
-        /// Desired-policy plan file (same JSON as `policy plan`); when
+        /// Desired-policy plan file (same format as `policy plan`); when
         /// given, the report also carries policy drift findings.
         #[arg(long)]
         plan: Option<PathBuf>,
@@ -897,8 +897,17 @@ fn resolve_policy_rules(
     } else if let Some(path) = rules_file {
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read rules file '{}': {e}", path.display()))?;
-        serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))
+        // `.yaml`/`.yml` files parse as YAML (POL-001); every other
+        // file keeps the historical JSON parsing, so existing rules
+        // files are unaffected. Parsed rules flow into the same
+        // server-side validation as JSON rules either way.
+        if is_yaml_path(&path) {
+            serde_yaml::from_str(&raw)
+                .map_err(|e| format!("invalid YAML in '{}': {e}", path.display()))
+        } else {
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON in '{}': {e}", path.display()))
+        }
     } else if let Some(pat) = pattern {
         if actions.is_empty() {
             return Err("--actions is required when using --pattern".into());
@@ -929,9 +938,30 @@ struct PolicyPlanPolicy {
     rules: Vec<PolicyRule>,
 }
 
+/// Whether a file path selects YAML parsing: a `.yaml` or `.yml`
+/// extension (case-insensitive). Every other path keeps JSON parsing.
+fn is_yaml_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+}
+
 fn parse_policy_plan_str(raw: &str) -> Result<Vec<PolicyPlanPolicy>, String> {
     let parsed: PolicyPlanFile =
         serde_json::from_str(raw).map_err(|e| format!("invalid policy plan JSON: {e}"))?;
+    validate_policy_plan(parsed)
+}
+
+fn parse_policy_plan_yaml_str(raw: &str) -> Result<Vec<PolicyPlanPolicy>, String> {
+    let parsed: PolicyPlanFile =
+        serde_yaml::from_str(raw).map_err(|e| format!("invalid policy plan YAML: {e}"))?;
+    validate_policy_plan(parsed)
+}
+
+/// Post-parse plan checks, shared by the JSON and YAML parsers so a
+/// plan means the same thing in either format (and hashes the same:
+/// the canonical plan hash is computed from the typed rules).
+fn validate_policy_plan(parsed: PolicyPlanFile) -> Result<Vec<PolicyPlanPolicy>, String> {
     if parsed.policies.is_empty() {
         return Err("policy plan must contain at least one policy".into());
     }
@@ -953,8 +983,12 @@ fn parse_policy_plan_str(raw: &str) -> Result<Vec<PolicyPlanPolicy>, String> {
 fn read_policy_plan_file(path: &PathBuf) -> Result<Vec<PolicyPlanPolicy>, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read policy plan '{}': {e}", path.display()))?;
-    parse_policy_plan_str(&raw)
-        .map_err(|e| format!("invalid policy plan '{}': {e}", path.display()))
+    let parsed = if is_yaml_path(path) {
+        parse_policy_plan_yaml_str(&raw)
+    } else {
+        parse_policy_plan_str(&raw)
+    };
+    parsed.map_err(|e| format!("invalid policy plan '{}': {e}", path.display()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3636,6 +3670,140 @@ mod tests {
         )
         .unwrap_err()
         .contains("must not be empty"));
+    }
+
+    #[test]
+    fn policy_plan_yaml_matches_json_and_fails_closed() {
+        let json = r#"{
+            "policies": [{
+                "name": "aes-only",
+                "rules": [{
+                    "effect": "Allow",
+                    "key_spec_pattern": "app-*",
+                    "actions": ["Encrypt"],
+                    "algorithms": ["HkdfAes256Gcm"]
+                }]
+            }]
+        }"#;
+        let yaml = "\
+policies:
+  - name: aes-only
+    rules:
+      - effect: Allow
+        key_spec_pattern: app-*
+        actions: [Encrypt]
+        algorithms: [HkdfAes256Gcm]
+";
+        // The same plan in YAML parses to the same typed policies
+        // and therefore to the same canonical plan hash, so an
+        // approved hash binds either representation.
+        let from_json = parse_policy_plan_str(json).unwrap();
+        let from_yaml = parse_policy_plan_yaml_str(yaml).unwrap();
+        assert_eq!(from_yaml, from_json);
+        assert_eq!(
+            policy_plan_hash(&from_yaml).unwrap(),
+            policy_plan_hash(&from_json).unwrap()
+        );
+        assert_eq!(
+            from_yaml[0].rules[0].algorithms,
+            vec![CipherAlgorithm::HkdfAes256Gcm]
+        );
+
+        // The shared post-parse checks apply to YAML identically.
+        assert!(parse_policy_plan_yaml_str("policies: []")
+            .unwrap_err()
+            .contains("at least one policy"));
+        assert!(parse_policy_plan_yaml_str(
+            "policies:\n  - {name: app, rules: []}\n  - {name: app, rules: []}\n"
+        )
+        .unwrap_err()
+        .contains("duplicate policy name 'app'"));
+
+        // Fail closed: malformed, empty, multi-document, and
+        // unknown-enum YAML are all errors, never a partial plan.
+        for bad in [
+            "policies: [",
+            "",
+            "policies: []\n---\npolicies: []\n",
+            "policies:\n  - name: app\n    rules:\n      - {effect: Allow, key_spec_pattern: 'x', actions: [Fly]}\n",
+        ] {
+            assert!(
+                parse_policy_plan_yaml_str(bad).is_err(),
+                "must reject: {bad:?}"
+            );
+        }
+
+        // Extension routing: only .yaml/.yml (any case) select YAML.
+        assert!(is_yaml_path(Path::new("plan.yaml")));
+        assert!(is_yaml_path(Path::new("plan.YML")));
+        assert!(!is_yaml_path(Path::new("plan.json")));
+        assert!(!is_yaml_path(Path::new("plan")));
+
+        // End to end through the file readers for both formats.
+        let dir = std::env::temp_dir().join(format!("tc-yaml-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("plan.yaml");
+        let json_path = dir.join("plan.json");
+        std::fs::write(&yaml_path, yaml).unwrap();
+        std::fs::write(&json_path, json).unwrap();
+        assert_eq!(
+            read_policy_plan_file(&yaml_path).unwrap(),
+            read_policy_plan_file(&json_path).unwrap()
+        );
+        // A YAML rules file resolves through the same path as JSON.
+        let rules_path = dir.join("rules.yml");
+        std::fs::write(
+            &rules_path,
+            "- {effect: Deny, key_spec_pattern: 'secret-*', actions: [Decrypt]}\n",
+        )
+        .unwrap();
+        let rules = resolve_policy_rules(
+            None,
+            Some(rules_path),
+            EffectArg::Allow,
+            None,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(rules[0].effect, Effect::Deny);
+        assert_eq!(rules[0].actions, vec![Action::Decrypt]);
+
+        // A malformed YAML rules file fails closed too.
+        let bad_rules_path = dir.join("bad.yml");
+        std::fs::write(
+            &bad_rules_path,
+            "- {effect: Allow, key_spec_pattern: 'x', actions: [Fly]}\n",
+        )
+        .unwrap();
+        assert!(resolve_policy_rules(
+            None,
+            Some(bad_rules_path),
+            EffectArg::Allow,
+            None,
+            vec![],
+            vec![],
+        )
+        .unwrap_err()
+        .contains("invalid YAML"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn policy_plan_yaml_scalar_coercion_is_pinned() {
+        // serde_yaml coerces any scalar into a string field as its
+        // text form, where the JSON parser rejects non-string
+        // scalars. The coerced string is exactly what the plan
+        // hash binds and what gets applied, so this wider input is
+        // safe — and pinned so a parser bump cannot change it
+        // silently.
+        let coerced =
+            parse_policy_plan_yaml_str("policies:\n  - {name: 123, rules: []}\n").unwrap();
+        assert_eq!(coerced[0].name, "123");
+        assert!(parse_policy_plan_str(
+            r#"{ "policies": [{ "name": 123, "rules": [] }] }"#
+        )
+        .is_err());
     }
 
     #[test]
