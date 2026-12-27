@@ -152,22 +152,22 @@ jobs:
             assets/*.tar.gz
             assets/*.tgz
             assets/SHA256SUMS
-      - uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         continue-on-error: true # requires GitHub plan with artifact attestations
         with:
           subject-path: assets/tirocrypt-linux-amd64.tar.gz
           sbom-path: assets/tirocrypt-linux-amd64.spdx.json
-      - uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         continue-on-error: true # requires GitHub plan with artifact attestations
         with:
           subject-path: assets/tirocrypt-linux-arm64.tar.gz
           sbom-path: assets/tirocrypt-linux-arm64.spdx.json
-      - uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         continue-on-error: true # requires GitHub plan with artifact attestations
         with:
           subject-path: assets/tirocrypt-pkcs11-linux-amd64.tar.gz
           sbom-path: assets/tirocrypt-pkcs11-linux-amd64.spdx.json
-      - uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         continue-on-error: true # requires GitHub plan with artifact attestations
         with:
           subject-path: assets/tirocrypt-pkcs11-linux-arm64.tar.gz
