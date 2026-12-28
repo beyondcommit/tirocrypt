@@ -14,6 +14,8 @@ wrapped keys they cannot use. Unlocking the vault takes several operators
 acting together, and every operation is recorded in a signed audit log you can
 verify offline.
 
+**Documentation: https://beyondcommit.github.io/tirocrypt/**
+
 ## Why TiroCrypt?
 
 - **Your keys, your cloud.** No vendor ecosystem, no hosted control plane, no
@@ -73,7 +75,9 @@ plaintext on loopback, and discards all data on exit. Use sample data only.
 
 ## Documentation
 
-- [Website](website/) · deployed to GitHub Pages by
+**Documentation website: https://beyondcommit.github.io/tirocrypt/**
+
+- [Website source](website/) · deployed to GitHub Pages by
   `.github/workflows/pages.yml`
 - [Server and CLI guide](docs/guide.md) · [Admin Portal](docs/guide.md#admin-portal)
 - [Getting started](website/getting-started.html) ·
