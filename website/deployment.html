@@ -73,7 +73,7 @@
               <tr><td><code>ghcr.io/beyondcommit/tirocrypt-pkcs11</code></td><td><code>sha256:610dabf0aad0b475b753eec83c571088e70ab13fb071514fe75f8101f4fb7c3b</code></td></tr>
             </tbody>
           </table>
-          <p>For the v0.1.0 images, verify with cosign as shown below. GitHub artifact attestations start persisting once the repository is public; from the first post-launch release, <code>gh attestation verify</code> applies as well.</p>
+          <p>For the v0.1.0 images, verify with cosign as shown below. The repository is now public, so GitHub artifact attestations persist from the next release onward and <code>gh attestation verify</code> applies there; the v0.1.0 images predate that, so cosign remains their check.</p>
         </details>
         <p>Pull by version, verify the signature, then record the digest and deploy only by that digest, so what you run can never silently change:</p>
         <pre><code>TAG=v0.1.0

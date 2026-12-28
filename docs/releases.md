@@ -25,10 +25,10 @@ Two operational notes from that run:
   artifact attestations are not available for a private repository on
   this plan. The steps are `continue-on-error`, so the release is intact:
   cosign signatures and BuildKit SBOM/provenance attached to the images
-  are present. The repository is going public before launch, so from the
-  first post-launch release attestations should persist and
-  `gh attestation verify` applies; for the v0.1.0 images, treat cosign
-  verification as the signature check.
+  are present. The repository is now public, so attestations persist
+  from the next release onward and `gh attestation verify` applies
+  there; for the v0.1.0 images, treat cosign verification as the
+  signature check.
 - **Image builds are slow under QEMU.** The main image took about 1h45m
   because the `linux/arm64` build is emulated. Before the next image
   release, split the matrix to build arm64 on a native `ubuntu-24.04-arm`

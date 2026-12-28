@@ -73,8 +73,8 @@ plaintext on loopback, and discards all data on exit. Use sample data only.
 
 ## Documentation
 
-- [Website](website/) · hosted on GitHub Pages once enabled
-  (`website/`, deployed by `.github/workflows/pages.yml`)
+- [Website](website/) · deployed to GitHub Pages by
+  `.github/workflows/pages.yml`
 - [Server and CLI guide](docs/guide.md) · [Admin Portal](docs/guide.md#admin-portal)
 - [Getting started](website/getting-started.html) ·
   [Production deployment](website/deployment.html) ·
