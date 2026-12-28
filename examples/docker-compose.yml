@@ -1,0 +1,62 @@
+# TiroCrypt local evaluation stack, using only the published GHCR images.
+#
+#   docker compose -f examples/docker-compose.yml up
+#
+# Portal:  http://localhost:8080
+# REST:    http://localhost:8200
+# gRPC:    localhost:8201
+#
+# WARNING: --insecure-allow-plaintext and PORTAL_ENABLE_PLAYGROUND are for
+# local evaluation only. Production uses TLS; see website/deployment.html
+# or docs/guide.md. Use sample data only in this stack.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: tirocrypt
+      POSTGRES_USER: tirocrypt
+      POSTGRES_PASSWORD: tirocrypt-dev-password
+    volumes:
+      - tirocrypt-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tirocrypt -d tirocrypt"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  tirocrypt:
+    image: ghcr.io/beyondcommit/tirocrypt:v0.1.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["--insecure-allow-plaintext"]
+    environment:
+      TIROCRYPT_NODE_ID: "node-1"
+      TIROCRYPT_REST_LISTEN_ADDR: "0.0.0.0:8200"
+      TIROCRYPT_GRPC_LISTEN_ADDR: "0.0.0.0:8201"
+      TIROCRYPT_STORAGE_BACKEND: "postgres"
+      TIROCRYPT_DATABASE_URL: "postgres://tirocrypt:tirocrypt-dev-password@postgres:5432/tirocrypt"
+      TIROCRYPT_AUDIT_JSON_FILE_PATH: "/var/log/tirocrypt/audit.jsonl"
+      TIROCRYPT_AUDIT_POSTGRES_ENABLED: "true"
+      TIROCRYPT_METRICS_ENABLED: "true"
+    ports:
+      - "8200:8200"
+      - "8201:8201"
+    volumes:
+      - tirocrypt-data:/var/lib/tirocrypt
+      - tirocrypt-logs:/var/log/tirocrypt
+
+  portal:
+    image: ghcr.io/beyondcommit/tirocrypt-portal:v0.1.0
+    depends_on:
+      - tirocrypt
+    environment:
+      PORTAL_ENABLE_PLAYGROUND: "true"
+      VAULT_UPSTREAM_URL: "http://tirocrypt:8200"
+    ports:
+      - "8080:8080"
+
+volumes:
+  tirocrypt-pgdata:
+  tirocrypt-data:
+  tirocrypt-logs:

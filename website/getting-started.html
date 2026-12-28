@@ -18,7 +18,7 @@
       <a href="deployment.html">Deployment</a>
       <a href="developers.html">Developers</a>
       <a href="security.html">Security</a>
-      <a href="readiness.html">Launch readiness</a>
+      <a href="developers.html#sdks">SDKs</a>
       <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
     </nav>
   </div>
@@ -27,7 +27,7 @@
 <main>
   <div class="wrap">
     <h1>Getting started</h1>
-    <p class="lede">Everything runs in Docker. In about five minutes you'll have the encryption service and its management console running on your own machine.</p>
+    <p class="lede">Everything runs in Docker. This page takes you from zero to your first encrypted value. Running the containers takes about five minutes; the full walkthrough, including the unlock ceremony, takes about twenty.</p>
 
     <div class="doc-layout" style="margin-top:32px">
       <aside class="toc">
@@ -41,13 +41,20 @@
       <div>
 
         <h2 id="run" style="margin-top:0">1. Start the stack</h2>
-        <p>You need Docker (with the Compose plugin). Nothing else, no Rust, Node, or database to install.</p>
-        <pre><code>git clone https://github.com/beyondcommit/tirocrypt.git
-cd tirocrypt
-docker compose up --build</code></pre>
-        <p>That starts three containers: PostgreSQL, the TiroCrypt service, and the management console. When the logs settle, check the service is healthy:</p>
+        <p>You need Docker. Nothing to build and nothing else to install: every piece below is a published image on GitHub's container registry (GHCR). Prefer Compose? The repo ships a ready-made local stack at <a href="https://github.com/beyondcommit/tirocrypt/blob/main/examples/docker-compose.yml"><code>examples/docker-compose.yml</code></a> (PostgreSQL, the vault, and the Portal) that runs with one command: <code>docker compose -f examples/docker-compose.yml up</code>.</p>
+        <pre><code>docker pull ghcr.io/beyondcommit/tirocrypt:v0.1.0
+docker pull ghcr.io/beyondcommit/tirocrypt-portal:v0.1.0
+
+docker run -d --name tirocrypt -p 8200:8200 -p 8201:8201 \
+  ghcr.io/beyondcommit/tirocrypt:v0.1.0 --insecure-allow-plaintext
+docker run -d --name tirocrypt-portal -p 8080:8080 \
+  -e PORTAL_ENABLE_PLAYGROUND=true \
+  -e VAULT_UPSTREAM_URL="http://host.docker.internal:8200" \
+  --add-host host.docker.internal:host-gateway \
+  ghcr.io/beyondcommit/tirocrypt-portal:v0.1.0</code></pre>
+        <p>That runs the two published images: the TiroCrypt service and its management console. When the containers settle, check the service is healthy:</p>
         <pre><code>curl -fsS http://127.0.0.1:8200/v1/sys/health/live
-docker compose ps</code></pre>
+docker ps</code></pre>
         <table>
           <thead><tr><th>What</th><th>Where</th></tr></thead>
           <tbody>
@@ -70,16 +77,15 @@ docker compose ps</code></pre>
         <p>The console keeps your credentials in memory only, nothing is written to browser storage or cookies.</p>
 
         <h2 id="cli">3. Protect data from the CLI container</h2>
-        <p>The command-line tool ships inside the service image, so you run it with <code>docker compose exec</code>: nothing to install. Pass it the service address and the admin token from your console sign-in:</p>
+        <p>The command-line tool ships inside the service image, so you run it with <code>docker exec</code> against the running service container: nothing to install. Pass it the service address and the admin token from your console sign-in:</p>
         <pre><code>export TOKEN="&lt;admin token from the console&gt;"
-alias tc='docker compose exec -e TIROCRYPT_ADDR=http://127.0.0.1:8200 \
+alias tc='docker exec -e TIROCRYPT_ADDR=http://127.0.0.1:8200 \
   -e TIROCRYPT_TOKEN=$TOKEN tirocrypt tirocrypt-cli'
 
 tc status
 tc key create card-vault --algorithm hkdf-aes256-gcm
-printf 'hello tirocrypt' | docker compose exec -T \
-  -e TIROCRYPT_ADDR=http://127.0.0.1:8200 -e TIROCRYPT_TOKEN=$TOKEN \
-  tirocrypt tirocrypt-cli encrypt card-vault --stdin
+printf 'hello tirocrypt' | docker exec -i -e TIROCRYPT_ADDR=http://127.0.0.1:8200 \
+  -e TIROCRYPT_TOKEN=$TOKEN tirocrypt tirocrypt-cli encrypt card-vault --stdin
 # → tc:v1:...   (copy the ciphertext)
 
 tc decrypt card-vault "tc:v1:..."
@@ -92,6 +98,29 @@ tc decrypt card-vault "tc:v1:..."
   -H 'Content-Type: application/json' \
   -d '{"plaintext":"aGVsbG8gdGlyb2NyeXB0","aad":"dGVuYW50MDE="}'</code></pre>
         <p>Send the returned ciphertext, the same AAD, and the returned key version to the matching <code>decrypt</code> call to recover the plaintext. AAD is authenticated but never stored, losing it means the data can't be decrypted, by design. Ready-made clients for Python, TypeScript, Go, and Rust are covered on the <a href="developers.html">Developers page</a>.</p>
+
+        <h3>Same API, format-preserving encryption (FPE/FF1, experimental)</h3>
+        <p>Create a key with the FF1 algorithm and a format, then use the same encrypt and decrypt endpoints. The output keeps the input's shape: an SSN stays an SSN.</p>
+        <pre><code># 1. Create an FF1 key for SSN-shaped values (formats: pan, decimal, iban, custom:...)
+curl -fsS http://127.0.0.1:8200/v1/namespaces/default/keys \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo-ssn","algorithm":"FpeFf1","ff1_format":"ssn"}'
+
+# 2. Encrypt: plaintext and AAD are base64 ("123-45-6789", "tenant01")
+curl -fsS http://127.0.0.1:8200/v1/namespaces/default/keys/demo-ssn/encrypt \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"plaintext":"MTIzLTQ1LTY3ODk=","aad":"dGVuYW50MDE="}'
+# → {"ciphertext":"987-65-4320","key_version":1,...}  save ciphertext, key_version, and the AAD
+
+# 3. Decrypt with the same AAD and that key_version
+curl -fsS http://127.0.0.1:8200/v1/namespaces/default/keys/demo-ssn/decrypt \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"ciphertext":"987-65-4320","aad":"dGVuYW50MDE=","key_version":1}'
+# → {"plaintext":"MTIzLTQ1LTY3ODk=",...}  (base64 of 123-45-6789)</code></pre>
+        <p>Unlike the AEAD example above, the FF1 token has no envelope, so your application must store the AAD and <code>key_version</code> next to it. FF1 is experimental and unauthenticated; evaluate with synthetic data only. Per-language versions of this example are on the <a href="developers.html#fpe">Developers page</a> and in each SDK guide (<a href="sdk-python.html#ff1">Python</a>, <a href="sdk-typescript.html#ff1">TypeScript</a>, <a href="sdk-go.html#ff1">Go</a>, <a href="sdk-rust.html#ff1">Rust</a>).</p>
 
         <h2 id="next">Next steps</h2>
         <ul class="tight">

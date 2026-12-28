@@ -18,7 +18,7 @@
       <a href="deployment.html">Deployment</a>
       <a href="developers.html">Developers</a>
       <a href="security.html">Security</a>
-      <a href="readiness.html">Launch readiness</a>
+      <a href="developers.html#sdks">SDKs</a>
       <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
     </nav>
   </div>
@@ -26,119 +26,182 @@
 
 <section class="hero">
   <div class="wrap">
+    <div class="hero-grid">
+    <div>
     <h1>Encryption on your cloud, under your control. No ecosystem attached.</h1>
-    <p class="lede">TiroCrypt is a data encryption service you host on the infrastructure you already chose, AWS, Azure, Google Cloud, your own data centre, or fully offline. It protects payment details, personal records, health data, and secrets at rest, so a stolen database or leaked backup reveals nothing readable. There's no vendor cloud to join, no proprietary ecosystem to adopt, and no per-call bill: your applications ask TiroCrypt to encrypt and decrypt for them, and they never see a key.</p>
+    <p class="lede">TiroCrypt encrypts your application data with keys that never leave your infrastructure, on AWS, Azure, Google Cloud, or your own servers. Your apps call an API; they never handle a key.</p>
     <div class="hero-actions">
       <a class="btn primary" href="getting-started.html">Try it with Docker</a>
       <a class="btn ghost" href="deployment.html">Plan a production deployment</a>
     </div>
-    <p class="hero-meta">Runs as two Docker containers · Your data stays in your infrastructure · No per-call fees, no phone-home</p>
+    <p class="hero-meta">Two Docker containers · No per-call fees · No phone-home<br>
+    Current release <code>v0.1.0</code> · <a href="https://github.com/beyondcommit/tirocrypt/pkgs/container/tirocrypt">signed images on GHCR</a></p>
+    </div>
+    <div class="term" aria-label="Terminal example">
+<span class="dim">$</span> docker pull ghcr.io/beyondcommit/tirocrypt:v0.1.0<br>
+<span class="dim">$</span> curl -s $VAULT/v1/namespaces/default/keys/card-vault/encrypt \<br>
+&nbsp;&nbsp;-H "Authorization: Bearer $TOKEN" \<br>
+&nbsp;&nbsp;-d '{"plaintext":"NDExMTE...","aad":"dGVuYW50MDE="}'<br>
+<span class="ok">→ {"ciphertext":"tc:v1:9f2...","key_version":3}</span><br>
+<br>
+<span class="dim"># your database stores tc:v1:... , never the card number</span><br>
+<span class="dim"># your repo, logs, and backups never contain a key</span>
+    </div>
+  </div>
   </div>
 </section>
 
 <main>
   <div class="wrap">
 
-    <blockquote class="quote">
-      <p>“In a world of AI-native applications, where models, agents, and tools touch more data than any interface before them, protecting that data matters more than ever.”</p>
-      <cite>The case for TiroCrypt</cite>
-    </blockquote>
-
-    <h2>Built for AI-native applications</h2>
-    <p>AI changes the data problem in three ways. Your applications now copy sensitive records into prompts, embeddings, agent tool calls, and training data, places your database encryption never reaches. Non-human identities (models, agents, pipelines) request access at machine speed, so a leaked or over-privileged key is abused faster than a person can react. And when an agent acts on data, “who accessed this, and why” becomes a question you must be able to answer, not estimate.</p>
-    <p>TiroCrypt's SDKs meet that directly: they inspect prompt text and structured data before it reaches a model, apply your policy per data type, leave, redact, mask, or pseudonymize, and protect tool-call inputs and outputs, all without logging payload values. Pseudonyms are scoped per conversation, so an agent can work with realistic data while re-identification stays a separate, controlled step held by your service, never by the model. Underneath, the same rules as everywhere else apply: least-privilege tokens per workload, keys that never leave the vault, and every access in the signed audit log. AI features move fast; the controls shouldn't have to catch up.</p>
-
-    <h2>Why businesses need this</h2>
-    <p>Sensitive data spreads quietly: a customer table here, an export there, backups nobody remembers. When, not if, one of those copies leaks, encryption is the difference between an incident you investigate and a breach you have to announce. Regulations such as GDPR, PCI DSS, and HIPAA all expect exactly this kind of protection, and they expect you to prove who accessed what, and when.</p>
-    <p>The hard part was never the maths. It's everything around it: keeping keys away from the data they protect, deciding who may decrypt what, rotating keys without downtime, recovering safely when hardware fails, and producing evidence an auditor will accept. That's the job TiroCrypt does for you, as one focused service, inside infrastructure you already control.</p>
-
-    <h2>Why you can trust it</h2>
-    <table>
-      <thead><tr><th>Your concern</th><th>How TiroCrypt answers it</th></tr></thead>
-      <tbody>
-        <tr><td>“Who holds our keys?”</td><td>You do. TiroCrypt runs in your data centre, cloud account, or even fully offline. Keys are created inside the service and are never sent to us or anyone else, there is no vendor cloud to breach.</td></tr>
-        <tr><td>“What if the database is stolen?”</td><td>Attackers get ciphertext and wrapped keys they can't unwrap. The master key lives only in the service's memory, and only after your operators unlock it, it is never written to disk or into a backup.</td></tr>
-        <tr><td>“Can one rogue operator unlock everything?”</td><td>No. Unlocking the vault requires several trusted people acting together (for example, any 3 of 5 key holders). No single person, token, or server can do it alone.</td></tr>
-        <tr><td>“How do we prove what happened?”</td><td>Every encryption, decryption, and administrative action is written to a tamper-evident, digitally signed audit log. You, or your auditor, can verify it offline, and any tampering or deletion is detectable.</td></tr>
-        <tr><td>“Can we control who decrypts what?”</td><td>Yes. Access is granted per team, per application, per dataset, and can be revoked instantly. A payments service can be allowed to decrypt card data while an analytics job is allowed to encrypt only, or nothing at all.</td></tr>
-        <tr><td>“What if we ever want to leave?”</td><td>Your data is protected with standard, published algorithms (AES-256), the project is open source under Apache-2.0, and a documented exit procedure lets you migrate to another provider without us.</td></tr>
-      </tbody>
-    </table>
-
-    <h2>Your cloud. Your rules. No lock-in.</h2>
-    <p>Every cloud provider would prefer your encryption inside its own ecosystem, its KMS, its identity system, its APIs, its per-call pricing, its regions. That's convenient until you need a second cloud, a regulator asks you to move, prices change, or the workload simply can't leave the building. TiroCrypt is deliberately built from portable parts, so the choice of cloud stays yours:</p>
-    <table>
-      <thead><tr><th>Where you run</th><th>What TiroCrypt needs from it</th></tr></thead>
-      <tbody>
-        <tr><td>AWS</td><td>Containers on ECS/EKS or a plain EC2 host, RDS for PostgreSQL if you want highly available replicas, your ACM or internal CA certificates</td></tr>
-        <tr><td>Azure</td><td>Containers on AKS/Container Apps or a VM, Azure Database for PostgreSQL, your Key Vault or internal CA certificates</td></tr>
-        <tr><td>Google Cloud</td><td>Containers on GKE/Cloud Run or a VM, Cloud SQL for PostgreSQL, your CA certificates</td></tr>
-        <tr><td>Your data centre / air-gapped</td><td>Any Linux host with Docker, or Kubernetes, and optionally an HSM you already own. No outbound connection of any kind is required</td></tr>
-      </tbody>
-    </table>
-    <ul class="tight">
-      <li><strong>Nothing proprietary underneath:</strong> standard PostgreSQL or a single SQLite file for storage, standard TLS 1.3, standard OCI container images, a Helm chart and Terraform provider if you want them. Move clouds by moving containers and a database, not by re-encrypting your estate.</li>
-      <li><strong>No phone-home, no licence server, no usage metering.</strong> The service makes no outbound calls in a standard deployment, which is why it works in air-gapped and regulated environments where SaaS key services can't go.</li>
-      <li><strong>Your existing investments still count:</strong> if you already own an HSM or a cloud KMS, TiroCrypt can use it as an additional lock for its master key, without handing that provider your data-plane keys or your audit trail.</li>
-      <li><strong>A written exit, in advance:</strong> the algorithms are published standards (AES-256), the project is Apache-2.0 open source, and a documented migration procedure lets you move protection to another system. A vendor confident in its product doesn't need to trap you.</li>
-    </ul>
-
-    <h2>What it protects, in plain terms</h2>
-    <ul class="tight">
-      <li><strong>Customer and patient records</strong>: encrypt fields before they reach your database, and decrypt only where there's a genuine need.</li>
-      <li><strong>Payment and identity data</strong>: protect card numbers, account identifiers, and government IDs, including format-preserving protection that keeps a card number looking like a card number for legacy systems <em>(experimental, see the note below)</em>.</li>
-      <li><strong>Application secrets and data keys</strong>: let TiroCrypt issue and wrap the keys your own encryption uses, instead of scattering them across config files.</li>
-      <li><strong>Kubernetes data</strong>: encrypt what your clusters store, with keys held outside the cluster itself.</li>
-      <li><strong>Backups and exports</strong>: data encrypted before backup stays protected wherever the backup travels.</li>
-    </ul>
-    <p><span class="tag">experimental</span> Format-preserving protection ships behind an explicit experimental label. It is awaiting independent cryptographic review and is not presented as production-ready. Everything else on this page is the supported core.</p>
-
-    <h2>How it fits into your world</h2>
-    <div class="flow">your applications ──▶ TiroCrypt ──▶ your database stores only encrypted data
-                          │
-                          ├─▶ your operators unlock it together (3-of-5)
-                          ├─▶ your auditors verify the signed audit log
-                          └─▶ optional: a hardware security module (HSM)
-                              or an existing KMS adds a second lock</div>
-    <p>You run two containers, the TiroCrypt service and its management console, next to a database you already operate (or the single-file mode for smaller setups). Your teams use the console or the API to manage access; your compliance team gets audit evidence on demand; your infrastructure team gets health checks, metrics, and backup procedures that are written down, not improvised. If a TiroCrypt server dies, its replacement starts from the same database, your operators unlock it, and service resumes, no key is ever re-created or lost in the process.</p>
-
-    <h2>How it compares</h2>
-    <table>
-      <thead><tr><th></th><th>TiroCrypt</th><th>Cloud-provider KMS</th><th>General secret store</th></tr></thead>
-      <tbody>
-        <tr><td>Choice of cloud</td><td>Any, AWS, Azure, GCP, on-prem, offline</td><td>That provider only</td><td>Any</td></tr>
-        <tr><td>Tied to a vendor ecosystem / IAM</td><td>No, standard Postgres, TLS, OCI images</td><td>Yes, by design</td><td>No</td></tr>
-        <tr><td>Encryption is the core job</td><td>Yes</td><td>Yes</td><td>One engine among many</td></tr>
-        <tr><td>Quorum (multi-person) unlock</td><td>Built in, always retained</td><td>Provider-managed</td><td>Available</td></tr>
-        <tr><td>Offline-verifiable signed audit</td><td>Yes, CLI and in-browser</td><td>Provider logs</td><td>Partial</td></tr>
-        <tr><td>Per-call pricing</td><td>None, your infrastructure</td><td>Yes</td><td>None</td></tr>
-        <tr><td>Exit to another system, documented in advance</td><td>Yes</td><td>Provider-dependent</td><td>Partial</td></tr>
-        <tr><td>Maturity</td><td>v0.1.0, early</td><td>Very mature</td><td>Very mature</td></tr>
-      </tbody>
-    </table>
-
-    <h2>An honest word about maturity</h2>
-    <p>TiroCrypt is at version 0.1.0. It's open source, actively tested, and releases are digitally signed so you can verify exactly what you're running. It has not yet had an independent security assessment, and it doesn't claim FIPS or any other compliance certification, using it supports your compliance work, it doesn't replace it. We publish exactly where things stand on the <a href="readiness.html">launch readiness page</a>, because a service asking for your trust should start by being straight with you.</p>
-
-    <h2>Start in minutes, grow when you're ready</h2>
-    <div class="split">
-      <div>
-        <h3>See it working</h3>
-        <p>One Docker command brings up the service and its console on your machine, with sample data, so your team can click through it today.</p>
-        <pre><code>git clone https://github.com/beyondcommit/tirocrypt.git
-cd tirocrypt
-docker compose up --build
-# Console: http://localhost:8080</code></pre>
-        <p><a href="getting-started.html">Step-by-step quickstart →</a></p>
+    <section class="landing-section">
+      <h2>What it does</h2>
+      <div class="diagram" role="img" aria-label="Your application sends plaintext to TiroCrypt, TiroCrypt encrypts it with keys it holds, and your database stores only ciphertext.">
+        <div class="diagram-flow">
+          <div class="dbox">
+            <strong>1. Your application</strong>
+            <p>Sends data to protect over one API call. It never creates, stores, or sees a key.</p>
+          </div>
+          <div class="darrow" aria-hidden="true">→</div>
+          <div class="dbox core">
+            <strong>2. TiroCrypt</strong>
+            <p>Checks access, encrypts with keys held only here, and signs a record of every operation.</p>
+          </div>
+          <div class="darrow" aria-hidden="true">→</div>
+          <div class="dbox">
+            <strong>3. Your database</strong>
+            <p>Stores only ciphertext. Stolen or leaked, it reveals nothing readable.</p>
+          </div>
+        </div>
+        <p class="diagram-caption">Unlocking takes several operators together (3 of 5). Every action lands in a tamper-evident audit log your auditors verify offline.</p>
       </div>
-      <div>
-        <h3>Run it in production</h3>
-        <p>Signed container images, TLS everywhere, your choice of single-server or highly available deployment, and written backup, recovery, and upgrade procedures.</p>
-        <p><a href="deployment.html">Production hosting guide →</a><br>
-        <a href="security.html">Security and trust model →</a><br>
-        <a href="developers.html">For your engineering team →</a></p>
+    </section>
+
+    <section class="landing-section">
+      <h2>Why teams choose it</h2>
+      <div class="vs">
+        <div class="vs-col yours">
+          <h3>With TiroCrypt</h3>
+          <ul>
+            <li>Any cloud, or none. The provider is interchangeable plumbing.</li>
+            <li>Keys created and unlocked inside your infrastructure, by your people together.</li>
+            <li>Flat cost: two containers and a database, at any volume.</li>
+            <li>Signed audit evidence you verify yourself, offline.</li>
+          </ul>
+        </div>
+        <div class="vs-col">
+          <h3>With a cloud provider's KMS</h3>
+          <ul>
+            <li>One provider's ecosystem, identity, and regions.</li>
+            <li>Keys managed inside their control plane.</li>
+            <li>Metered per request, in every environment, forever.</li>
+            <li>Logs on their terms, in their console.</li>
+          </ul>
+        </div>
       </div>
-    </div>
+      <p>Committed to one cloud and want zero operations? A managed KMS is the right call. Need portability, predictable cost, offline operation, or your own keys? That is what TiroCrypt is for.</p>
+    </section>
+
+    <section class="landing-section">
+      <h2>Features, shown not described</h2>
+      <div class="showcase">
+        <div class="show-row">
+          <div>
+            <h3>Quorum unlock</h3>
+            <p>Any 3 of 5 key holders open the vault. One lost or rogue share opens nothing, and replacing the set never touches your data.</p>
+          </div>
+          <div class="show-visual">shares: &nbsp;<span class="hl">■ ■ ■</span> □ □ &nbsp; → 3 of 5 present<br><span class="hl">vault: UNSEALED</span></div>
+        </div>
+        <div class="show-row">
+          <div>
+            <h3>Signed audit, verifiable offline</h3>
+            <p>Every encrypt, decrypt, and admin action is hash-chained and signed. Tampering breaks the chain, visibly.</p>
+          </div>
+          <div class="show-visual">event 1041 · key.rotate · sig <span class="hl">✓</span><br>event 1042 · decrypt · sig <span class="hl">✓</span><br><span class="hl">chain verified offline</span></div>
+        </div>
+        <div class="show-row">
+          <div>
+            <h3>Format-preserving tokens</h3>
+            <p>FF1 keeps legacy formats valid, card numbers stay Luhn-valid, SSNs stay SSN-shaped. <em>Experimental.</em></p>
+          </div>
+          <div class="show-visual">4111 1111 1111 1111 → <span class="hl">4485 8152 0371 9024</span><br>123-45-6789 → <span class="hl">987-65-4320</span></div>
+        </div>
+        <div class="show-row">
+          <div>
+            <h3>One API, your stack</h3>
+            <p>REST and gRPC, thin SDKs, and infrastructure integrations. Ciphertexts are byte-compatible across languages.</p>
+            <div class="chips"><span class="tag">REST</span><span class="tag">gRPC</span><span class="tag">CLI</span><span class="tag">Terraform</span><span class="tag">Kubernetes KMS</span></div>
+            <p style="margin-top:10px;font-size:.92rem;color:var(--ink-2)">Python, TypeScript, Go, and Rust clients live in the repo today; registry packages are on the roadmap.</p>
+          </div>
+          <div class="show-visual">POST /keys/{key}/encrypt · /decrypt<br>POST /keys/{key}/datakey · /batch-*<br><span class="hl">tc:v1:</span> envelope, versioned keys</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="landing-section">
+      <h2>Built for AI-native applications</h2>
+      <p>Models, agents, and tools now touch data directly, often inside a prompt. The SDKs inspect that text before it reaches a model and redact, mask, or pseudonymize what your policy says to, without logging payload values:</p>
+      <pre><code>from tirocrypt import protect_text
+
+result = protect_text("Charge card 4111 1111 1111 1111 for order 1042")
+result.text  # card value redacted per the default policy; order number untouched
+result.findings  # what was found, by kind, with no payload values logged</code></pre>
+      <p>Agents authenticate with scoped tokens, never a person's credentials, and every access lands in the signed audit log. <a href="sdk-python.html">Python guide</a> · <a href="developers.html#sdks">All SDKs</a></p>
+    </section>
+
+    <section class="landing-section">
+      <h2>The console</h2>
+      <figure style="margin:18px 0">
+        <img src="assets/portal-login.png" alt="TiroCrypt Admin Portal sign-in screen with scoped token and namespace fields" style="width:100%;border:1px solid var(--line);border-radius:8px">
+        <figcaption style="color:var(--muted);font-size:.9rem;margin-top:8px">Operators sign in with a scoped token, kept in memory only. Inside: vault lifecycle, keys, policies, tokens, and offline audit verification.</figcaption>
+      </figure>
+    </section>
+
+    <section class="landing-section">
+      <h2>Costs that stay flat</h2>
+      <p>Managed KMS bills per request: at the AWS KMS US East rate of $0.03 per 10,000 requests (<a href="https://aws.amazon.com/kms/pricing">AWS pricing</a>, December 2026), 100M operations a month is about $300 in request charges, plus key fees, in every environment, forever. TiroCrypt is the same two containers at 1M or 1B operations. The trade is honest: you run them. <a href="deployment.html">What operating it involves</a></p>
+    </section>
+
+    <section class="landing-section">
+      <h2>Is it for you?</h2>
+      <div class="vs">
+        <div class="vs-col yours">
+          <h3>Good fit</h3>
+          <ul>
+            <li>A leaked database or backup would be a breach.</li>
+            <li>You need per-service access, revoked in seconds.</li>
+            <li>Multiple clouds, on-prem, offline, or a regulator asking where keys live.</li>
+            <li>You must prove who decrypted what, including AI agents.</li>
+          </ul>
+        </div>
+        <div class="vs-col">
+          <h3>Not a fit</h3>
+          <ul>
+            <li>Disk-level encryption from your cloud is enough.</li>
+            <li>You need a people's password manager.</li>
+            <li>You need a certified FIPS-validated module today.</li>
+            <li>Zero operations matters more than control.</li>
+          </ul>
+        </div>
+      </div>
+      <p class="note"><strong>v0.1.0, stated plainly:</strong> open source and signed, not yet independently assessed, FF1 experimental, no FIPS or compliance certification claimed. The <a href="readiness.html">readiness page</a> tracks exactly where things stand, and the <a href="security.html">security page</a> covers the trust model.</p>
+    </section>
+
+    <section class="landing-section">
+      <h2>Start in minutes</h2>
+      <pre><code>docker run -d --name tirocrypt -p 8200:8200 -p 8201:8201 \
+  ghcr.io/beyondcommit/tirocrypt:v0.1.0 --insecure-allow-plaintext
+docker run -d --name tirocrypt-portal -p 8080:8080 \
+  -e PORTAL_ENABLE_PLAYGROUND=true \
+  -e VAULT_UPSTREAM_URL="http://host.docker.internal:8200" \
+  --add-host host.docker.internal:host-gateway \
+  ghcr.io/beyondcommit/tirocrypt-portal:v0.1.0
+# Console: http://localhost:8080   (evaluation only; production uses TLS)</code></pre>
+      <div class="hero-actions">
+        <a class="btn primary" href="getting-started.html">Step-by-step quickstart</a>
+        <a class="btn ghost" href="deployment.html">Production hosting guide</a>
+      </div>
+    </section>
 
   </div>
 </main>

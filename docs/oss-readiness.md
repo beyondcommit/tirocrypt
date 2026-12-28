@@ -56,9 +56,9 @@ and the project, to its credit, does not claim those today.
 
 ## Launch checklist (one page)
 
-- [ ] Push `main`; CI, security, and Scorecard green on the pushed commit
+- [x] Push `main` (done, `34bb556` and later); Docker Release `v0.1.0` run green with signed GHCR images
 - [ ] Private vulnerability reporting enabled; tag creation restricted
-- [ ] Rehearse `v0.1.0` release; verify one asset with the commands in `docs/releases.md`
+- [x] Rehearse `v0.1.0` release (Docker Release run 51726325879; digests recorded in `docs/releases.md`)
 - [ ] Enable GitHub Pages (source: GitHub Actions), `.github/workflows/pages.yml` deploys `website/`
 - [ ] Link the site and add status badges in `README.md`
 - [ ] Launch copy keeps FF1 experimental and makes no FIPS/compliance claim

@@ -18,7 +18,7 @@
       <a href="deployment.html">Deployment</a>
       <a href="developers.html" aria-current="page">Developers</a>
       <a href="security.html">Security</a>
-      <a href="readiness.html">Launch readiness</a>
+      <a href="developers.html#sdks">SDKs</a>
       <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
     </nav>
   </div>
@@ -34,7 +34,13 @@
         <strong>On this page</strong>
         <a href="#api">REST &amp; gRPC API</a>
         <a href="#cli">CLI command map</a>
-        <a href="#sdks">SDKs</a>
+        <a href="#sdks">SDKs overview</a>
+        <strong style="margin-top:18px">SDK guides</strong>
+        <a href="sdk-python.html">Python SDK</a>
+        <a href="sdk-typescript.html">TypeScript SDK</a>
+        <a href="sdk-go.html">Go SDK</a>
+        <a href="sdk-rust.html">Rust SDK</a>
+        <a href="#fpe">Format-preserving encryption</a>
         <a href="#terraform">Terraform</a>
         <a href="#kubernetes-kms">Kubernetes KMS</a>
         <a href="#transit">Transit compatibility</a>
@@ -57,6 +63,17 @@ curl -fsS "$TIROCRYPT_ADDR/v1/namespaces/default/keys/card-vault/datakey" \
   -H "Authorization: Bearer $TIROCRYPT_TOKEN" \
   -H 'Content-Type: application/json' -d '{}'</code></pre>
 
+        <h2 id="limits">Limits and performance envelope</h2>
+        <table>
+          <thead><tr><th>Limit</th><th>Value</th><th>Guidance</th></tr></thead>
+          <tbody>
+            <tr><td>Max payload per operation</td><td>1 MiB (10 MiB request body)</td><td>Encrypt fields and records, not files. For large objects, encrypt locally with a data key and store the wrapped key.</td></tr>
+            <tr><td>Batch operations</td><td>Up to 256 items per call</td><td>Use batch encrypt/decrypt for backfills instead of one call per row.</td></tr>
+            <tr><td>Remote vs local mode</td><td>SDK data-key cache 300s, server key cache 30s</td><td>Remote calls are simplest and always policy-checked. Local envelope mode trades a cached data key for throughput; choose per workload.</td></tr>
+            <tr><td>After any restart</td><td>Vault starts sealed</td><td>Budget the unlock step (quorum or auto-unseal) into restart and deployment runbooks.</td></tr>
+          </tbody>
+        </table>
+
         <h2 id="cli">CLI command map</h2>
         <p><code>tirocrypt-cli</code> talks REST and covers operations the data-plane APIs deliberately don't. Point it with <code>--addr</code>/<code>TIROCRYPT_ADDR</code> and <code>--token</code>/<code>TIROCRYPT_TOKEN</code>, with optional CA and client-certificate flags.</p>
         <table>
@@ -74,17 +91,70 @@ PUBKEY_B64=$(tirocrypt-cli audit-pubkey | jq -r .public_key)
 tirocrypt-cli audit verify --pubkey "$PUBKEY_B64" /tmp/tirocrypt-audit.jsonl</code></pre>
 
         <h2 id="sdks">SDKs</h2>
-        <table>
-          <thead><tr><th>SDK</th><th>Location</th><th>Notes</th></tr></thead>
-          <tbody>
-            <tr><td>Rust</td><td><code>crates/vault-sdk</code></td><td>Workspace crate; remote crypto plus local envelope helpers</td></tr>
-            <tr><td>Python</td><td><code>sdks/python</code> (<code>tirocrypt</code>, ≥3.10)</td><td>Remote crypto plus local envelope encryption with DEK caching; depends on <code>cryptography</code></td></tr>
-            <tr><td>TypeScript</td><td><code>sdks/typescript</code> (<code>@tirocrypt/sdk</code>)</td><td>ES module, tested with <code>node --test</code></td></tr>
-            <tr><td>Go</td><td><code>sdks/go</code></td><td>Standard-library-style client with tests</td></tr>
-          </tbody>
-        </table>
-        <p>All SDKs run against shared conformance fixtures (<code>sdks/conformance/</code>), so envelope framing and crypto behaviour can't quietly drift between languages. Beyond plain encrypt/decrypt, the SDKs carry the data-side tooling from the roadmap: field inventory and discovery over caller-supplied JSON, policy-driven protection of structured data and prompt text (redact / mask / pseudonymize), protected tool-call inputs and outputs for AI workloads, posture and remediation reporting, and data lineage, all metadata-only, never logging payload values. A standalone prompt gateway is roadmap work and does not ship yet; today the protection runs in your application via the SDK.</p>
-        <div class="note"><p><strong>Distribution status:</strong> SDKs currently ship as source in this repository; they are not yet published to PyPI, npm, or pkg.go.dev. Vendor or build them from the repo until publishing lands.</p></div>
+        <div class="note"><p><strong>Distribution status:</strong> the supported distribution today is the published Docker images on GHCR. Registry packages (PyPI, npm, crates.io) do not exist yet; until they do, Python installs with <code>pip install git+...</code>, Go with <code>go get</code> from the repo tag, and Rust with a Cargo Git dependency, no clone needed. TypeScript still needs a checkout (see its guide). Or call the REST/gRPC API directly, or run the CLI from the published image (<code>docker exec</code> against the service container, or <code>docker run --entrypoint tirocrypt-cli ghcr.io/beyondcommit/tirocrypt:v0.1.0 ...</code>). The per-SDK sections below describe what each client provides once obtained from the repository.</p></div>
+        <p>Four SDKs wrap the same REST API, run against shared conformance fixtures so envelope framing and crypto behaviour can't quietly drift between languages, and share one model: remote encrypt/decrypt through the vault, plus local envelope encryption backed by a TTL-bounded cache of wrapped data keys (default 300 seconds, 128 entries). Beyond crypto, each SDK carries the same data-side tooling: field inventory over caller-supplied JSON, policy-driven protection of structured data and prompt text (redact / mask / pseudonymize), protected tool-call inputs and outputs for AI workloads, posture reporting, and data lineage, all metadata-only, never logging payload values. A standalone prompt gateway is roadmap work and does not ship yet; today that protection runs in your application via the SDK.</p>
+        
+
+        <h3 id="sdk-python">Python SDK</h3>
+        <p><a href="sdk-python.html">Full Python SDK guide: installation, client setup, examples</a></p>
+        <p><strong>Package:</strong> <code>tirocrypt</code> (Python 3.10+, depends on <code>cryptography</code>). <strong>Client:</strong> a dataclass configured with <code>base_url</code>, <code>token</code>, <code>dek_cache_ttl</code> (seconds, default 300), and <code>dek_cache_max_entries</code> (default 128). Plaintext and AAD are <code>bytes</code>; remote decrypt returns <code>bytes</code>. Errors surface as <code>RuntimeError</code> carrying the API status and a truncated body. It is synchronous, built on <code>urllib</code>, so it fits scripts, workers, and frameworks without an async runtime.</p>
+        <pre><code>from tirocrypt import Client
+
+client = Client(base_url="https://vault.internal:8200", token=TOKEN,
+                dek_cache_ttl=300.0, dek_cache_max_entries=128)
+
+# Remote: the vault performs the cryptography
+ciphertext, version = client.encrypt("default", "card-vault", b"hello", b"tenant01")
+plaintext = client.decrypt("default", "card-vault", ciphertext, b"tenant01", version)
+
+# Local envelope: a cached data key encrypts in-process (fewer round trips)
+envelope = client.encrypt_local("default", "card-vault", b"hello", b"tenant01")
+assert client.decrypt_local("default", "card-vault", envelope, b"tenant01") == b"hello"</code></pre>
+
+        <h3 id="sdk-typescript">TypeScript SDK</h3>
+        <p><a href="sdk-typescript.html">Full TypeScript SDK guide: installation, client setup, examples</a></p>
+        <p><strong>Package:</strong> <code>@tirocrypt/sdk</code>, an ES module using the global <code>fetch</code> and Web Crypto, so it runs in Node and modern browsers without native dependencies. <strong>Client:</strong> <code>new Client({ baseUrl, token?, dekCacheTtlMs?, dekCacheMaxEntries? })</code>. Plaintext and AAD are <code>Uint8Array</code>; encrypt resolves to <code>{ ciphertext, keyVersion }</code> and decrypt to <code>Uint8Array</code>. Use <code>TextEncoder</code>/<code>TextDecoder</code> at the edges, as in the FF1 example below.</p>
+        <pre><code>import { Client } from "@tirocrypt/sdk";
+
+const client = new Client({ baseUrl: "https://vault.internal:8200", token: TOKEN });
+const enc = new TextEncoder();
+
+const { ciphertext, keyVersion } = await client.encrypt(
+  "default", "card-vault", enc.encode("hello"), enc.encode("tenant01"));
+const plaintext = await client.decrypt(
+  "default", "card-vault", ciphertext, enc.encode("tenant01"), keyVersion);</code></pre>
+
+        <h3 id="sdk-go">Go SDK</h3>
+        <p><a href="sdk-go.html">Full Go SDK guide: installation, client setup, examples</a></p>
+        <p><strong>Package:</strong> <code>sdks/go</code>, standard-library style with no heavy runtime. <strong>Client:</strong> <code>tirocrypt.New(Config{ BaseURL, Token, DEKCacheTTL, DEKCacheMaxItems, HTTPClient })</code>; pass your own <code>*http.Client</code> to control TLS, timeouts, and transport. Methods return Go errors, so failures compose with your existing error handling. Remote decrypt takes an optional key version as <code>*uint32</code> (pass <code>nil</code> to omit it; FF1 tokens always require the explicit version).</p>
+        <pre><code>client := tirocrypt.New(tirocrypt.Config{
+    BaseURL: "https://vault.internal:8200",
+    Token:   token,
+})
+
+ciphertext, version, err := client.Encrypt("default", "card-vault", []byte("hello"), []byte("tenant01"))
+if err != nil { log.Fatal(err) }
+plaintext, err := client.Decrypt("default", "card-vault", ciphertext, []byte("tenant01"), &amp;version)
+if err != nil { log.Fatal(err) }</code></pre>
+
+        <h3 id="sdk-rust">Rust SDK</h3>
+        <p><a href="sdk-rust.html">Full Rust SDK guide: installation, client setup, examples</a></p>
+        <p><strong>Crate:</strong> <code>vault-sdk</code> in the workspace. <strong>Client:</strong> <code>Client::new(ClientConfig { base_url, token, dek_cache_ttl, dek_cache_max_entries })</code>, where <code>token</code> is an optional zeroizing string so credentials are wiped from memory on drop. All operations are <code>async</code> and return the crate's <code>Result</code> type. This is the SDK to choose for Rust services that want the same crate boundaries as the server itself, including local envelope encryption and expiring tokens.</p>
+        <pre><code>use vault_sdk::{Client, ClientConfig};
+use zeroize::Zeroizing;
+
+let client = Client::new(ClientConfig {
+    base_url: "https://vault.internal:8200".into(),
+    token: Some(Zeroizing::new(token)),
+    ..ClientConfig::default()
+})?;
+
+let (ciphertext, version) = client
+    .encrypt("default", "card-vault", b"hello", b"tenant01")
+    .await?;
+let plaintext = client
+    .decrypt("default", "card-vault", &amp;ciphertext, b"tenant01", Some(version))
+    .await?;</code></pre>
 
         <h2 id="terraform">Terraform</h2>
         <p>The provider in <code>terraform-provider-tirocrypt/</code> manages metadata only, it never sees key material or plaintext.</p>
@@ -102,8 +172,47 @@ tirocrypt-cli audit verify --pubkey "$PUBKEY_B64" /tmp/tirocrypt-audit.jsonl</co
         </table>
         <p>For reviewed policy changes, prefer the CLI's hash-bound <code>policy plan</code>/<code>apply</code> flow; the provider intentionally has no approval workflow of its own.</p>
 
+        <h2 id="fpe">Format-preserving encryption (FF1, experimental)</h2>
+        <p>FF1 encrypts a value into the <em>same format</em>: an SSN stays an SSN, a card number stays card-shaped with a valid check digit. Create a key per format and purpose, then call the normal encrypt/decrypt operations. The AAD acts as the FF1 tweak: it is required (8 to 64 bytes), and you must store it and the returned <code>key_version</code> next to the token, because the FF1 output carries no envelope.</p>
+        <pre><code># Create the key (other formats: pan, decimal, iban, custom:ABC012)
+curl -fsS https://vault.internal:8200/v1/namespaces/default/keys \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"demo-ssn","algorithm":"FpeFf1","ff1_format":"ssn"}'
+
+# Encrypt: plaintext and AAD are base64 ("123-45-6789", "tenant01")
+curl -fsS https://vault.internal:8200/v1/namespaces/default/keys/demo-ssn/encrypt \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"plaintext":"MTIzLTQ1LTY3ODk=","aad":"dGVuYW50MDE="}'
+# → {"ciphertext":"987-65-4320","key_version":1,...}
+
+# Decrypt: same AAD and key_version
+curl -fsS https://vault.internal:8200/v1/namespaces/default/keys/demo-ssn/decrypt \
+  -H "Authorization: Bearer $TIROCRYPT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ciphertext":"987-65-4320","aad":"dGVuYW50MDE=","key_version":1}'</code></pre>
+        <p>The SDKs call the same endpoints. Python:</p>
+        <pre><code>from tirocrypt import Client
+client = Client(base_url="https://vault.internal:8200", token=TOKEN)
+ciphertext, version = client.encrypt("default", "demo-ssn", b"123-45-6789", b"tenant01")
+plaintext = client.decrypt("default", "demo-ssn", ciphertext, b"tenant01", version)</code></pre>
+        <p>TypeScript:</p>
+        <pre><code>import { Client } from "@tirocrypt/sdk";
+const client = new Client({ baseUrl: "https://vault.internal:8200", token: TOKEN });
+const enc = new TextEncoder();
+const { ciphertext, keyVersion } = await client.encrypt(
+  "default", "demo-ssn", enc.encode("123-45-6789"), enc.encode("tenant01"));
+const plaintext = await client.decrypt(
+  "default", "demo-ssn", ciphertext, enc.encode("tenant01"), keyVersion);</code></pre>
+        <p>Go:</p>
+        <pre><code>client := tirocrypt.New(tirocrypt.Config{BaseURL: "https://vault.internal:8200", Token: token})
+ciphertext, version, err := client.Encrypt("default", "demo-ssn", []byte("123-45-6789"), []byte("tenant01"))
+plaintext, err := client.Decrypt("default", "demo-ssn", ciphertext, []byte("tenant01"), &amp;version)</code></pre>
+        <p>Rust:</p>
+        <pre><code>let (ciphertext, version) = client.encrypt("default", "demo-ssn", b"123-45-6789", b"tenant01").await?;
+let plaintext = client.decrypt("default", "demo-ssn", &amp;ciphertext, b"tenant01", Some(version)).await?;</code></pre>
+        <div class="callout"><p><strong>Experimental and unauthenticated.</strong> FF1 has no integrity protection, so a modified token or wrong tweak can yield plausible-looking wrong data; protect tokens with an independent integrity check. The same input under the same key, version, and tweak always produces the same token, so use distinct tweaks per context. Independent review is pending; evaluate with synthetic data only.</p></div>
+
         <h2 id="kubernetes-kms">Kubernetes KMS plugin</h2>
-        <p>The <code>tirocrypt-kms</code> binary serves the Kubernetes KMS v2 API on a private Unix socket and forwards to the vault over TLS with a scoped token, so etcd contents can be encrypted with TiroCrypt-held keys. It protects Kubernetes' seeds, the vault itself still needs its own unseal procedure. <code>scripts/check-kms-etcd.py</code> builds a disposable control plane and verifies what's actually stored in etcd, plus recovery after rotation.</p>
+        <p>The <code>tirocrypt-kms</code> binary serves the Kubernetes KMS v2 API on a private Unix socket and forwards to the vault over TLS with a scoped token, so etcd contents can be encrypted with TiroCrypt-held keys. It protects Kubernetes' seeds, the vault itself still needs its own unseal procedure. It is verified end to end against a disposable Kubernetes control plane, including what is actually stored in etcd and recovery after rotation.</p>
 
         <h2 id="transit">Transit compatibility</h2>
         <p>An optional compatibility layer exposes Vault/OpenBao-style transit routes (<code>/v1/transit/encrypt/{name}</code>, <code>decrypt</code>, <code>rewrap</code>, <code>datakey</code>, key management) over native namespaces, so existing transit-shaped integrations can move without a rewrite. It is off by default. Migration limits and an authorized decrypt/re-encrypt exit procedure, including FF1 tweak/version metadata and non-exportable wrapped keys, are documented in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/vendor-exit.md">docs/vendor-exit.md</a>: schemes are not assumed to interoperate just because the routes look alike.</p>

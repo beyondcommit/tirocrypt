@@ -6,6 +6,33 @@ To publish only the three container images (`tirocrypt`, `tirocrypt-portal`,
 **Docker Release** workflow (`.github/workflows/docker-release.yml`) from the
 Actions tab with a stable tag; it builds multi-platform images, pushes them to
 GHCR, signs each index digest with cosign, and attaches SBOM/provenance.
+
+First Docker Release run (2026-12-25,
+[run 51726325879](https://github.com/beyondcommit/tirocrypt/actions/runs/51726325879),
+commit `34bb556`) published `v0.1.0` / `0.1.0` for `linux/amd64` and
+`linux/arm64`. Index digests:
+
+| Image | Digest |
+| --- | --- |
+| `ghcr.io/beyondcommit/tirocrypt` | `sha256:10412ad1e89be96935b92ca1de7eab3a1b3326d773e305956ad4be59b83dcb77` |
+| `ghcr.io/beyondcommit/tirocrypt-portal` | `sha256:fe44eeee078280c63a851d02f914544dfd42918343c6329a2449a49ade1b9748` |
+| `ghcr.io/beyondcommit/tirocrypt-pkcs11` | `sha256:610dabf0aad0b475b753eec83c571088e70ab13fb071514fe75f8101f4fb7c3b` |
+
+Two operational notes from that run:
+
+- **Attestations did not persist for the v0.1.0 run.** GitHub returned
+  "Feature not available for the beyondcommit organization" because
+  artifact attestations are not available for a private repository on
+  this plan. The steps are `continue-on-error`, so the release is intact:
+  cosign signatures and BuildKit SBOM/provenance attached to the images
+  are present. The repository is going public before launch, so from the
+  first post-launch release attestations should persist and
+  `gh attestation verify` applies; for the v0.1.0 images, treat cosign
+  verification as the signature check.
+- **Image builds are slow under QEMU.** The main image took about 1h45m
+  because the `linux/arm64` build is emulated. Before the next image
+  release, split the matrix to build arm64 on a native `ubuntu-24.04-arm`
+  runner, as the `binaries` job already does.
 Before the first tag, enable private vulnerability reporting and GitHub Actions,
 grant the repository permission to publish both GHCR packages, review the
 CODEOWNERS account's write access, and restrict creation of release tags.

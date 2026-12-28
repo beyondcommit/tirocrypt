@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python SDK | TiroCrypt</title>
+<meta name="description" content="Install and use the TiroCrypt Python SDK: remote encryption, local envelope encryption, and format-preserving FF1 tokenization.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="deployment.html">Deployment</a>
+      <a href="developers.html" aria-current="page">Developers</a>
+      <a href="security.html">Security</a>
+      <a href="developers.html#sdks">SDKs</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Python SDK</h1>
+    <p class="lede">Package <code>tirocrypt</code> for Python 3.10 and later. Synchronous, built on the standard library plus the <code>cryptography</code> package, so it drops into scripts, workers, and web frameworks without an async runtime. Other SDKs: <a href="sdk-typescript.html">TypeScript</a>, <a href="sdk-go.html">Go</a>, <a href="sdk-rust.html">Rust</a>.</p>
+
+    <div class="doc-layout" style="margin-top:32px">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#install">1. Installation</a>
+        <a href="#client">2. Create a client</a>
+        <a href="#remote">3. Remote encrypt and decrypt</a>
+        <a href="#local">4. Local envelope encryption</a>
+        <a href="#ff1">5. Format-preserving encryption (FF1)</a>
+        <a href="#errors">6. Errors and notes</a>
+        <strong style="margin-top:18px">SDK guides</strong>
+        <a href="sdk-python.html" aria-current="page">Python SDK</a>
+        <a href="sdk-typescript.html">TypeScript SDK</a>
+        <a href="sdk-go.html">Go SDK</a>
+        <a href="sdk-rust.html">Rust SDK</a>
+      </aside>
+      <div>
+
+        <h2 id="install" style="margin-top:0">1. Installation</h2>
+        <p>The package is not on PyPI yet, but pip can install it directly from the Git repository, no clone needed:</p>
+        <pre><code>python3 -m venv .venv &amp;&amp; . .venv/bin/activate
+pip install "git+https://github.com/beyondcommit/tirocrypt.git@v0.1.0#subdirectory=sdks/python"
+python3 -c "import tirocrypt; print(tirocrypt.Client)"</code></pre>
+        <p>Pin the tag (<code>@v0.1.0</code>) so installs are reproducible. A PyPI release is the planned end state; until then this Git install is the supported path.</p>
+        <p>The last line should print the client class without an import error. The single runtime dependency, <code>cryptography</code>, is installed automatically.</p>
+
+        <h2 id="client">2. Create a client</h2>
+        <pre><code>import os
+from tirocrypt import Client
+
+client = Client(
+    base_url="https://vault.internal:8200",
+    token=os.environ["TIROCRYPT_TOKEN"],
+    dek_cache_ttl=300.0,        # seconds a wrapped data key is cached
+    dek_cache_max_entries=128,  # cache size bound
+)</code></pre>
+        <p>Give each application its own scoped token, never an operator's admin token. Keep the token in your platform's secret store or environment, not in source control.</p>
+
+        <h2 id="remote">3. Remote encrypt and decrypt</h2>
+        <p>The vault performs the cryptography. Plaintext and AAD are <code>bytes</code>, and encrypt returns the ciphertext string plus the key version that produced it.</p>
+        <pre><code>ciphertext, version = client.encrypt(
+    "default", "card-vault", b"hello tirocrypt", b"tenant01")
+
+plaintext = client.decrypt(
+    "default", "card-vault", ciphertext, b"tenant01", version)
+assert plaintext == b"hello tirocrypt"</code></pre>
+        <p>Store <code>ciphertext</code>, <code>version</code>, and the AAD together. The AAD is authenticated context, not a secret, but decryption fails without the exact same value.</p>
+
+        <h2 id="local">4. Local envelope encryption</h2>
+        <p>For high-volume paths, the SDK fetches a wrapped data key once, caches it for the configured TTL, and encrypts in process. The vault still controls the key; your process only ever holds it briefly in memory.</p>
+        <pre><code>envelope = client.encrypt_local("default", "card-vault", b"hello", b"tenant01")
+assert client.decrypt_local("default", "card-vault", envelope, b"tenant01") == b"hello"</code></pre>
+
+        <h2 id="ff1">5. Format-preserving encryption (FF1)</h2>
+        <p>Keys created with the FF1 algorithm (see the <a href="developers.html#fpe">curl example</a> for key creation) work through the same two calls. The result keeps the input's format.</p>
+        <pre><code>ciphertext, version = client.encrypt(
+    "default", "demo-ssn", b"123-45-6789", b"tenant01")
+# ciphertext looks like "987-65-4320": SSN-shaped, not the real SSN
+
+plaintext = client.decrypt(
+    "default", "demo-ssn", ciphertext, b"tenant01", version)
+assert plaintext == b"123-45-6789"</code></pre>
+        <div class="callout"><p><strong>FF1 is experimental and unauthenticated.</strong> Always pass the explicit key version when decrypting FF1 tokens, retain the original AAD, and evaluate with synthetic data only.</p></div>
+
+        <h2 id="errors">6. Errors and notes</h2>
+        <ul class="tight">
+          <li>API failures raise <code>RuntimeError</code> with the HTTP status and a truncated response body. Auth and policy failures are 401/403; a wrong AAD, version, or tampered ciphertext is a 400-class error, never a partial plaintext.</li>
+          <li>The client is synchronous. In async applications, call it from a worker thread or use the REST API directly.</li>
+          <li>Beyond crypto, the same package provides prompt and structured-data protection (<code>protect_text</code>), data posture, and lineage helpers, all metadata-only.</li>
+        </ul>
+
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>

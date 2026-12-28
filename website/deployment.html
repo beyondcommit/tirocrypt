@@ -18,7 +18,7 @@
       <a href="deployment.html" aria-current="page">Deployment</a>
       <a href="developers.html">Developers</a>
       <a href="security.html">Security</a>
-      <a href="readiness.html">Launch readiness</a>
+      <a href="developers.html#sdks">SDKs</a>
       <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
     </nav>
   </div>
@@ -27,12 +27,12 @@
 <main>
   <div class="wrap">
     <h1>Deployment</h1>
-    <p class="lede">Four supported ways to host the daemon, verified release artifacts, containers, Helm, or a source build, plus the configuration, sealing, and backup decisions each one needs.</p>
+    <p class="lede">Everything below runs the published Docker images hosted on GitHub (GHCR). No building, no toolchains: pull a signed image, verify it, pin it by digest, and run it, plus the configuration, sealing, and backup decisions each deployment needs.</p>
 
     <div class="doc-layout" style="margin-top:32px">
       <aside class="toc">
         <strong>On this page</strong>
-        <a href="#artifacts">Release artifacts</a>
+        <a href="#artifacts">Published images</a>
         <a href="#production">Production hosting, step by step</a>
         <a href="#containers">Containers</a>
         <a href="#your-cloud">On the cloud you chose</a>
@@ -44,25 +44,37 @@
       </aside>
       <div>
 
-        <h2 id="artifacts" style="margin-top:0">Release artifacts</h2>
-        <p>Releases are cut from stable tags (<code>vMAJOR.MINOR.PATCH</code>) and ship per-architecture Linux archives (daemon + CLI + KMS plugin, plus a separate PKCS#11 helper archive), multi-platform GHCR images, SPDX SBOMs, and a cosign-signed checksum manifest. Verify before you deploy, stop at the first failure:</p>
-        <pre><code>set -eu
-TAG=v0.1.0
-repo=beyondcommit/tirocrypt
-identity="https://github.com/$repo/.github/workflows/release.yml@refs/tags/${TAG}"
-issuer=https://token.actions.githubusercontent.com
-
-gh release download "$TAG" -R "$repo"
-cosign verify-blob --bundle SHA256SUMS.bundle \
-  --certificate-identity "$identity" \
-  --certificate-oidc-issuer "$issuer" SHA256SUMS
-sha256sum --check SHA256SUMS</code></pre>
-        <p>For containers, pin and verify the image index digest the same way, then deploy by digest. Full commands, including attestation checks, are in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/releases.md">docs/releases.md</a>. A valid signature proves the workflow identity, it does not certify the build is free of defects.</p>
+        <h2 id="artifacts" style="margin-top:0">Published images</h2>
+        <p>TiroCrypt is distributed only as Docker images hosted on GitHub's container registry (GHCR). Each release publishes three multi-platform images (<code>linux/amd64</code> and <code>linux/arm64</code>), signed with cosign and accompanied by an SBOM and build provenance attached to the image itself. Nothing needs to be compiled, packaged, or installed on your hosts: pull an image, verify its signature, and run it. Verify before you deploy, and stop at the first failure (Step 1 below has the exact commands). A valid signature proves the image came from the project's release workflow; it does not certify the software is free of defects.</p>
 
         <h2 id="production">Production hosting, step by step</h2>
         <p>This is the single-server production layout. It assumes a Linux host with Docker, a DNS name (for example <code>vault.internal.example.com</code>), and TLS certificates from your internal CA or a public CA. Every step uses Docker, nothing is built from source.</p>
 
+        <div class="diagram" role="img" aria-label="Production topology: applications and operators reach TiroCrypt containers through your load balancer and TLS, TiroCrypt uses your managed PostgreSQL and optionally an HSM, and backups go to your object storage.">
+      <div class="diagram-flow">
+        <div class="dbox"><strong>Applications + operators</strong><p>Your services call the API; your people use the console. Both arrive over TLS through your load balancer.</p></div>
+        <div class="darrow" aria-hidden="true">→</div>
+        <div class="dbox core"><strong>TiroCrypt containers</strong><p>One container (or several, active-active) plus the console. Stateless: everything durable lives in the database.</p></div>
+        <div class="darrow" aria-hidden="true">→</div>
+        <div class="dbox"><strong>Your managed services</strong><p>Managed PostgreSQL for HA, your object storage for encrypted backups, optionally your HSM as a second lock.</p></div>
+      </div>
+      <p class="diagram-caption">You bring the cloud account, the database, and the certificates. TiroCrypt brings two verified images. Nothing in this picture phones home.</p>
+    </div>
+
         <h3>Step 1: Verify and pin the images</h3>
+        <p>The current release is <code>v0.1.0</code>, published to GHCR by the Docker Release workflow. Verify each image with cosign (below), then pin it by digest:</p>
+        <details>
+          <summary>Index digests for v0.1.0 (click to expand)</summary>
+          <table>
+            <thead><tr><th>Image</th><th>Digest</th></tr></thead>
+            <tbody>
+              <tr><td><code>ghcr.io/beyondcommit/tirocrypt</code></td><td><code>sha256:10412ad1e89be96935b92ca1de7eab3a1b3326d773e305956ad4be59b83dcb77</code></td></tr>
+              <tr><td><code>ghcr.io/beyondcommit/tirocrypt-portal</code></td><td><code>sha256:fe44eeee078280c63a851d02f914544dfd42918343c6329a2449a49ade1b9748</code></td></tr>
+              <tr><td><code>ghcr.io/beyondcommit/tirocrypt-pkcs11</code></td><td><code>sha256:610dabf0aad0b475b753eec83c571088e70ab13fb071514fe75f8101f4fb7c3b</code></td></tr>
+            </tbody>
+          </table>
+          <p>For the v0.1.0 images, verify with cosign as shown below. GitHub artifact attestations start persisting once the repository is public; from the first post-launch release, <code>gh attestation verify</code> applies as well.</p>
+        </details>
         <p>Pull by version, verify the signature, then record the digest and deploy only by that digest, so what you run can never silently change:</p>
         <pre><code>TAG=v0.1.0
 repo=beyondcommit/tirocrypt
@@ -147,9 +159,14 @@ tc init --threshold 3 --shares 5</code></pre>
         <p>For more than one server, or Kubernetes, skip to <a href="#kubernetes">Kubernetes (Helm)</a> and the high-availability notes in <a href="#backup-ha">Backup, restore, HA</a>. The operating model (unlock ceremony, backups, verification) stays the same; only the plumbing grows.</p>
 
         <h2 id="containers">Containers</h2>
-        <pre><code>docker compose up --build   # local evaluation stack (plaintext, dev only)</code></pre>
+        <pre><code>docker pull ghcr.io/beyondcommit/tirocrypt:v0.1.0   # local evaluation uses the same published images</code></pre>
         <p>The production image runs as non-root <code>10001:10001</code>, expects TLS material under <code>/etc/tirocrypt/tls</code>, and refuses to start without certificates unless you explicitly pass <code>--insecure-allow-plaintext</code>. The daemon also refuses to combine plaintext mode with mTLS auth, zeroizes its root key on <code>SIGINT</code>/<code>SIGTERM</code>, and hot-reloads TLS certificates and reopens audit files on <code>SIGHUP</code> (with optional 60-second mtime polling).</p>
         <p>Health and observability endpoints: <code>GET /v1/sys/health</code> (200 unsealed / 503 sealed), <code>/v1/sys/health/live</code> and <code>/v1/sys/health/ready</code> for Kubernetes probes, and Prometheus <code>GET /metrics</code> (<code>tirocrypt_*</code>).</p>
+
+        <h2 id="operating">Operating this honestly</h2>
+        <p>Control changes who does the work. Your team owns: running the containers and database, the unlock ceremony after restarts (or configuring auto-unseal), your certificates (the service reloads them automatically), signed upgrades, and tested restores. Releases are cut from reviewed tags with signed images, and the readiness page tracks project status.</p>
+        <div class="note"><p><strong>If this project disappeared tomorrow:</strong> deployed images keep running, because nothing phones home or checks a licence. Keys remain wrapped under shares your operators hold, and the documented exit (standard AES-256, authorized decrypt and re-encrypt into another system) needs nobody's permission.</p></div>
+        <p><strong>Support today is community support.</strong> No commercial contract, SLA, or paid tier exists. Bugs go through GitHub issues; security reports follow the private process and timelines in the security policy (acknowledgement within 2 business days, triage within 5).</p>
 
         <h2 id="your-cloud">On the cloud you chose</h2>
         <p>TiroCrypt asks a cloud for exactly three ordinary things, somewhere to run containers, optionally a managed PostgreSQL, and certificates you issue, and nothing proprietary. That is the whole portability story, and it's testable before you commit:</p>
@@ -210,7 +227,7 @@ helm install tirocrypt deploy/helm/tirocrypt --set tlsSecret=my-tls</code></pre>
         <p>The repo's <code>scripts/check-ha-backup.py</code> exercises the whole story, 3-node Postgres HA, live node loss, encrypted backup and restore, and runs in CI.</p>
 
         <h2 id="airgap">Air-gapped sites</h2>
-        <p>Release assets are self-contained, so offline upgrade is a verify-transfer-deploy flow with no network on the target host: verify signatures on a connected machine, record image digests, transfer assets and digests on approved media, re-verify checksums after transfer, back up, then upgrade one replica at a time pinned by digest. A single-node air-gapped profile needs nothing external: SQLite storage, Shamir sealing, loopback listeners. Offline source builds via <code>cargo vendor</code> + <code>--offline --locked</code> are documented in <a href="https://github.com/beyondcommit/tirocrypt/blob/main/docs/releases.md">docs/releases.md</a>.</p>
+        <p>Docker images are self-contained, so offline upgrade is a verify-transfer-deploy flow with no network on the target host: verify signatures on a connected machine, record image digests, export the images (<code>docker save</code>) and transfer them on approved media, re-verify digests after transfer (<code>docker load</code> and compare), back up, then upgrade one replica at a time pinned by digest. A single-node air-gapped profile needs nothing external: SQLite storage, Shamir sealing, loopback listeners.</p>
 
       </div>
     </div>

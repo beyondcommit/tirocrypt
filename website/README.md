@@ -7,6 +7,7 @@ GitHub Pages by `.github/workflows/pages.yml` (source: GitHub Actions).
 - `getting-started.html`: dev vault, first encryption, Compose, manual unseal
 - `deployment.html`: releases, containers, Helm, config, sealing, backup/HA, air-gap
 - `developers.html`: REST/gRPC, CLI, SDKs, Terraform, Kubernetes KMS, Transit compat
+- `sdk-python.html` / `sdk-typescript.html` / `sdk-go.html` / `sdk-rust.html`: per-SDK guides starting from installation
 - `security.html`: threat model summary, key hierarchy, audit, algorithms
 - `readiness.html`: OSS launch readiness summary (full text: `docs/oss-readiness.md`)
 

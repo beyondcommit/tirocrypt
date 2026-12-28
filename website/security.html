@@ -18,7 +18,7 @@
       <a href="deployment.html">Deployment</a>
       <a href="developers.html">Developers</a>
       <a href="security.html" aria-current="page">Security</a>
-      <a href="readiness.html">Launch readiness</a>
+      <a href="developers.html#sdks">SDKs</a>
       <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
     </nav>
   </div>
@@ -52,7 +52,7 @@
             <tr><td>Cross-tenant access</td><td>Namespace checks, key policies, AEAD with AAD</td><td>Use application-specific AAD; review privileged policy changes</td></tr>
             <tr><td>Backup theft / rollback</td><td>Wrapped-only storage, seal generations, signed audit links</td><td>Protect backups; retain audit heads separately to detect truncation</td></tr>
             <tr><td>Denial of service</td><td>Size/concurrency bounds, per-IP rate limits, readiness probes</td><td>Limit upstream traffic; watch disk and audit-failure signals</td></tr>
-            <tr><td>Supply chain</td><td>Locked builds, pinned actions, dependency allowlist, signed checksums + SBOMs</td><td>Verify artifacts before deploying them</td></tr>
+            <tr><td>Supply chain</td><td>Signed multi-platform images on GHCR with SBOM and provenance attached</td><td>Verify the cosign signature and pin the digest before deploying</td></tr>
           </tbody>
         </table>
 

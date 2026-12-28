@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Go SDK | TiroCrypt</title>
+<meta name="description" content="Install and use the TiroCrypt Go SDK: remote encryption, local envelope encryption, and format-preserving FF1 tokenization.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html">Tiro<span>Crypt</span><small>v0.1.0 · Apache-2.0</small></a>
+    <button class="nav-toggle" aria-expanded="false" aria-controls="main-nav">Menu</button>
+    <nav class="main" id="main-nav" aria-label="Main">
+      <a href="index.html">Overview</a>
+      <a href="getting-started.html">Getting started</a>
+      <a href="deployment.html">Deployment</a>
+      <a href="developers.html" aria-current="page">Developers</a>
+      <a href="security.html">Security</a>
+      <a href="developers.html#sdks">SDKs</a>
+      <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <h1>Go SDK</h1>
+    <p class="lede">Module <code>github.com/beyondcommit/tirocrypt/sdks/go</code> (Go 1.23+), standard-library style with idiomatic error returns. Other SDKs: <a href="sdk-python.html">Python</a>, <a href="sdk-typescript.html">TypeScript</a>, <a href="sdk-rust.html">Rust</a>.</p>
+
+    <div class="doc-layout" style="margin-top:32px">
+      <aside class="toc">
+        <strong>On this page</strong>
+        <a href="#install">1. Installation</a>
+        <a href="#client">2. Create a client</a>
+        <a href="#remote">3. Remote encrypt and decrypt</a>
+        <a href="#local">4. Local envelope encryption</a>
+        <a href="#ff1">5. Format-preserving encryption (FF1)</a>
+        <a href="#errors">6. Errors and notes</a>
+        <strong style="margin-top:18px">SDK guides</strong>
+        <a href="sdk-python.html">Python SDK</a>
+        <a href="sdk-typescript.html">TypeScript SDK</a>
+        <a href="sdk-go.html" aria-current="page">Go SDK</a>
+        <a href="sdk-rust.html">Rust SDK</a>
+      </aside>
+      <div>
+
+        <h2 id="install" style="margin-top:0">1. Installation</h2>
+        <p>Go modules are Git-native, so no registry and no clone are needed: the toolchain fetches the module from the repository tag through the module proxy:</p>
+        <pre><code>go get github.com/beyondcommit/tirocrypt/sdks/go@v0.1.0
+go mod tidy</code></pre>
+        <p>Pin the version in <code>go.mod</code> as with any dependency. For local development against an unreleased change, a <code>replace</code> directive against your own checkout overrides the published version.</p>
+
+        <h2 id="client">2. Create a client</h2>
+        <pre><code>import tirocrypt "github.com/beyondcommit/tirocrypt/sdks/go"
+
+client := tirocrypt.New(tirocrypt.Config{
+    BaseURL: "https://vault.internal:8200",
+    Token:   os.Getenv("TIROCRYPT_TOKEN"),
+    // Optional: bring your own transport for TLS, timeouts, proxies
+    HTTPClient: &amp;http.Client{Timeout: 10 * time.Second},
+})</code></pre>
+        <p>Give each service its own scoped token, never an operator's admin token, and load it from your secret store or environment.</p>
+
+        <h2 id="remote">3. Remote encrypt and decrypt</h2>
+        <p>The vault performs the cryptography. Methods return <code>(value, error)</code> pairs that compose with your existing error handling.</p>
+        <pre><code>ciphertext, version, err := client.Encrypt(
+    "default", "card-vault", []byte("hello tirocrypt"), []byte("tenant01"))
+if err != nil { log.Fatal(err) }
+
+plaintext, err := client.Decrypt(
+    "default", "card-vault", ciphertext, []byte("tenant01"), &amp;version)
+if err != nil { log.Fatal(err) }
+fmt.Println(string(plaintext)) // hello tirocrypt</code></pre>
+        <p>Store the ciphertext, key version, and AAD together. The AAD is authenticated context, not a secret, but decryption fails without the exact same bytes. Decrypt's version argument is a <code>*uint32</code>: pass <code>nil</code> to omit it for AEAD envelopes; FF1 tokens always need the explicit version (next section).</p>
+
+        <h2 id="local">4. Local envelope encryption</h2>
+        <p>For high-volume paths, the SDK fetches a wrapped data key once, caches it under the configured TTL, and encrypts in process.</p>
+        <pre><code>envelope, err := client.EncryptLocal("default", "card-vault", []byte("hello"), []byte("tenant01"))
+if err != nil { log.Fatal(err) }
+plaintext, err := client.DecryptLocal("default", "card-vault", envelope, []byte("tenant01"))
+if err != nil { log.Fatal(err) }</code></pre>
+
+        <h2 id="ff1">5. Format-preserving encryption (FF1)</h2>
+        <p>Keys created with the FF1 algorithm (see the <a href="developers.html#fpe">curl example</a> for key creation) work through the same two calls. The result keeps the input's format.</p>
+        <pre><code>ciphertext, version, err := client.Encrypt(
+    "default", "demo-ssn", []byte("123-45-6789"), []byte("tenant01"))
+if err != nil { log.Fatal(err) }
+// ciphertext looks like "987-65-4320": SSN-shaped, not the real SSN
+
+plaintext, err := client.Decrypt(
+    "default", "demo-ssn", ciphertext, []byte("tenant01"), &amp;version)
+if err != nil { log.Fatal(err) }</code></pre>
+        <div class="callout"><p><strong>FF1 is experimental and unauthenticated.</strong> Always pass the explicit key version when decrypting FF1 tokens, retain the original AAD, and evaluate with synthetic data only.</p></div>
+
+        <h2 id="errors">6. Errors and notes</h2>
+        <ul class="tight">
+          <li>API failures return errors carrying the HTTP status. Auth and policy failures are 401/403; a wrong AAD, version, or tampered ciphertext fails closed, never a partial plaintext.</li>
+          <li>The client is safe to share across goroutines; the data-key cache is bounded by the configured TTL and size.</li>
+          <li>Beyond crypto, the same package provides prompt and structured-data protection, data posture, and lineage helpers, all metadata-only.</li>
+        </ul>
+
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>TiroCrypt | Apache-2.0</span>
+    <a href="https://github.com/beyondcommit/tirocrypt">GitHub</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/SECURITY.md">Security policy</a>
+    <a href="https://github.com/beyondcommit/tirocrypt/blob/main/CONTRIBUTING.md">Contributing</a>
+    <span>FF1 is experimental. No FIPS or compliance certification is claimed.</span>
+  </div>
+</footer>
+<script src="assets/main.js"></script>
+</body>
+</html>
